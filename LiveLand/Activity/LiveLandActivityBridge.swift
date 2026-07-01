@@ -172,29 +172,12 @@ actor LiveLandActivityBridge {
             return true
         }
 
-        guard allowTransientRequest else {
+        if allowTransientRequest {
+            print("[LiveLandActivity] transient result request disabled for iOS 17/18 compatibility")
+        } else {
             print("[LiveLandActivity] transient result blocked by caller")
-            return false
         }
-
-        guard #available(iOS 18.0, *) else {
-            print("[LiveLandActivity] transient result unavailable before iOS 18")
-            return false
-        }
-
-        do {
-            transientResultActivity = try Activity.request(
-                attributes: LiveLandActivityAttributes(sessionID: UUID().uuidString),
-                content: content,
-                pushType: nil,
-                style: .transient
-            )
-            print("[LiveLandActivity] transient result started id=\(transientResultActivity?.id ?? "unknown")")
-            return true
-        } catch {
-            print("[LiveLandActivity] transient result start failed: \(error)")
-            return false
-        }
+        return false
         #else
         return false
         #endif
