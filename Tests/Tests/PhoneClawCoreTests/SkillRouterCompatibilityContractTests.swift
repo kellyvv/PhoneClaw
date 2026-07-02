@@ -116,9 +116,11 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(recovery.contains("txn.elapsed >= minimumAge"))
         XCTAssertTrue(recovery.contains("if inference.isGenerating {"))
         XCTAssertTrue(recovery.contains("inference.cancel()"))
-        XCTAssertTrue(recovery.contains("waitForTermination(timeout: generationTerminationTimeout)"))
+        XCTAssertTrue(recovery.contains("waitForTerminationResult(timeout: generationTerminationTimeout)"))
+        XCTAssertTrue(recovery.contains("case .timedOut:"))
+        XCTAssertTrue(recovery.contains("if !inference.isGenerating {"))
         XCTAssertTrue(recovery.contains("await abandonTimedOutGeneration("))
-        XCTAssertFalse(recovery.contains("!inference.isGenerating"))
+        XCTAssertTrue(recovery.contains("case .cancelled:"))
         XCTAssertTrue(recovery.contains("return nil"))
     }
 
@@ -130,8 +132,8 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(recovery.contains("await inference.resetKVSession()"))
         XCTAssertTrue(recovery.contains("if case .generating(let modelID, _) = sessionState {"))
         XCTAssertTrue(recovery.contains("transition(to: .ready(modelID: modelID, backend: lastKnownBackend))"))
-        XCTAssertTrue(recovery.contains("let terminated = await txn.waitForTermination(timeout: generationTerminationTimeout)"))
-        XCTAssertTrue(recovery.contains("if !terminated {"))
+        XCTAssertTrue(recovery.contains("let terminationResult = await txn.waitForTerminationResult(timeout: generationTerminationTimeout)"))
+        XCTAssertTrue(recovery.contains("case .timedOut:"))
 
         let terminateRange = try XCTUnwrap(recovery.range(of: "txn.markTerminated(reason: .error(reason))"))
         let resetRange = try XCTUnwrap(recovery.range(of: "await inference.resetKVSession()"))
@@ -139,10 +141,11 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertLessThan(terminateRange.lowerBound, resetRange.lowerBound)
         XCTAssertLessThan(resetRange.lowerBound, readyRange.lowerBound)
 
-        let timeoutStart = try XCTUnwrap(recovery.range(of: "if !terminated {"))
-        let timeoutEnd = try XCTUnwrap(recovery.range(of: "} else {", range: timeoutStart.upperBound..<recovery.endIndex))
+        let timeoutStart = try XCTUnwrap(recovery.range(of: "case .timedOut:"))
+        let timeoutEnd = try XCTUnwrap(recovery.range(of: "case .cancelled:", range: timeoutStart.upperBound..<recovery.endIndex))
         let timeoutBranch = String(recovery[timeoutStart.lowerBound..<timeoutEnd.lowerBound])
-        XCTAssertFalse(timeoutBranch.contains("markTerminated"))
+        XCTAssertTrue(timeoutBranch.contains("if !inference.isGenerating {"))
+        XCTAssertTrue(timeoutBranch.contains("txn.markTerminated(reason: .error(reason))"))
         XCTAssertTrue(timeoutBranch.contains("await abandonTimedOutGeneration("))
     }
 
@@ -150,6 +153,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         let coordinator = try source("LLM/Core/ModelRuntimeCoordinator.swift")
         let inferenceService = try source("LLM/Core/InferenceService.swift")
         let dispatcher = try source("LLM/Backends/BackendDispatcher.swift")
+        let processInput = try source("Agent/Engine/ProcessInput.swift")
         let liteRT = try source("LLM/Backends/LiteRT/LiteRTBackend.swift")
         let engine = try source("LocalPackages/PhoneClawEngine/Sources/PhoneClawEngine/PhoneClawEngine.swift")
 
@@ -161,6 +165,9 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(inferenceService.contains("func abandonActiveRuntime(reason: String) async"))
         XCTAssertTrue(inferenceService.contains("func abandonActiveRuntime(reason: String) async { cancel() }"))
         XCTAssertTrue(dispatcher.contains("await active.abandonActiveRuntime(reason: reason)"))
+        XCTAssertTrue(processInput.contains("recoveryAction = \"runtime_isolated\""))
+        XCTAssertTrue(processInput.contains("recoveryAction = \"recovery_deferred\""))
+        XCTAssertFalse(processInput.contains("action: recovered == nil ? \"observed\" : \"recovered_backend_idle\""))
 
         XCTAssertTrue(liteRT.contains("private var runtimePoisonedReason: String?"))
         XCTAssertTrue(liteRT.contains("func abandonActiveRuntime(reason: String) async"))

@@ -918,13 +918,23 @@ extension AgentEngine {
                     "復旧しました。送信しています..."
                 ))
             }
+            let recoveryAction: String
+            if recovered == nil {
+                recoveryAction = "observed"
+            } else if coordinator.sessionState.canGenerate {
+                recoveryAction = "recovered_backend_idle"
+            } else if case .failed = coordinator.sessionState {
+                recoveryAction = "runtime_isolated"
+            } else {
+                recoveryAction = "recovery_deferred"
+            }
             PCLog.transactionStuck(
                 transactionID: staleTransaction.id,
                 sessionID: sessionID,
                 ageMs: ageMs,
                 runtimeState: String(describing: coordinator.sessionState),
                 backendGenerating: inference.isGenerating,
-                action: recovered == nil ? "observed" : "recovered_backend_idle"
+                action: recoveryAction
             )
         }
 

@@ -146,6 +146,22 @@ final class GenerationTransactionTests: XCTestCase {
         txn.markTerminated(reason: .error("test_cleanup"))
     }
 
+    func testWaitForTerminationResultDistinguishesTaskCancellationFromTimeout() async {
+        let txn = GenerationTransaction(modelID: "test")
+        txn.begin()
+
+        let waiter = Task {
+            await txn.waitForTerminationResult(timeout: 1)
+        }
+        waiter.cancel()
+
+        let result = await waiter.value
+        XCTAssertEqual(result, .cancelled)
+        XCTAssertFalse(txn.isTerminal)
+
+        txn.markTerminated(reason: .error("test_cleanup"))
+    }
+
     func testWaitForTerminationTimeoutDoesNotResumeTerminationAwaiters() async {
         let txn = GenerationTransaction(modelID: "test")
         txn.begin()

@@ -249,13 +249,27 @@ public final class ModelRuntimeCoordinator {
 
         if inference.isGenerating {
             inference.cancel()
-            let terminated = await txn.waitForTermination(timeout: generationTerminationTimeout)
-            if !terminated {
+            let terminationResult = await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
+            switch terminationResult {
+            case .terminated:
+                break
+            case .timedOut:
+                if !inference.isGenerating {
+                    txn.markTerminated(reason: .error(reason))
+                    break
+                }
                 await abandonTimedOutGeneration(
                     txn,
                     message: "Generation timed out and the runtime was isolated. Restart the app before retrying.",
                     logDetail: "recoverStuckGenerationIfBackendIdle reason=\(reason)"
                 )
+                return txn
+            case .cancelled:
+                if !inference.isGenerating {
+                    txn.markTerminated(reason: .error(reason))
+                    break
+                }
+                log.warning("recoverStuckGenerationIfBackendIdle cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
                 return txn
             }
         } else {
@@ -329,13 +343,27 @@ public final class ModelRuntimeCoordinator {
 
                 // 关键：等待 stream 真正终止。若底层不回调, 不能无限挂起。
                 // onComplete → finishTurn() 会 markTerminated(), 解除此 await。
-                let terminated = await txn.waitForTermination(timeout: generationTerminationTimeout)
-                if !terminated {
+                let terminationResult = await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
+                switch terminationResult {
+                case .terminated:
+                    break
+                case .timedOut:
+                    if !inference.isGenerating {
+                        txn.markTerminated(reason: .userCancelled)
+                        break
+                    }
                     await abandonTimedOutGeneration(
                         txn,
                         message: "Generation cancellation timed out and the runtime was isolated. Restart the app before retrying.",
                         logDetail: "cancelCurrentGeneration"
                     )
+                    return
+                case .cancelled:
+                    if !inference.isGenerating {
+                        txn.markTerminated(reason: .userCancelled)
+                        break
+                    }
+                    log.warning("cancelCurrentGeneration wait cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
                     return
                 }
 

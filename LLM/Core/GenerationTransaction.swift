@@ -53,6 +53,16 @@ public final class GenerationTransaction: @unchecked Sendable {
         case memoryPressure
     }
 
+    /// Result of a bounded wait for terminal state.
+    public enum WaitForTerminationResult: Equatable, Sendable {
+        /// The transaction reached a terminal state before the timeout.
+        case terminated
+        /// The timeout elapsed while the transaction was still non-terminal.
+        case timedOut
+        /// The task awaiting termination was cancelled before timeout elapsed.
+        case cancelled
+    }
+
     // MARK: - Properties
 
     /// 事务唯一 ID
@@ -240,28 +250,37 @@ public final class GenerationTransaction: @unchecked Sendable {
 
     /// Await terminal state for a bounded time.
     ///
-    /// Returns false when the underlying stream failed to report completion in
-    /// time. Timeout is only an observation; it does not register or resume
-    /// termination waiters, and it must not be treated as proof that native
-    /// generation stopped.
+    /// Returns false when the transaction did not reach terminal state. Callers
+    /// that need to distinguish timeout from task cancellation should use
+    /// `waitForTerminationResult(timeout:)`.
     public func waitForTermination(timeout seconds: TimeInterval) async -> Bool {
-        if isTerminal { return true }
+        await waitForTerminationResult(timeout: seconds) == .terminated
+    }
+
+    /// Await terminal state for a bounded time, preserving cancellation cause.
+    ///
+    /// Timeout is only an observation; it does not register or resume
+    /// termination waiters, and it must not be treated as proof that native
+    /// generation stopped. Task cancellation is also not proof of a stuck native
+    /// stream, so callers must not collapse it into a timeout.
+    public func waitForTerminationResult(timeout seconds: TimeInterval) async -> WaitForTerminationResult {
+        if isTerminal { return .terminated }
 
         let timeout = max(seconds, 0)
-        guard timeout > 0 else { return isTerminal }
+        guard timeout > 0 else { return isTerminal ? .terminated : .timedOut }
 
         let deadline = Date.now.addingTimeInterval(timeout)
         while !isTerminal {
-            if Task.isCancelled { return isTerminal }
+            if Task.isCancelled { return isTerminal ? .terminated : .cancelled }
 
             let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { return isTerminal }
+            guard remaining > 0 else { return isTerminal ? .terminated : .timedOut }
 
             let sleepSeconds = max(0.001, min(remaining, 0.05))
             try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
         }
 
-        return true
+        return .terminated
     }
 
     // MARK: - Queries
