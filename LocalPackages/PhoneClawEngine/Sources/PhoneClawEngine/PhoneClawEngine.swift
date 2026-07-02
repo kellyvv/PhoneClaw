@@ -230,6 +230,13 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     private let inferenceQueue = DispatchQueue(label: "com.litertlm.inference", qos: .default)
     private let chatSessionLock = NSLock()
     private let conversationLock = NSLock()
+    private let lifecycleLock = NSLock()
+    private var abandonedAfterStuckGeneration = false
+    private var isAbandonedAfterStuckGeneration: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return abandonedAfterStuckGeneration
+    }
 
     private static let log = Logger(subsystem: "PhoneClawEngine", category: "Engine")
     public private(set) var lastSessionBenchmarkSnapshot: SessionBenchmarkSnapshot?
@@ -271,6 +278,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     }
 
     deinit {
+        guard !isAbandonedAfterStuckGeneration else { return }
         let eng = engine
         chatSessionLock.lock()
         let ses = chatSession
@@ -462,6 +470,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     ///
     /// Safe to call multiple times — subsequent calls are no-ops.
     public func destroySynchronously() {
+        guard !isAbandonedAfterStuckGeneration else { return }
         inferenceQueue.sync { [self] in
             chatSessionLock.lock()
             if let s = chatSession {
@@ -486,6 +495,28 @@ public final class LiteRTLMEngine: @unchecked Sendable {
             if let eng = engine { litert_lm_engine_delete(eng) }
             engine = nil
         }
+    }
+
+    /// Mark this engine as no longer safe to synchronously tear down.
+    ///
+    /// This is the last-resort path after a generation/cancel bounded wait times
+    /// out. If the native stream is stuck inside `inferenceQueue`, any later
+    /// `destroySynchronously()` or deinit cleanup that queues deletion work there
+    /// can deadlock or pin another cooperative thread. We only send the C cancel
+    /// signals that are callable from outside the queue, then poison the object so
+    /// future teardown attempts become no-ops. The owning backend must stop using
+    /// this engine afterwards.
+    public func abandonAfterStuckGeneration(reason: String) {
+        lifecycleLock.lock()
+        let alreadyAbandoned = abandonedAfterStuckGeneration
+        abandonedAfterStuckGeneration = true
+        lifecycleLock.unlock()
+
+        guard !alreadyAbandoned else { return }
+        cancelSessionGeneration()
+        cancelConversation()
+        status = .error("Abandoned after stuck generation: \(reason)")
+        Self.log.error("Engine abandoned after stuck generation: \(reason, privacy: .public)")
     }
 
     // MARK: - Text Generation (Session API)

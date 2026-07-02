@@ -116,8 +116,8 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(recovery.contains("txn.elapsed >= minimumAge"))
         XCTAssertTrue(recovery.contains("if inference.isGenerating {"))
         XCTAssertTrue(recovery.contains("inference.cancel()"))
-        XCTAssertTrue(recovery.contains("waitForTermination(timeout: 8)"))
-        XCTAssertTrue(recovery.contains("abandonTimedOutGeneration("))
+        XCTAssertTrue(recovery.contains("waitForTermination(timeout: generationTerminationTimeout)"))
+        XCTAssertTrue(recovery.contains("await abandonTimedOutGeneration("))
         XCTAssertFalse(recovery.contains("!inference.isGenerating"))
         XCTAssertTrue(recovery.contains("return nil"))
     }
@@ -130,7 +130,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(recovery.contains("await inference.resetKVSession()"))
         XCTAssertTrue(recovery.contains("if case .generating(let modelID, _) = sessionState {"))
         XCTAssertTrue(recovery.contains("transition(to: .ready(modelID: modelID, backend: lastKnownBackend))"))
-        XCTAssertTrue(recovery.contains("let terminated = await txn.waitForTermination(timeout: 8)"))
+        XCTAssertTrue(recovery.contains("let terminated = await txn.waitForTermination(timeout: generationTerminationTimeout)"))
         XCTAssertTrue(recovery.contains("if !terminated {"))
 
         let terminateRange = try XCTUnwrap(recovery.range(of: "txn.markTerminated(reason: .error(reason))"))
@@ -143,7 +143,37 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         let timeoutEnd = try XCTUnwrap(recovery.range(of: "} else {", range: timeoutStart.upperBound..<recovery.endIndex))
         let timeoutBranch = String(recovery[timeoutStart.lowerBound..<timeoutEnd.lowerBound])
         XCTAssertFalse(timeoutBranch.contains("markTerminated"))
-        XCTAssertTrue(timeoutBranch.contains("abandonTimedOutGeneration("))
+        XCTAssertTrue(timeoutBranch.contains("await abandonTimedOutGeneration("))
+    }
+
+    func testTimedOutGenerationAbandonsRuntimeInsteadOfQueueingUnload() throws {
+        let coordinator = try source("LLM/Core/ModelRuntimeCoordinator.swift")
+        let inferenceService = try source("LLM/Core/InferenceService.swift")
+        let dispatcher = try source("LLM/Backends/BackendDispatcher.swift")
+        let liteRT = try source("LLM/Backends/LiteRT/LiteRTBackend.swift")
+        let engine = try source("LocalPackages/PhoneClawEngine/Sources/PhoneClawEngine/PhoneClawEngine.swift")
+
+        XCTAssertTrue(coordinator.contains("private let generationTerminationTimeout: TimeInterval = 8"))
+        XCTAssertTrue(coordinator.contains("await inference.abandonActiveRuntime(reason: message)"))
+        XCTAssertTrue(coordinator.contains("recoveryOptions: []"))
+        XCTAssertFalse(coordinator.contains("Task {\n            await inference.unloadAsync()"))
+
+        XCTAssertTrue(inferenceService.contains("func abandonActiveRuntime(reason: String) async"))
+        XCTAssertTrue(inferenceService.contains("func abandonActiveRuntime(reason: String) async { cancel() }"))
+        XCTAssertTrue(dispatcher.contains("await active.abandonActiveRuntime(reason: reason)"))
+
+        XCTAssertTrue(liteRT.contains("private var runtimePoisonedReason: String?"))
+        XCTAssertTrue(liteRT.contains("func abandonActiveRuntime(reason: String) async"))
+        XCTAssertTrue(liteRT.contains("engine?.abandonAfterStuckGeneration(reason: reason)"))
+        XCTAssertTrue(liteRT.contains("if runtimePoisonedReason != nil {"))
+        XCTAssertTrue(liteRT.contains("throw error"))
+        XCTAssertFalse(liteRT.contains("Task {\n            await inference.unloadAsync()"))
+
+        XCTAssertTrue(engine.contains("private var abandonedAfterStuckGeneration = false"))
+        XCTAssertTrue(engine.contains("public func abandonAfterStuckGeneration(reason: String)"))
+        XCTAssertTrue(engine.contains("guard !isAbandonedAfterStuckGeneration else { return }"))
+        XCTAssertTrue(engine.contains("cancelSessionGeneration()"))
+        XCTAssertTrue(engine.contains("cancelConversation()"))
     }
 
     func testBackgroundDownloadsCanRehydrateColdCompletedTasks() throws {

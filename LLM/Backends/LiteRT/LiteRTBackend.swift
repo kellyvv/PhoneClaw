@@ -77,6 +77,7 @@ final class LiteRTBackend: InferenceService {
     private var engine: LiteRTLMEngine?
     private var loadedModelID: String?
     private var cancelled = false
+    private var runtimePoisonedReason: String?
 
     // MARK: - KV Cache Session State
     /// persistent session 是否已打开
@@ -165,6 +166,10 @@ final class LiteRTBackend: InferenceService {
     /// - 如果同一模型但 mode 不同: unload + reload (~6-7s).
     /// - 如果不同模型: unload + reload.
     func load(modelID: String, mode: EngineMode) async throws {
+        if let error = runtimeAbandonedError() {
+            statusMessage = error.localizedDescription
+            throw error
+        }
         guard !isLoading else { return }
 
         // 已加载同一模型 **且** 同一 mode — no-op
@@ -344,7 +349,21 @@ final class LiteRTBackend: InferenceService {
         unload()
     }
 
+    func abandonActiveRuntime(reason: String) async {
+        runtimePoisonedReason = reason
+        cancelled = true
+        engine?.abandonAfterStuckGeneration(reason: reason)
+        engine = nil
+        resetStateAfterRuntimeAbandon(notifyCatalog: true)
+        PCLog.debug("[LiteRT] Runtime isolated after stuck generation: \(reason)")
+    }
+
     func unload() {
+        if runtimePoisonedReason != nil {
+            resetStateAfterRuntimeAbandon(notifyCatalog: false)
+            PCLog.debug("[LiteRT] unload skipped because runtime is isolated")
+            return
+        }
         // Synchronously destroy the C engine and all its Metal/GPU resources.
         // This MUST complete before we return, because the caller (reloadModel)
         // immediately creates a new engine afterwards. If the old engine's
@@ -389,6 +408,9 @@ final class LiteRTBackend: InferenceService {
     /// - 外部 UI 主动调 `revertToTextOnly()` → `.textOnly` (省 800 MB)
     @MainActor
     func ensureEngineMode(_ target: EngineMode) async throws {
+        if let error = runtimeAbandonedError() {
+            throw error
+        }
         guard isLoaded, let modelID = loadedModelID else {
             // 没加载模型, 无需切换 (下次 load 会按请求的 mode 走)
             return
@@ -416,6 +438,7 @@ final class LiteRTBackend: InferenceService {
 
     /// 重置 KV cache session (新对话 / 切换会话时调用)
     func resetKVSession() async {
+        guard runtimePoisonedReason == nil else { return }
         guard let engine, isLoaded else { return }
         guard !liveModeActive else { return }
         engine.closeSession()
@@ -438,6 +461,9 @@ final class LiteRTBackend: InferenceService {
     }
 
     func enterLiveMode(systemPrompt: String?) async throws {
+        if let error = runtimeAbandonedError() {
+            throw error
+        }
         // Lazy-reload to multimodal engine if still in text-only mode (~6-7s).
         // 首次进 Live 会触发. 后续 Live session 都用已加载的 multimodal engine.
         try await ensureEngineMode(.multimodal)
@@ -549,6 +575,7 @@ final class LiteRTBackend: InferenceService {
 
     func cancel() {
         cancelled = true
+        guard runtimePoisonedReason == nil else { return }
         guard isGenerating else { return }
 
         if liveModeActive {
@@ -580,6 +607,9 @@ final class LiteRTBackend: InferenceService {
     // MARK: - InferenceService: Text Generation
 
     func generate(prompt: String) -> AsyncThrowingStream<String, Error> {
+        if let error = runtimeAbandonedError() {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
         guard let engine, isLoaded else {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
         }
@@ -739,6 +769,9 @@ final class LiteRTBackend: InferenceService {
         prompt: String,
         systemPrompt: String
     ) -> AsyncThrowingStream<String, Error> {
+        if let error = runtimeAbandonedError() {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
         guard let engine, isLoaded else {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
         }
@@ -859,6 +892,9 @@ final class LiteRTBackend: InferenceService {
         images: [CIImage],
         audios: [AudioInput]
     ) -> AsyncThrowingStream<String, Error> {
+        if let error = runtimeAbandonedError() {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
         guard let engine, isLoaded else {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
         }
@@ -964,6 +1000,9 @@ final class LiteRTBackend: InferenceService {
     /// - Parameter maxTokens: 覆盖默认 maxOutputTokens. warmup 设 2 避免
     ///   C API 在 inferenceQueue 上跑完全部 token (break 只停消费端).
     func generateOneShot(prompt: String, maxTokens: Int? = nil) -> AsyncThrowingStream<String, Error> {
+        if let error = runtimeAbandonedError() {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
         guard let engine, isLoaded else {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
         }
@@ -980,6 +1019,34 @@ final class LiteRTBackend: InferenceService {
     }
 
     // MARK: - Private Helpers
+
+    private func runtimeAbandonedError() -> ModelBackendError? {
+        guard let runtimePoisonedReason else { return nil }
+        return .runtimeAbandoned(runtimePoisonedReason)
+    }
+
+    private func resetStateAfterRuntimeAbandon(notifyCatalog: Bool) {
+        kvSessionActive = false
+        sessionHasContext = false
+        liveModeActive = false
+        lastModelOutput = ""
+        lastKVPrefillTokens = 0
+        pendingTextSessionRestore = false
+        sessionGroupManagedMultimodal = false
+        currentEngineMode = .textOnly
+        loadedModelID = nil
+        isLoaded = false
+        isLoading = false
+        isGenerating = false
+        statusMessage = tr(
+            "推理运行时无响应，请重启 App 后再试。",
+            "Inference runtime stopped responding. Restart the app before retrying.",
+            "推論ランタイムが応答しません。Appを再起動してから再試行してください。"
+        )
+        if notifyCatalog {
+            onModelUnloaded?()
+        }
+    }
 
     private func ciImageToJPEG(_ ciImage: CIImage, maxDimension: Int = 1024) -> Data? {
         let context = CIContext()

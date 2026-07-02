@@ -902,10 +902,22 @@ extension AgentEngine {
            !staleTransaction.isTerminal,
            staleTransaction.elapsed >= 45 {
             let ageMs = Int(staleTransaction.elapsed * 1000)
+            setStatusMessage(tr(
+                "正在恢复上一轮无响应的生成...",
+                "Recovering the previous stalled response...",
+                "前回の応答停止を復旧しています..."
+            ))
             let recovered = await coordinator.recoverStuckGenerationIfBackendIdle(
                 minimumAge: 45,
                 reason: "backend_idle_timeout"
             )
+            if recovered != nil, coordinator.sessionState.canGenerate {
+                setStatusMessage(tr(
+                    "已恢复，正在发送...",
+                    "Recovered. Sending...",
+                    "復旧しました。送信しています..."
+                ))
+            }
             PCLog.transactionStuck(
                 transactionID: staleTransaction.id,
                 sessionID: sessionID,

@@ -57,6 +57,8 @@ public final class ModelRuntimeCoordinator {
     /// 用于 generating → ready 和 cancel → ready 回退时恢复 backend 信息。
     private var lastKnownBackend: String = "cpu"
 
+    private let generationTerminationTimeout: TimeInterval = 8
+
     private let log = Logger(subsystem: "PhoneClaw", category: "Coordinator")
 
     // MARK: - Init
@@ -233,7 +235,7 @@ public final class ModelRuntimeCoordinator {
     /// This handles the no-answer failure mode where an owner path returned before
     /// `finishTurn()`, leaving the coordinator in `.generating` even though no
     /// inference stream is active. If the backend is still generating, we request
-    /// cancellation and only reset KV after termination. A timeout unloads the
+    /// cancellation and only reset KV after termination. A timeout isolates the
     /// runtime instead of returning to `.ready` with unknown native state.
     public func recoverStuckGenerationIfBackendIdle(
         minimumAge: TimeInterval,
@@ -247,11 +249,11 @@ public final class ModelRuntimeCoordinator {
 
         if inference.isGenerating {
             inference.cancel()
-            let terminated = await txn.waitForTermination(timeout: 8)
+            let terminated = await txn.waitForTermination(timeout: generationTerminationTimeout)
             if !terminated {
-                abandonTimedOutGeneration(
+                await abandonTimedOutGeneration(
                     txn,
-                    message: "Generation timed out and the runtime is being unloaded.",
+                    message: "Generation timed out and the runtime was isolated. Restart the app before retrying.",
                     logDetail: "recoverStuckGenerationIfBackendIdle reason=\(reason)"
                 )
                 return txn
@@ -327,11 +329,11 @@ public final class ModelRuntimeCoordinator {
 
                 // 关键：等待 stream 真正终止。若底层不回调, 不能无限挂起。
                 // onComplete → finishTurn() 会 markTerminated(), 解除此 await。
-                let terminated = await txn.waitForTermination(timeout: 8)
+                let terminated = await txn.waitForTermination(timeout: generationTerminationTimeout)
                 if !terminated {
-                    abandonTimedOutGeneration(
+                    await abandonTimedOutGeneration(
                         txn,
-                        message: "Generation cancellation timed out and the runtime is being unloaded.",
+                        message: "Generation cancellation timed out and the runtime was isolated. Restart the app before retrying.",
                         logDetail: "cancelCurrentGeneration"
                     )
                     return
@@ -427,11 +429,11 @@ public final class ModelRuntimeCoordinator {
         _ txn: GenerationTransaction,
         message: String,
         logDetail: String
-    ) {
+    ) async {
         let runtimeError = RuntimeError(
             message: message,
             category: .other,
-            recoveryOptions: [.retry]
+            recoveryOptions: []
         )
 
         if currentTransaction?.id == txn.id {
@@ -441,11 +443,8 @@ public final class ModelRuntimeCoordinator {
             transition(to: .failed(runtimeError))
         }
 
-        let inference = self.inference
-        Task {
-            await inference.unloadAsync()
-        }
-        log.error("\(logDetail, privacy: .public) timed out for txn=\(txn.id.uuidString.prefix(8), privacy: .public); runtime unload scheduled")
+        await inference.abandonActiveRuntime(reason: message)
+        log.error("\(logDetail, privacy: .public) timed out for txn=\(txn.id.uuidString.prefix(8), privacy: .public); runtime isolated")
     }
 
 }

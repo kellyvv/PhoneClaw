@@ -7,6 +7,7 @@
 #   - MinimumOSVersion 不一致 → 审核警告
 #   - ITSAppUsesNonExemptEncryption 未设置 → TestFlight Missing Compliance
 #   - @rpath hard-link 指向不存在的裸 dylib → 启动崩溃
+#   - ActivityKit iOS 18-only ActivityStyle 强链接 → iOS 17 启动崩溃
 #
 # 用法:
 #   ./scripts/validate-ipa.sh /path/to/PhoneClaw.ipa
@@ -215,7 +216,45 @@ else
 fi
 echo ""
 
-# ── Check 6: Swift runtime dylib ─────────────────────
+# ── Check 6: ActivityKit iOS 18-only strong symbols ──
+echo "--- [D1] ActivityKit transient weak-link hazard ---"
+ACTIVITYKIT_CANDIDATES=""
+if [ -f "$BINARY" ]; then
+    ACTIVITYKIT_CANDIDATES="${ACTIVITYKIT_CANDIDATES}${BINARY}\n"
+fi
+
+while IFS= read -r bundle; do
+    EXECUTABLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$bundle/Info.plist" 2>/dev/null || echo "")
+    if [ -n "$EXECUTABLE" ] && [ -f "$bundle/$EXECUTABLE" ]; then
+        ACTIVITYKIT_CANDIDATES="${ACTIVITYKIT_CANDIDATES}${bundle}/${EXECUTABLE}\n"
+    fi
+done < <(find "$APP" \( -name "*.appex" -o -name "*.framework" \) -type d 2>/dev/null || true)
+
+STRONG_ACTIVITYKIT_TRANSIENT=""
+while IFS= read -r macho; do
+    [ -n "$macho" ] || continue
+    RELATIVE_MACHO="${macho#$APP/}"
+    HITS=$(nm -m -u "$macho" 2>/dev/null \
+        | grep -E '\(undefined\) external .*(ActivityKit0A5Style|ActivityStyle)' \
+        || true)
+    if [ -n "$HITS" ]; then
+        STRONG_ACTIVITYKIT_TRANSIENT="${STRONG_ACTIVITYKIT_TRANSIENT}${RELATIVE_MACHO}:\n$(echo "$HITS" | sed 's/^/    /')\n"
+    fi
+done < <(printf "%b" "$ACTIVITYKIT_CANDIDATES")
+
+if [ -n "$STRONG_ACTIVITYKIT_TRANSIENT" ]; then
+    echo "❌ Strong-linked ActivityKit ActivityStyle symbols found (iOS 17 dyld launch crash risk):"
+    printf "%b" "$STRONG_ACTIVITYKIT_TRANSIENT"
+    ERRORS=$((ERRORS + 1))
+elif [ -n "$ACTIVITYKIT_CANDIDATES" ]; then
+    echo "✅ No strong-linked ActivityKit ActivityStyle symbols in app, appex, or embedded frameworks"
+else
+    echo "⚠️  No Mach-O candidates found; ActivityKit symbol check skipped"
+    WARNINGS=$((WARNINGS + 1))
+fi
+echo ""
+
+# ── Check 7: Swift runtime dylib ─────────────────────
 echo "--- [F6/F7] Swift runtime handling ---"
 SWIFT_DYLIBS=$(find "$APP/Frameworks" -name "libswift*.dylib" 2>/dev/null || true)
 if [ -n "$SWIFT_DYLIBS" ]; then
@@ -227,7 +266,7 @@ else
 fi
 echo ""
 
-# ── Check 7: ITSAppUsesNonExemptEncryption ────────────
+# ── Check 8: ITSAppUsesNonExemptEncryption ────────────
 echo "--- [S1] Export compliance ---"
 ENCRYPTION=$(/usr/libexec/PlistBuddy -c "Print :ITSAppUsesNonExemptEncryption" "$APP/Info.plist" 2>/dev/null || echo "")
 if [ "$ENCRYPTION" = "false" ]; then
@@ -241,7 +280,7 @@ else
 fi
 echo ""
 
-# ── Check 8: Code signature ──────────────────────────
+# ── Check 9: Code signature ──────────────────────────
 echo "--- [S2/S3] Code signature ---"
 codesign -vvv "$APP" 2>&1 | head -5
 echo ""
@@ -263,7 +302,7 @@ else
 fi
 echo ""
 
-# ── Check 9: SwiftSupport ────────────────────────────
+# ── Check 10: SwiftSupport ───────────────────────────
 echo "--- SwiftSupport ---"
 if [[ "$INPUT" == *.ipa ]]; then
     if [ -d "$TMPDIR/SwiftSupport" ]; then

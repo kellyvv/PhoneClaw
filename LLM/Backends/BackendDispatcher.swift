@@ -84,6 +84,10 @@ final class BackendDispatcher: InferenceService {
         await active.unloadAsync()
     }
 
+    func abandonActiveRuntime(reason: String) async {
+        await active.abandonActiveRuntime(reason: reason)
+    }
+
     func cancel() {
         active.cancel()
     }

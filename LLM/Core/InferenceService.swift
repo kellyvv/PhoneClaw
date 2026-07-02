@@ -52,6 +52,13 @@ public protocol InferenceService: AnyObject {
     /// 后端（如 LiteRTBackend）不需要额外实现。
     func unloadAsync() async
 
+    /// 放弃一个已经无法在 bounded wait 内结束的原生 runtime。
+    ///
+    /// 该路径用于 generation/cancel 超时后的逃生舱。实现必须避免把
+    /// teardown 同步排进可能已挂死的原生 inference queue；无法安全恢复的
+    /// 后端应标记自身为不可再用并让后续 load/generate 快速失败。
+    func abandonActiveRuntime(reason: String) async
+
     /// 取消当前正在进行的推理。
     func cancel()
 
@@ -192,6 +199,7 @@ public protocol InferenceService: AnyObject {
 
 public extension InferenceService {
     func unloadAsync() async { unload() }
+    func abandonActiveRuntime(reason: String) async { cancel() }
     var activeCapabilities: ModelCapabilities? { nil }
     var lastKVPrefillTokens: Int { 0 }
     var kvSessionActive: Bool { false }
@@ -214,6 +222,7 @@ public enum ModelBackendError: LocalizedError {
     case modelNotLoaded
     case modelFileMissing(String)
     case memoryRisk(model: String, headroomMB: Int, recommendation: String)
+    case runtimeAbandoned(String)
 
     public var errorDescription: String? {
         switch self {
@@ -231,6 +240,11 @@ public enum ModelBackendError: LocalizedError {
             return tr(
                 "\(model) 当前剩余内存仅约 \(headroomMB) MB。\(recommendation)",
                 "\(model): only about \(headroomMB) MB of memory is available. \(recommendation)"
+            )
+        case .runtimeAbandoned(let reason):
+            return tr(
+                "推理运行时已因长时间无响应被隔离。请重启 App 后再试。原因: \(reason)",
+                "The inference runtime was isolated after it stopped responding. Restart the app before retrying. Reason: \(reason)"
             )
         }
     }

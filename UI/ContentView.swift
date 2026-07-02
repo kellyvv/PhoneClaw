@@ -1193,7 +1193,7 @@ struct ContentView: View {
                         pendingContextFollowUpAct = nil
                         pendingContextFollowUpDraft = nil
                         pendingContextFollowUpTargetItemID = nil
-                        Task { await send() }
+                        submitComposer()
                     } label: {
                         HStack(spacing: 5) {
                             Text(chipLabel).font(.system(size: 12, weight: .medium))
@@ -1478,7 +1478,7 @@ struct ContentView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: UIScale.pillTextSize, weight: .regular, design: .rounded))
                 .foregroundStyle(Theme.textPrimary)
-                .onSubmit { Task { await send() } }
+                .onSubmit { submitComposer() }
             #else
             composerTextMirror
 
@@ -1487,7 +1487,7 @@ struct ContentView: View {
                 .font(.system(size: UIScale.pillTextSize, weight: .regular, design: .rounded))
                 .foregroundStyle(Theme.textPrimary)
                 .focused($isInputFocused)
-                .onSubmit { Task { await send() } }
+                .onSubmit { submitComposer() }
             #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1539,11 +1539,7 @@ struct ContentView: View {
                 bgColor: Theme.bgHover,
                 fgColor: Theme.textSecondary,
                 action: {
-                    guard canSend else {
-                        showTransientTopNotice(modelUnavailableNoticeText)
-                        return
-                    }
-                    Task { await send() }
+                    submitComposer()
                 }
             )
         }
@@ -1739,7 +1735,7 @@ struct ContentView: View {
                             // Hold-to-talk 是"用语音口述文字"的语义, 录的音频只是 ASR 的输入,
                             // 不是给模型的附件. send() 默认会把 audioCapture 里的 snapshot
                             // 当附件带过去, 这里显式禁用, 让发出去的就是纯文本消息。
-                            await send(includeAudio: false)
+                            submitComposer(includeAudio: false)
                         }
                     }
             )
@@ -1891,10 +1887,6 @@ struct ContentView: View {
             && !engine.isModelGenerating
     }
 
-    private var canSend: Bool {
-        hasComposedInput && !engine.isProcessing && engine.isModelReady
-    }
-
     /// 当前选中模型的能力声明。UI 按它 gate Live / 思考 / MTP 等按钮显示。
     /// 找不到对应 descriptor (理论上不可能) 时返回默认全 false 能力, 把按钮全藏掉,
     /// 避免误显示无效按钮把 UX 搞乱。
@@ -1922,10 +1914,43 @@ struct ContentView: View {
         engine.isProcessing || engine.isModelGenerating
     }
 
+    private var generationBusyNoticeText: String {
+        tr(
+            "上一轮还在生成，请稍后再发送。",
+            "A response is still generating. Send again shortly.",
+            "前の応答を生成中です。少し待ってから送信してください。"
+        )
+    }
+
+    private func submitComposer(includeAudio: Bool = true) {
+        guard hasComposedInput else { return }
+        guard !engine.isProcessing, !engine.isModelGenerating else {
+            showTransientTopNotice(
+                generationBusyNoticeText,
+                symbolName: "hourglass",
+                isWarning: true
+            )
+            return
+        }
+        guard engine.isModelReady else {
+            showTransientTopNotice(modelUnavailableNoticeText)
+            return
+        }
+        Task { await send(includeAudio: includeAudio) }
+    }
+
     /// `includeAudio = false`: hold-to-talk 这种"用语音口述文字"的入口用,
     /// 录音只作 ASR 输入, 不当附件发给模型. 内部还是会显式 consume / 清理
     /// audioCapture 里的 snapshot, 防止下一轮误带。
     private func send(includeAudio: Bool = true) async {
+        guard !engine.isProcessing, !engine.isModelGenerating else {
+            showTransientTopNotice(
+                generationBusyNoticeText,
+                symbolName: "hourglass",
+                isWarning: true
+            )
+            return
+        }
         guard engine.isModelReady else {
             showTransientTopNotice(
                 tr("模型加载中，请稍候", "Model is loading, please wait", "モデルを読み込み中です"),
