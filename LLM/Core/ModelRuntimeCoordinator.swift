@@ -227,25 +227,39 @@ public final class ModelRuntimeCoordinator {
         return txn
     }
 
-    /// Recover a non-terminal transaction only when the backend has already stopped.
+    /// Recover a non-terminal transaction when the backend has stopped or failed
+    /// to honor cancellation within a bounded wait.
     ///
     /// This handles the no-answer failure mode where an owner path returned before
     /// `finishTurn()`, leaving the coordinator in `.generating` even though no
-    /// inference stream is active. It deliberately refuses to recover while the
-    /// backend is still generating, because resetting KV before stream termination
-    /// is unsafe for LiteRT.
+    /// inference stream is active. If the backend is still generating, we request
+    /// cancellation and only reset KV after termination. A timeout unloads the
+    /// runtime instead of returning to `.ready` with unknown native state.
     public func recoverStuckGenerationIfBackendIdle(
         minimumAge: TimeInterval,
         reason: String
     ) async -> GenerationTransaction? {
         guard let txn = currentTransaction,
               !txn.isTerminal,
-              txn.elapsed >= minimumAge,
-              !inference.isGenerating else {
+              txn.elapsed >= minimumAge else {
             return nil
         }
 
-        txn.markTerminated(reason: .error(reason))
+        if inference.isGenerating {
+            inference.cancel()
+            let terminated = await txn.waitForTermination(timeout: 8)
+            if !terminated {
+                abandonTimedOutGeneration(
+                    txn,
+                    message: "Generation timed out and the runtime is being unloaded.",
+                    logDetail: "recoverStuckGenerationIfBackendIdle reason=\(reason)"
+                )
+                return txn
+            }
+        } else {
+            txn.markTerminated(reason: .error(reason))
+        }
+
         if txn.didBeginStreaming {
             await inference.resetKVSession()
         }
@@ -311,9 +325,17 @@ public final class ModelRuntimeCoordinator {
             if needsStreamWait {
                 inference.cancel()
 
-                // 关键：等待 stream 真正终止
-                // onComplete → finishTurn() 会 markTerminated(), 解除此 await
-                await txn.termination
+                // 关键：等待 stream 真正终止。若底层不回调, 不能无限挂起。
+                // onComplete → finishTurn() 会 markTerminated(), 解除此 await。
+                let terminated = await txn.waitForTermination(timeout: 8)
+                if !terminated {
+                    abandonTimedOutGeneration(
+                        txn,
+                        message: "Generation cancellation timed out and the runtime is being unloaded.",
+                        logDetail: "cancelCurrentGeneration"
+                    )
+                    return
+                }
 
                 // stream 已终止，reset KV
                 await inference.resetKVSession()
@@ -344,6 +366,9 @@ public final class ModelRuntimeCoordinator {
             return // nothing to unload
         case .generating:
             await cancelCurrentGeneration()
+            if case .failed = sessionState {
+                return
+            }
         default:
             break
         }
@@ -396,6 +421,31 @@ public final class ModelRuntimeCoordinator {
             // In release, force the transition anyway to avoid deadlocking
         }
         sessionState = newState
+    }
+
+    private func abandonTimedOutGeneration(
+        _ txn: GenerationTransaction,
+        message: String,
+        logDetail: String
+    ) {
+        let runtimeError = RuntimeError(
+            message: message,
+            category: .other,
+            recoveryOptions: [.retry]
+        )
+
+        if currentTransaction?.id == txn.id {
+            currentTransaction = nil
+        }
+        if case .generating = sessionState {
+            transition(to: .failed(runtimeError))
+        }
+
+        let inference = self.inference
+        Task {
+            await inference.unloadAsync()
+        }
+        log.error("\(logDetail, privacy: .public) timed out for txn=\(txn.id.uuidString.prefix(8), privacy: .public); runtime unload scheduled")
     }
 
 }

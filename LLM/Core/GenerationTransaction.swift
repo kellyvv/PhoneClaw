@@ -238,6 +238,32 @@ public final class GenerationTransaction: @unchecked Sendable {
         }
     }
 
+    /// Await terminal state for a bounded time.
+    ///
+    /// Returns false when the underlying stream failed to report completion in
+    /// time. Timeout is only an observation; it does not register or resume
+    /// termination waiters, and it must not be treated as proof that native
+    /// generation stopped.
+    public func waitForTermination(timeout seconds: TimeInterval) async -> Bool {
+        if isTerminal { return true }
+
+        let timeout = max(seconds, 0)
+        guard timeout > 0 else { return isTerminal }
+
+        let deadline = Date.now.addingTimeInterval(timeout)
+        while !isTerminal {
+            if Task.isCancelled { return isTerminal }
+
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return isTerminal }
+
+            let sleepSeconds = max(0.001, min(remaining, 0.05))
+            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+        }
+
+        return true
+    }
+
     // MARK: - Queries
 
     /// Whether the transaction has reached a terminal state.

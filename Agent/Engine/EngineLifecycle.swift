@@ -438,10 +438,15 @@ extension AgentEngine {
         // 4. Async: wait for stream termination → reset KV safely.
         //    coordinator.cancelCurrentGeneration() handles the full cancel lifecycle:
         //    await txn.termination → resetKVSession() → transition to .ready.
+        let cancelledTurnContext = activeTurnContext
         Task { [weak self] in
             await self?.coordinator.cancelCurrentGeneration()
             await MainActor.run {
-                self?.activeTurnContext = nil
+                guard let self else { return }
+                if cancelledTurnContext == nil
+                    || self.activeTurnContext?.transactionID == cancelledTurnContext?.transactionID {
+                    self.activeTurnContext = nil
+                }
             }
         }
 

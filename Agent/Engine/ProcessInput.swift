@@ -51,9 +51,7 @@ extension AgentEngine {
                 reason: "is_processing",
                 isFirstMessage: isFirstMessage
             )
-            if !inference.isGenerating {
-                appendGenerationBusyMessage()
-            }
+            appendGenerationBusyMessage()
             return
         }
 
@@ -1001,10 +999,19 @@ extension AgentEngine {
                 coordinator.completeGeneration()
             }
         }
-        isProcessing = false
-        if context == nil || activeTurnContext?.transactionID == context?.transactionID {
+        let ownsActiveTurn: Bool
+        if let context {
+            ownsActiveTurn = activeTurnContext == nil || activeTurnContext?.transactionID == context.transactionID
+        } else {
+            ownsActiveTurn = activeTurnContext == nil
+        }
+
+        if ownsActiveTurn {
+            isProcessing = false
             activeTurnTask = nil
             activeTurnContext = nil
+        } else {
+            isProcessing = activeTurnContext != nil
         }
     }
 
@@ -1088,9 +1095,9 @@ extension AgentEngine {
 
     func appendGenerationBusyMessage() {
         let message = tr(
-            "上一轮还在收尾，请稍后重试。",
-            "The previous turn is still finishing. Please try again shortly.",
-            "前の応答がまだ終了処理中です。少し待ってからもう一度お試しください。"
+            "上一轮还在生成，请稍后重试。",
+            "The previous response is still generating. Please try again shortly.",
+            "前の応答を生成中です。少し待ってからもう一度お試しください。"
         )
         if messages.last?.role == .system,
            messages.last?.content == message {

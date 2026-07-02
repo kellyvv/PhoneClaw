@@ -116,6 +116,60 @@ final class GenerationTransactionTests: XCTestCase {
         XCTAssertTrue(txn.isTerminal)
     }
 
+    func testWaitForTerminationReturnsTrueWhenTerminatedBeforeTimeout() async {
+        let txn = GenerationTransaction(modelID: "test")
+        txn.begin()
+
+        Task {
+            try? await Task.sleep(for: .milliseconds(20))
+            txn.markTerminated(reason: .userCancelled)
+        }
+
+        let didTerminate = await txn.waitForTermination(timeout: 1)
+        XCTAssertTrue(didTerminate)
+        XCTAssertTrue(txn.isTerminal)
+    }
+
+    func testWaitForTerminationReturnsFalseAfterTimeout() async {
+        let txn = GenerationTransaction(modelID: "test")
+        txn.begin()
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let didTerminate = await txn.waitForTermination(timeout: 0.02)
+        let elapsed = start.duration(to: clock.now)
+
+        XCTAssertFalse(didTerminate)
+        XCTAssertFalse(txn.isTerminal)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(10))
+
+        txn.markTerminated(reason: .error("test_cleanup"))
+    }
+
+    func testWaitForTerminationTimeoutDoesNotResumeTerminationAwaiters() async {
+        let txn = GenerationTransaction(modelID: "test")
+        txn.begin()
+        let didResume = ResumeFlag()
+
+        let waiter = Task {
+            await txn.termination
+            await didResume.setTrue()
+        }
+
+        let didTerminate = await txn.waitForTermination(timeout: 0.02)
+        try? await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertFalse(didTerminate)
+        XCTAssertFalse(txn.isTerminal)
+        let resumedBeforeTermination = await didResume.value
+        XCTAssertFalse(resumedBeforeTermination)
+
+        txn.markTerminated(reason: .error("test_cleanup"))
+        await waiter.value
+        let resumedAfterTermination = await didResume.value
+        XCTAssertTrue(resumedAfterTermination)
+    }
+
     func testMultipleAwaitersAllResume() async {
         let txn = GenerationTransaction(modelID: "test")
         txn.begin()
@@ -147,5 +201,15 @@ final class GenerationTransactionTests: XCTestCase {
             txn.markTerminated(reason: reason)
             XCTAssertEqual(txn.state, .terminated(reason: reason))
         }
+    }
+}
+
+private actor ResumeFlag {
+    private var didResume = false
+
+    var value: Bool { didResume }
+
+    func setTrue() {
+        didResume = true
     }
 }

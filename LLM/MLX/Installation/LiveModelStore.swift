@@ -7,6 +7,7 @@ import Foundation
 // finalized into Documents/models/<directoryName>/ only after required files pass.
 
 @Observable
+@MainActor
 final class LiveModelStore {
     static let shared = LiveModelStore()
 
@@ -34,7 +35,9 @@ final class LiveModelStore {
     }
 
     func refreshState() {
-        cleanupLegacyPartialsWithoutManifest()
+        Task.detached(priority: .utility) {
+            Self.cleanupLegacyPartialsWithoutManifest()
+        }
         if LiveModelDefinition.isAvailable {
             installState = .downloaded
             downloadMetrics = nil
@@ -58,7 +61,7 @@ final class LiveModelStore {
 
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.runDownloadAll()
+            await self.runDownloadAllOffMainActor()
         }
         currentTask = task
         await task.value
@@ -71,23 +74,27 @@ final class LiveModelStore {
         }
     }
 
-    @MainActor
     func removeAll() async throws {
         cancelDownload()
+        try await Self.removeAllAssetsOffMainActor()
+        installState = .notInstalled
+        downloadMetrics = nil
+        resumableAssetCount = 0
+    }
+
+    nonisolated private static func removeAllAssetsOffMainActor() async throws {
+        let manifestStore = Self.makeManifestStore()
         for asset in LiveModelDefinition.all {
             if let resolved = LiveModelDefinition.resolve(for: asset),
                resolved.path.hasPrefix(ModelPaths.documentsRoot().path) {
                 try? FileManager.default.removeItem(at: resolved)
             }
             try? FileManager.default.removeItem(at: LiveModelDefinition.partialDirectory(for: asset))
-            try await manifestStore().purge(assetID: asset.id)
+            try await manifestStore.purge(assetID: asset.id)
         }
-        installState = .notInstalled
-        downloadMetrics = nil
-        resumableAssetCount = 0
     }
 
-    private func runDownloadAll() async {
+    nonisolated private func runDownloadAllOffMainActor() async {
         do {
             try Task.checkCancellation()
             let fm = FileManager.default
@@ -95,7 +102,7 @@ final class LiveModelStore {
             if !fm.fileExists(atPath: modelsRoot.path) {
                 try fm.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
             }
-            cleanupLegacyPartialsWithoutManifest()
+            Self.cleanupLegacyPartialsWithoutManifest()
 
             await MainActor.run {
                 self.installState = .checkingSource
@@ -115,27 +122,34 @@ final class LiveModelStore {
             }
 
             let plans = try await LiveDownloadPlanner.makePlans(for: missingAssets)
-            let seededSnapshots = await initialResumeSnapshots(for: plans)
+            let manifestStore = Self.makeManifestStore()
+            let downloader = ResumableAssetDownloader(
+                manifestStore: manifestStore,
+                observer: LiveDownloadObserver(store: self)
+            )
+            let seededSnapshots = await Self.initialResumeSnapshots(for: plans, manifestStore: manifestStore)
             await MainActor.run {
                 self.configureAggregate(plans, seededSnapshots: seededSnapshots)
             }
 
             for plan in plans {
                 try Task.checkCancellation()
-                let store = manifestStore()
-                let stagingDirectory = try await store.stagingDirectory(for: plan.liveAsset.id)
+                let stagingDirectory = try await manifestStore.stagingDirectory(for: plan.liveAsset.id)
                 let asset = plan.downloadAsset(
                     destinationDirectory: stagingDirectory,
                     preservesWorkspaceOnCompletion: true
                 )
 
-                let task = Task<DownloadProgressSnapshot, Error> { [weak self] in
-                    guard let self else { throw CancellationError() }
-                    return try await self.downloader().download(asset: asset)
+                let task = Task<DownloadProgressSnapshot, Error> {
+                    try await downloader.download(asset: asset)
                 }
-                activeTasks[plan.liveAsset.id] = task
+                await MainActor.run {
+                    self.activeTasks[plan.liveAsset.id] = task
+                }
                 let snapshot = try await task.value
-                activeTasks[plan.liveAsset.id] = nil
+                await MainActor.run {
+                    self.activeTasks[plan.liveAsset.id] = nil
+                }
 
                 try LiveModelInstallFinalizer.validateRequiredFiles(
                     requiredFiles: plan.liveAsset.requiredFiles,
@@ -146,7 +160,7 @@ final class LiveModelStore {
                     stagingDirectory: stagingDirectory,
                     finalDirectory: LiveModelDefinition.downloadedDirectory(for: plan.liveAsset)
                 )
-                try await store.purge(assetID: plan.liveAsset.id)
+                try await manifestStore.purge(assetID: plan.liveAsset.id)
 
                 await MainActor.run {
                     self.applyCompletedSnapshot(snapshot)
@@ -170,9 +184,12 @@ final class LiveModelStore {
                 self.refreshState()
             }
         } catch {
+            let message = await MainActor.run {
+                self.userVisibleErrorMessage(for: error)
+            }
             await MainActor.run {
                 self.downloadMetrics = nil
-                self.installState = .failed(self.userVisibleErrorMessage(for: error))
+                self.installState = .failed(message)
                 self.currentTask = nil
                 self.activeTasks.removeAll()
             }
@@ -242,12 +259,13 @@ final class LiveModelStore {
         return total
     }
 
-    private func initialResumeSnapshots(
-        for plans: [LiveAssetDownloadPlan]
+    nonisolated private static func initialResumeSnapshots(
+        for plans: [LiveAssetDownloadPlan],
+        manifestStore: DownloadManifestStore
     ) async -> [String: DownloadProgressSnapshot] {
         var snapshots: [String: DownloadProgressSnapshot] = [:]
         for plan in plans {
-            guard let state = try? await manifestStore().resumeState(for: plan.liveAsset.id),
+            guard let state = try? await manifestStore.resumeState(for: plan.liveAsset.id),
                   state.downloadedBytes > 0 else {
                 continue
             }
@@ -269,16 +287,15 @@ final class LiveModelStore {
     }
 
     private func refreshResumableStates() {
-        Task { [weak self] in
-            guard let self else { return }
-
+        Task.detached(priority: .utility) { [weak self] in
             var count = 0
             var downloadedBytes: Int64 = 0
             var totalBytes: Int64 = 0
             var hasUnknownTotal = false
+            let manifestStore = Self.makeManifestStore()
 
             for asset in LiveModelDefinition.all where LiveModelDefinition.resolve(for: asset) == nil {
-                guard let state = try? await self.manifestStore().resumeState(for: asset.id) else {
+                guard let state = try? await manifestStore.resumeState(for: asset.id) else {
                     continue
                 }
                 count += 1
@@ -291,6 +308,7 @@ final class LiveModelStore {
             }
 
             await MainActor.run {
+                guard let self else { return }
                 guard !LiveModelDefinition.isAvailable else {
                     self.resumableAssetCount = 0
                     self.downloadMetrics = nil
@@ -314,7 +332,7 @@ final class LiveModelStore {
         }
     }
 
-    private func cleanupLegacyPartialsWithoutManifest() {
+    nonisolated private static func cleanupLegacyPartialsWithoutManifest() {
         for asset in LiveModelDefinition.all {
             let partial = LiveModelDefinition.partialDirectory(for: asset)
             guard FileManager.default.fileExists(atPath: partial.path) else { continue }
@@ -324,11 +342,15 @@ final class LiveModelStore {
         }
     }
 
-    private func manifestPath(for assetID: String) -> URL {
+    nonisolated private static func manifestPath(for assetID: String) -> URL {
         ModelPaths.documentsRoot()
             .appendingPathComponent(DownloadManifestStore.workspaceDirectoryName, isDirectory: true)
             .appendingPathComponent(assetID, isDirectory: true)
             .appendingPathComponent(DownloadManifestStore.manifestFileName, isDirectory: false)
+    }
+
+    nonisolated private static func makeManifestStore() -> DownloadManifestStore {
+        DownloadManifestStore(rootDirectory: ModelPaths.documentsRoot())
     }
 
     private func userVisibleErrorMessage(for error: Error) -> String {

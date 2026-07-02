@@ -47,7 +47,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
             return ""
         }
         return afterLiveModeCover
-            .components(separatedBy: ".fullScreenCover(isPresented: $showConfigurations)")
+            .components(separatedBy: ".fullScreenCover(isPresented: $showConfigurations")
             .first ?? afterLiveModeCover
     }
 
@@ -109,16 +109,20 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(gateway.contains("host == \"localhost\" || host == \"127.0.0.1\" || host == \"::1\""))
     }
 
-    func testStuckGenerationRecoveryOnlyRunsWhenBackendIsIdle() throws {
+    func testStuckGenerationRecoveryCancelsActiveBackendBeforeRecovering() throws {
         let recovery = try coordinatorRecoverySource()
 
         XCTAssertTrue(recovery.contains("!txn.isTerminal"))
         XCTAssertTrue(recovery.contains("txn.elapsed >= minimumAge"))
-        XCTAssertTrue(recovery.contains("!inference.isGenerating"))
+        XCTAssertTrue(recovery.contains("if inference.isGenerating {"))
+        XCTAssertTrue(recovery.contains("inference.cancel()"))
+        XCTAssertTrue(recovery.contains("waitForTermination(timeout: 8)"))
+        XCTAssertTrue(recovery.contains("abandonTimedOutGeneration("))
+        XCTAssertFalse(recovery.contains("!inference.isGenerating"))
         XCTAssertTrue(recovery.contains("return nil"))
     }
 
-    func testStuckGenerationRecoveryTerminatesTxnAndPreservesKVOrdering() throws {
+    func testStuckGenerationRecoveryOnlyTerminatesTxnAfterBackendStopsAndPreservesKVOrdering() throws {
         let recovery = try coordinatorRecoverySource()
 
         XCTAssertTrue(recovery.contains("txn.markTerminated(reason: .error(reason))"))
@@ -126,12 +130,20 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(recovery.contains("await inference.resetKVSession()"))
         XCTAssertTrue(recovery.contains("if case .generating(let modelID, _) = sessionState {"))
         XCTAssertTrue(recovery.contains("transition(to: .ready(modelID: modelID, backend: lastKnownBackend))"))
+        XCTAssertTrue(recovery.contains("let terminated = await txn.waitForTermination(timeout: 8)"))
+        XCTAssertTrue(recovery.contains("if !terminated {"))
 
         let terminateRange = try XCTUnwrap(recovery.range(of: "txn.markTerminated(reason: .error(reason))"))
         let resetRange = try XCTUnwrap(recovery.range(of: "await inference.resetKVSession()"))
         let readyRange = try XCTUnwrap(recovery.range(of: "transition(to: .ready(modelID: modelID, backend: lastKnownBackend))"))
         XCTAssertLessThan(terminateRange.lowerBound, resetRange.lowerBound)
         XCTAssertLessThan(resetRange.lowerBound, readyRange.lowerBound)
+
+        let timeoutStart = try XCTUnwrap(recovery.range(of: "if !terminated {"))
+        let timeoutEnd = try XCTUnwrap(recovery.range(of: "} else {", range: timeoutStart.upperBound..<recovery.endIndex))
+        let timeoutBranch = String(recovery[timeoutStart.lowerBound..<timeoutEnd.lowerBound])
+        XCTAssertFalse(timeoutBranch.contains("markTerminated"))
+        XCTAssertTrue(timeoutBranch.contains("abandonTimedOutGeneration("))
     }
 
     func testBackgroundDownloadsCanRehydrateColdCompletedTasks() throws {
@@ -881,7 +893,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertFalse(contentView.contains("guard !engine.isLiveLandTurnActive else { return }"))
         XCTAssertFalse(contentView.contains(".fullScreenCover(isPresented: $showLiveLand)"))
         XCTAssertFalse(contentView.contains("LiveLandSessionView("))
-        XCTAssertTrue(contentView.contains("private func enterLiveLand()"))
+        XCTAssertTrue(contentView.contains("private func enterLiveLand(showLoadingNotice: Bool = true)"))
         XCTAssertTrue(contentView.contains("showLiveLand = true"))
         XCTAssertFalse(contentView.contains("LiveWarmPool.shared.cancelPrewarm()"))
         XCTAssertTrue(contentView.contains("await liveLandRuntime.start(agentEngine: engine)"))
@@ -907,7 +919,8 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(bridge.contains("entryPoint: entryPoint ?? self.entryPoint"))
         XCTAssertTrue(bridge.contains("func presentTransientResult("))
         XCTAssertTrue(bridge.contains(") async -> Bool"))
-        XCTAssertTrue(bridge.contains("style: .transient"))
+        XCTAssertFalse(bridge.contains("style: .transient"))
+        XCTAssertTrue(bridge.contains("transient result request disabled for iOS 17/18 compatibility"))
         XCTAssertTrue(bridge.contains("publishExpandedResultAlert(content: content)"))
         XCTAssertFalse(bridge.contains("standard result publish"))
         XCTAssertFalse(bridge.contains("ended standard activity before transient result"))
