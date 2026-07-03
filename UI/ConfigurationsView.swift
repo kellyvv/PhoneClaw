@@ -698,7 +698,7 @@ struct ConfigurationsView: View {
 
         switch state {
         case .downloaded, .bundled:
-            return true
+            return engine.modelCanLoad(model.id)
         default:
             return false
         }
@@ -787,6 +787,9 @@ struct ConfigurationsView: View {
 
         switch state {
         case .downloaded, .bundled:
+            if let risk = engine.modelLoadRiskMessage(for: model.id) {
+                return tr("内存不足 · \(risk)", "Memory limited · \(risk)", "メモリ不足 · \(risk)")
+            }
             if let recommendationDetail {
                 return tr("已下载 · \(recommendationDetail.zh)", "Downloaded · \(recommendationDetail.en)", "ダウンロード済み · \(recommendationDetail.en)")
             }
@@ -1674,6 +1677,10 @@ struct ConfigurationsView: View {
                 "Choose an installed model, or download the current model first.",
                 "ダウンロード済みのモデルを選ぶか、先に現在のモデルをダウンロードしてください。"
             )
+            return false
+        }
+        if let risk = engine.modelLoadRiskMessage(for: selectedModelID) {
+            modelSelectionMessage = risk
             return false
         }
 

@@ -280,6 +280,22 @@ extension AgentEngine {
                 messages.append(ChatMessage(role: .assistant, content: "▍", skillName: stickyEligibleSkillID))
                 msgIndex = messages.count - 1
             }
+            if let risk = runtimeMemoryRiskMessage(for: catalog.selectedModel.id, context: .multimodalInput) {
+                if messages.indices.contains(msgIndex) {
+                    messages[msgIndex].update(role: .system, content: "❌ \(risk)")
+                }
+                recordCompletedObservation(
+                    plan: makePromptPlan(
+                        prompt: normalizedText,
+                        shape: .multimodal,
+                        history: messages,
+                        historyDepth: 0
+                    ),
+                    memoryFloorHit: true
+                )
+                finishTurn(context: turnContext, error: risk)
+                return
+            }
             // Pure-vision path 默认返回空 system prompt (见 PromptBuilder.multimodalSystemPrompt),
             // 空字符串时跳过 .system(...) 注入, 让 Gemma 4 只看 image + user text,
             // 避免任何 system 框架把小模型带进"请提供图片"漂移.

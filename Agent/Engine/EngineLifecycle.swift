@@ -239,6 +239,26 @@ extension AgentEngine {
             return false
         }
         return modelHasRunnableArtifact(model)
+            && RuntimeMemoryAdmission.rejection(for: model, context: .loadText) == nil
+    }
+
+    func modelLoadRiskMessage(for modelID: String) -> String? {
+        guard let model = availableModels.first(where: { $0.id == modelID }),
+              modelHasRunnableArtifact(model) else {
+            return nil
+        }
+        return RuntimeMemoryAdmission.rejectionMessage(for: model, context: .loadText)
+    }
+
+    func runtimeMemoryRiskMessage(
+        for modelID: String,
+        context: RuntimeMemoryAdmissionContext
+    ) -> String? {
+        guard let model = availableModels.first(where: { $0.id == modelID }),
+              modelHasRunnableArtifact(model) else {
+            return nil
+        }
+        return RuntimeMemoryAdmission.rejectionMessage(for: model, context: context)
     }
 
     func installedModelID(preferredIDs: [String?]) -> String? {
@@ -246,7 +266,7 @@ extension AgentEngine {
             guard let model = availableModels.first(where: { $0.id == modelID }) else {
                 continue
             }
-            guard modelHasRunnableArtifact(model) else {
+            guard modelCanLoad(model.id) else {
                 continue
             }
             return model.id
@@ -268,7 +288,7 @@ extension AgentEngine {
         guard model.artifactKind != .foundationModels else {
             return false
         }
-        return modelHasRunnableArtifact(model)
+        return modelCanLoad(model.id)
     }
 
     @discardableResult
@@ -278,7 +298,7 @@ extension AgentEngine {
         }
 
         if let currentModel = availableModels.first(where: { $0.id == config.selectedModelID }),
-           modelHasRunnableArtifact(currentModel) {
+           modelCanLoad(currentModel.id) {
             _ = catalog.select(modelID: currentModel.id)
             return false
         }
@@ -308,7 +328,11 @@ extension AgentEngine {
         let backend = config.preferredBackend
         let speculative = config.enableSpeculativeDecoding
         guard modelCanLoad(selectedModelID) else {
-            log("[Model] reload skipped: \(selectedModelID) is not installed")
+            if let risk = modelLoadRiskMessage(for: selectedModelID) {
+                log("[Model] reload skipped: \(risk)")
+            } else {
+                log("[Model] reload skipped: \(selectedModelID) is not installed")
+            }
             return
         }
         // 持久化用户选择 — 单一入口, 任何 caller (ConfigurationsView.applySettings,

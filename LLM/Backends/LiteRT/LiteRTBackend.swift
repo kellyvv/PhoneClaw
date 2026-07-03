@@ -175,6 +175,13 @@ final class LiteRTBackend: InferenceService {
         // 已加载同一模型 **且** 同一 mode — no-op
         if isLoaded, loadedModelID == modelID, currentEngineMode == mode { return }
 
+        if let descriptor = ModelDescriptor.allModels.first(where: { $0.id == modelID }) {
+            try RuntimeMemoryAdmission.preflight(
+                model: descriptor,
+                context: mode == .multimodal ? .loadMultimodal : .loadText
+            )
+        }
+
         // 如果已加载 (不同模型 或 不同 mode), 先 unload
         if isLoaded { unload() }
 

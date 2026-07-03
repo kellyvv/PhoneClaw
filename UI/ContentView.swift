@@ -963,13 +963,25 @@ struct ContentView: View {
     }
 
     private var modelUnavailableNoticeText: String {
-        hasNoUsableModel
+        if let risk = engine.modelLoadRiskMessage(for: engine.config.selectedModelID) {
+            return risk
+        }
+        return hasNoUsableModel
             ? tr("请先下载模型", "Download a model first", "先にモデルをダウンロード")
             : tr("模型加载中，请稍候", "Model is loading, please wait", "モデルを読み込み中です")
     }
 
     private var activeModelDownloadHint: TopStatusHint? {
         let selectedModel = engine.catalog.selectedModel
+        if let risk = engine.modelLoadRiskMessage(for: selectedModel.id) {
+            return .init(
+                id: "runtime-memory-risk-\(selectedModel.id)",
+                text: risk,
+                symbolName: "memorychip",
+                showsProgress: false,
+                isWarning: true
+            )
+        }
         if engine.modelCanLoad(selectedModel.id) {
             return nil
         }
@@ -2007,6 +2019,10 @@ struct ContentView: View {
             showTransientTopNotice(tr("当前模型不支持 LIVE", "Current model does not support LIVE", "現在のモデルは LIVE に非対応"))
             return
         }
+        if let risk = engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive) {
+            showTransientTopNotice(risk, symbolName: "memorychip", isWarning: true)
+            return
+        }
 
         stopLiveLand()
         showLiveMode = true
@@ -2035,6 +2051,10 @@ struct ContentView: View {
             return
         }
         pendingLiveLandEntryAfterModelLoad = false
+        if let risk = engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive) {
+            showTransientTopNotice(risk, symbolName: "memorychip", isWarning: true)
+            return
+        }
         guard !showLiveLand else { return }
 
         showLiveMode = false

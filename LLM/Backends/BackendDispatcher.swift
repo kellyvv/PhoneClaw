@@ -43,6 +43,8 @@ final class BackendDispatcher: InferenceService {
     /// 协议要求的所有方法/属性都转发到这里。
     private var active: any InferenceService
 
+    private var activeModel: ModelDescriptor?
+
     // MARK: - Routing
 
     @ObservationIgnored
@@ -70,18 +72,25 @@ final class BackendDispatcher: InferenceService {
     // MARK: - InferenceService: Lifecycle
 
     func load(modelID: String) async throws {
+        let descriptor = modelLookup(modelID)
+        if let descriptor {
+            try RuntimeMemoryAdmission.preflight(model: descriptor, context: .loadText)
+        }
         try await switchActive(forModelID: modelID)
         try await active.load(modelID: modelID)
+        activeModel = descriptor
     }
 
     func unload() {
         active.unload()
+        activeModel = nil
     }
 
     /// 异步卸载 — 转发到 active backend 的 unloadAsync。
     /// Coordinator.switchBackend() 调此方法获得 "teardown 完成" 信号。
     func unloadAsync() async {
         await active.unloadAsync()
+        activeModel = nil
     }
 
     func abandonActiveRuntime(reason: String) async {
@@ -93,6 +102,9 @@ final class BackendDispatcher: InferenceService {
     }
 
     func enterLiveMode(systemPrompt: String?) async throws {
+        if let activeModel {
+            try RuntimeMemoryAdmission.preflight(model: activeModel, context: .enterLive)
+        }
         try await active.enterLiveMode(systemPrompt: systemPrompt)
     }
 
@@ -116,7 +128,13 @@ final class BackendDispatcher: InferenceService {
         prompt: String,
         systemPrompt: String
     ) -> AsyncThrowingStream<String, Error> {
-        active.generateMultimodal(
+        if let activeModel,
+           let error = RuntimeMemoryAdmission.rejection(for: activeModel, context: .multimodalInput) {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: error)
+            }
+        }
+        return active.generateMultimodal(
             images: images,
             audios: audios,
             prompt: prompt,
@@ -252,6 +270,7 @@ final class BackendDispatcher: InferenceService {
         }
 
         active = target
+        activeModel = nil
     }
 }
 

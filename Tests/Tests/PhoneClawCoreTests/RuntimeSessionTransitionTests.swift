@@ -12,6 +12,17 @@ import XCTest
 //      report correctly for each state shape
 
 final class RuntimeSessionTransitionTests: XCTestCase {
+    private var repoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // PhoneClawCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+    }
+
+    private func source(_ relativePath: String) throws -> String {
+        try String(contentsOf: repoRoot.appendingPathComponent(relativePath), encoding: .utf8)
+    }
 
     // MARK: - Legal transitions (per plan §4.2 state diagram)
 
@@ -153,5 +164,36 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         XCTAssertEqual(err.recoveryOptions.count, 2)
         XCTAssertEqual(err.recoveryOptions[0], .switchBackend("cpu"))
         XCTAssertEqual(err.recoveryOptions[1], .retry)
+    }
+
+    // MARK: - Runtime memory admission
+
+    func testRuntimeMemoryAdmissionPolicyCoversLowRAME4BMultimodalAndLive() throws {
+        let memoryStats = try source("LLM/MLX/Core/MemoryStats.swift")
+
+        XCTAssertTrue(memoryStats.contains("static let lowRAMDevicePhysicalMB = 6_500"))
+        XCTAssertTrue(memoryStats.contains("case loadText"))
+        XCTAssertTrue(memoryStats.contains("case loadMultimodal"))
+        XCTAssertTrue(memoryStats.contains("case multimodalInput"))
+        XCTAssertTrue(memoryStats.contains("case enterLive"))
+        XCTAssertTrue(memoryStats.contains("if model.id == ModelDescriptor.gemma4E4B.id"))
+        XCTAssertTrue(memoryStats.contains("sample.isLowRAMDevice"))
+        XCTAssertTrue(memoryStats.contains("model.family == .gemma4"))
+        XCTAssertTrue(memoryStats.contains("LIVE keeps extra audio/vision runtime resident"))
+    }
+
+    func testRuntimeMemoryAdmissionIsEnforcedBeforeHeavyRuntimeWork() throws {
+        let backendDispatcher = try source("LLM/Backends/BackendDispatcher.swift")
+        let liteRTBackend = try source("LLM/Backends/LiteRT/LiteRTBackend.swift")
+        let processInput = try source("Agent/Engine/ProcessInput.swift")
+        let contentView = try source("UI/ContentView.swift")
+
+        XCTAssertTrue(backendDispatcher.contains("RuntimeMemoryAdmission.preflight(model: descriptor, context: .loadText)"))
+        XCTAssertTrue(backendDispatcher.contains("RuntimeMemoryAdmission.preflight(model: activeModel, context: .enterLive)"))
+        XCTAssertTrue(backendDispatcher.contains("context: .multimodalInput"))
+        XCTAssertTrue(backendDispatcher.contains("return active.generateMultimodal("))
+        XCTAssertTrue(liteRTBackend.contains("context: mode == .multimodal ? .loadMultimodal : .loadText"))
+        XCTAssertTrue(processInput.contains("runtimeMemoryRiskMessage(for: catalog.selectedModel.id, context: .multimodalInput)"))
+        XCTAssertTrue(contentView.contains("engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive)"))
     }
 }
