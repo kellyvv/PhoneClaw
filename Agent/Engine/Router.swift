@@ -733,11 +733,6 @@ extension AgentEngine {
         ))
         let msgIndex = messages.count - 1
 
-        if let turnContext {
-            markStreamingStarted(context: turnContext)
-        } else {
-            coordinator.currentTransaction?.begin()
-        }
         let contextSessionID = sessionStore.currentSessionID
         guard let rawReply = await streamLLM(prompt: prompt, msgIndex: msgIndex, images: [], turnContext: turnContext) else {
             guard sessionStore.currentSessionID == contextSessionID else {

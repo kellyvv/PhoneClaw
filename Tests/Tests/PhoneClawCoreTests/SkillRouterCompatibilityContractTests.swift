@@ -198,6 +198,26 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(engine.contains("cancelConversation()"))
     }
 
+    func testStreamLLMMarksEachGenerateAttemptForSlowPrefillRecovery() throws {
+        let processInput = try source("Agent/Engine/ProcessInput.swift")
+        let router = try source("Agent/Engine/Router.swift")
+
+        XCTAssertTrue(processInput.contains("func beginStreamAttempt(turnContext: GenerationTurnContext?)"))
+        XCTAssertTrue(processInput.contains("markStreamingStarted(context: turnContext)"))
+        XCTAssertTrue(processInput.contains("coordinator.currentTransaction?.beginStreamAttempt()"))
+        XCTAssertTrue(processInput.contains("""
+        logPromptDiagnostics(label: "streamLLM.headless", prompt: prompt)
+        beginStreamAttempt(turnContext: turnContext)
+        return await withCheckedContinuation
+"""))
+        XCTAssertTrue(processInput.contains("""
+        logPromptDiagnostics(label: "streamLLM.ui", prompt: prompt)
+        beginStreamAttempt(turnContext: turnContext)
+        var buffer = ""
+"""))
+        XCTAssertFalse(router.contains("coordinator.currentTransaction?.begin()"))
+    }
+
     func testBackgroundDownloadsCanRehydrateColdCompletedTasks() throws {
         let downloader = try source("LLM/Installation/Download/ResumableAssetDownloader.swift")
 

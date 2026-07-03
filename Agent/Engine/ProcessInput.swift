@@ -794,6 +794,7 @@ extension AgentEngine {
         turnContext: GenerationTurnContext? = nil
     ) async -> String? {
         logPromptDiagnostics(label: "streamLLM.headless", prompt: prompt)
+        beginStreamAttempt(turnContext: turnContext)
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             inference.generate(
                 prompt: prompt,
@@ -833,6 +834,7 @@ extension AgentEngine {
         turnContext: GenerationTurnContext? = nil
     ) async -> String? {
         logPromptDiagnostics(label: "streamLLM.ui", prompt: prompt)
+        beginStreamAttempt(turnContext: turnContext)
         var buffer = ""
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             var toolCallDetected = false
@@ -990,6 +992,14 @@ extension AgentEngine {
 
     /// Signal that the inference stream has started for the current transaction.
     /// Call immediately before `inference.generate()` or `inference.generateMultimodal()`.
+    func beginStreamAttempt(turnContext: GenerationTurnContext?) {
+        if let turnContext {
+            markStreamingStarted(context: turnContext)
+        } else {
+            coordinator.currentTransaction?.beginStreamAttempt()
+        }
+    }
+
     func markStreamingStarted(context: GenerationTurnContext) {
         guard isCurrentTurnTransactionOwner(context) else {
             PCLog.warn("turn_stream_start_ignored", detail: ownerDetail(context))
@@ -1041,9 +1051,8 @@ extension AgentEngine {
                 txn.markTerminated(reason: .error(error))
                 coordinator.completeGeneration()
             } else {
-                // Normal completion. If txn is still .created (e.g. planner
-                // path where streamLLM() ran but markStreamingStarted() was
-                // never called explicitly), transition through begin→commit.
+                // Safety fallback: if a legacy path reaches completion before
+                // marking the stream attempt, transition through begin→commit.
                 if txn.state == .created {
                     txn.begin()
                 }
