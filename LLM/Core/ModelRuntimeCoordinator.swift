@@ -61,6 +61,22 @@ public final class ModelRuntimeCoordinator {
 
     private let log = Logger(subsystem: "PhoneClaw", category: "Coordinator")
 
+    public enum CancelGenerationResult: Equatable, Sendable {
+        case noActiveTransaction
+        case completed
+        case deferred
+        case isolated
+
+        fileprivate var canUnloadRuntime: Bool {
+            switch self {
+            case .noActiveTransaction, .completed:
+                return true
+            case .deferred, .isolated:
+                return false
+            }
+        }
+    }
+
     // MARK: - Init
 
     public init(
@@ -102,7 +118,11 @@ public final class ModelRuntimeCoordinator {
         if case .ready = sessionState {
             await unload()
         } else if case .generating = sessionState {
-            await cancelCurrentGeneration()
+            let cancelResult = await cancelCurrentGeneration()
+            guard cancelResult.canUnloadRuntime else {
+                log.warning("load(\(modelID, privacy: .public)) deferred: active generation cancellation result=\(String(describing: cancelResult), privacy: .public)")
+                throw CoordinatorError.invalidStateTransition("Cannot load while generation cancellation is \(cancelResult)")
+            }
             await unload()
         }
 
@@ -254,6 +274,21 @@ public final class ModelRuntimeCoordinator {
             case .terminated:
                 break
             case .timedOut:
+                let timeoutResult = await waitOneMoreWindowIfStillPrefilling(
+                    txn,
+                    operation: "recoverStuckGenerationIfBackendIdle"
+                )
+                if timeoutResult == .terminated {
+                    break
+                }
+                if timeoutResult == .cancelled {
+                    if !inference.isGenerating {
+                        txn.markTerminated(reason: .error(reason))
+                        break
+                    }
+                    log.warning("recoverStuckGenerationIfBackendIdle cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
+                    return txn
+                }
                 if !inference.isGenerating {
                     txn.markTerminated(reason: .error(reason))
                     break
@@ -314,8 +349,9 @@ public final class ModelRuntimeCoordinator {
     ///   以保证 UI 即时响应，然后 Task 调此方法做异步清理。因此此方法需要处理:
     ///   - txn 已经是 .cancelling (AgentEngine 预先设置)
     ///   - txn 已经是 terminal (onComplete 中 finishTurn() 先于本方法执行)
-    public func cancelCurrentGeneration() async {
-        guard let txn = currentTransaction else { return }
+    @discardableResult
+    public func cancelCurrentGeneration() async -> CancelGenerationResult {
+        guard let txn = currentTransaction else { return .noActiveTransaction }
 
         if txn.isTerminal {
             // onComplete → finishTurn() 已经 terminated 了 txn.
@@ -348,6 +384,21 @@ public final class ModelRuntimeCoordinator {
                 case .terminated:
                     break
                 case .timedOut:
+                    let timeoutResult = await waitOneMoreWindowIfStillPrefilling(
+                        txn,
+                        operation: "cancelCurrentGeneration"
+                    )
+                    if timeoutResult == .terminated {
+                        break
+                    }
+                    if timeoutResult == .cancelled {
+                        if !inference.isGenerating {
+                            txn.markTerminated(reason: .userCancelled)
+                            break
+                        }
+                        log.warning("cancelCurrentGeneration wait cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
+                        return .deferred
+                    }
                     if !inference.isGenerating {
                         txn.markTerminated(reason: .userCancelled)
                         break
@@ -357,14 +408,14 @@ public final class ModelRuntimeCoordinator {
                         message: "Generation cancellation timed out and the runtime was isolated. Restart the app before retrying.",
                         logDetail: "cancelCurrentGeneration"
                     )
-                    return
+                    return .isolated
                 case .cancelled:
                     if !inference.isGenerating {
                         txn.markTerminated(reason: .userCancelled)
                         break
                     }
                     log.warning("cancelCurrentGeneration wait cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
-                    return
+                    return .deferred
                 }
 
                 // stream 已终止，reset KV
@@ -383,6 +434,7 @@ public final class ModelRuntimeCoordinator {
             transition(to: .ready(modelID: modelID, backend: lastKnownBackend))
         }
         log.info("cancelCurrentGeneration complete")
+        return .completed
     }
 
     // MARK: - Unload
@@ -395,8 +447,9 @@ public final class ModelRuntimeCoordinator {
         case .idle:
             return // nothing to unload
         case .generating:
-            await cancelCurrentGeneration()
-            if case .failed = sessionState {
+            let cancelResult = await cancelCurrentGeneration()
+            guard cancelResult.canUnloadRuntime else {
+                log.warning("unload deferred: active generation cancellation result=\(String(describing: cancelResult), privacy: .public)")
                 return
             }
         default:
@@ -473,6 +526,18 @@ public final class ModelRuntimeCoordinator {
 
         await inference.abandonActiveRuntime(reason: message)
         log.error("\(logDetail, privacy: .public) timed out for txn=\(txn.id.uuidString.prefix(8), privacy: .public); runtime isolated")
+    }
+
+    private func waitOneMoreWindowIfStillPrefilling(
+        _ txn: GenerationTransaction,
+        operation: String
+    ) async -> GenerationTransaction.WaitForTerminationResult {
+        guard !txn.didReceiveFirstToken else {
+            return .timedOut
+        }
+
+        log.warning("\(operation, privacy: .public) timed out before first token for txn=\(txn.id.uuidString.prefix(8), privacy: .public); waiting one more bounded window")
+        return await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
     }
 
 }

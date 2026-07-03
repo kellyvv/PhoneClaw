@@ -310,6 +310,7 @@ extension AgentEngine {
                     self.inference.cancel()
                     return
                 }
+                self.markFirstTokenReceived(context: turnContext)
                 multimodalBuffer += token
                 let cleaned = self.cleanOutputStreaming(multimodalBuffer)
                 self.enqueueStreamingMessageContentUpdate(
@@ -612,6 +613,7 @@ extension AgentEngine {
                     self.inference.cancel()
                     return
                 }
+                self.markFirstTokenReceived(context: turnContext)
 
                 if detectedToolCall {
                     buffer += token
@@ -780,11 +782,14 @@ extension AgentEngine {
             inference.generate(
                 prompt: prompt,
                 onToken: { [weak self] _ in
-                    guard let self, let turnContext else { return }
-                    guard self.isCurrentTurnOwner(turnContext) else {
-                        self.inference.cancel()
-                        return
+                    guard let self else { return }
+                    if let turnContext {
+                        guard self.isCurrentTurnOwner(turnContext) else {
+                            self.inference.cancel()
+                            return
+                        }
                     }
+                    self.markFirstTokenReceived(context: turnContext)
                 },
                 onComplete: { result in
                     if let turnContext, !self.isCurrentTurnOwner(turnContext) {
@@ -825,6 +830,7 @@ extension AgentEngine {
                         self.inference.cancel()
                         return
                     }
+                    self.markFirstTokenReceived(context: turnContext)
                     buffer += token
 
                 if toolCallDetected { return }
@@ -974,6 +980,14 @@ extension AgentEngine {
             return
         }
         coordinator.currentTransaction?.begin()
+    }
+
+    func markFirstTokenReceived(context: GenerationTurnContext? = nil) {
+        if let context, !isCurrentTurnTransactionOwner(context) {
+            PCLog.warn("turn_first_token_ignored_non_owner", detail: ownerDetail(context))
+            return
+        }
+        coordinator.currentTransaction?.markFirstTokenReceived()
     }
 
     /// Finish the current generation turn.

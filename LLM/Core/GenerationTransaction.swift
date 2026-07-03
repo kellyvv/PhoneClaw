@@ -91,6 +91,14 @@ public final class GenerationTransaction: @unchecked Sendable {
     /// state (.created vs .streaming) is lost. This flag preserves that info.
     public private(set) var didBeginStreaming: Bool = false
 
+    /// Whether the stream has yielded at least one token to the app layer.
+    ///
+    /// `didBeginStreaming` is set before the backend enters prefill. A user can
+    /// cancel during a healthy but slow prefill window, before cancellation can
+    /// be observed by native code. This flag lets the coordinator distinguish
+    /// that path from an in-flight stream that has already emitted output.
+    public private(set) var didReceiveFirstToken: Bool = false
+
     // MARK: - Private
 
     /// Lock protecting the mutable state.
@@ -136,6 +144,17 @@ public final class GenerationTransaction: @unchecked Sendable {
         } else {
             log.warning("[\(self.id.uuidString.prefix(8), privacy: .public)] begin() in wrong state: \(String(describing: self.state), privacy: .public)")
         }
+    }
+
+    /// Mark that the backend produced at least one token for this transaction.
+    public func markFirstTokenReceived() {
+        let ok = stateLock.withLock { (s: inout State) -> Bool in
+            guard s == .streaming || s == .cancelling else { return false }
+            return true
+        }
+        guard ok, !didReceiveFirstToken else { return }
+        didReceiveFirstToken = true
+        log.info("[\(self.id.uuidString.prefix(8), privacy: .public)] first token received")
     }
 
     /// streaming → committed. Call when the full response has been received.
