@@ -176,9 +176,14 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         XCTAssertTrue(memoryStats.contains("case loadMultimodal"))
         XCTAssertTrue(memoryStats.contains("case multimodalInput"))
         XCTAssertTrue(memoryStats.contains("case enterLive"))
-        XCTAssertTrue(memoryStats.contains("if model.id == ModelDescriptor.gemma4E4B.id"))
+        XCTAssertTrue(memoryStats.contains("currentlyLoadedModel: ModelDescriptor? = nil"))
+        XCTAssertTrue(memoryStats.contains("releasedResidentMB = currentlyLoadedModel.map"))
+        XCTAssertTrue(memoryStats.contains("projectedHeadroomMB = sample.availableMemoryMB + releasedResidentMB - requiredResidentMB"))
+        XCTAssertTrue(memoryStats.contains("estimatedTextResidentMB"))
+        XCTAssertTrue(memoryStats.contains("allowsLowRAMTextLoad"))
+        XCTAssertTrue(memoryStats.contains("allowsLowRAMMultimodal"))
+        XCTAssertTrue(memoryStats.contains("allowsLowRAMLive"))
         XCTAssertTrue(memoryStats.contains("sample.isLowRAMDevice"))
-        XCTAssertTrue(memoryStats.contains("model.family == .gemma4"))
         XCTAssertTrue(memoryStats.contains("LIVE keeps extra audio/vision runtime resident"))
     }
 
@@ -188,12 +193,15 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         let processInput = try source("Agent/Engine/ProcessInput.swift")
         let contentView = try source("UI/ContentView.swift")
 
-        XCTAssertTrue(backendDispatcher.contains("RuntimeMemoryAdmission.preflight(model: descriptor, context: .loadText)"))
-        XCTAssertTrue(backendDispatcher.contains("RuntimeMemoryAdmission.preflight(model: activeModel, context: .enterLive)"))
+        XCTAssertTrue(backendDispatcher.contains("RuntimeMemoryAdmission.preflight("))
+        XCTAssertTrue(backendDispatcher.contains("currentlyLoadedModel: activeModel"))
+        XCTAssertTrue(backendDispatcher.contains("context: .enterLive"))
         XCTAssertTrue(backendDispatcher.contains("context: .multimodalInput"))
         XCTAssertTrue(backendDispatcher.contains("return active.generateMultimodal("))
         XCTAssertTrue(liteRTBackend.contains("context: mode == .multimodal ? .loadMultimodal : .loadText"))
+        XCTAssertTrue(liteRTBackend.contains("currentlyLoadedModel: currentDescriptor"))
         XCTAssertTrue(processInput.contains("runtimeMemoryRiskMessage(for: catalog.selectedModel.id, context: .multimodalInput)"))
         XCTAssertTrue(contentView.contains("engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive)"))
+        XCTAssertTrue(contentView.contains("selectionMessage = risk"))
     }
 }

@@ -113,10 +113,14 @@ extension AgentEngine {
             Task {
                 // Coordinator handles: setPreferredBackend → inference.load
                 // 同时维护 RuntimeSessionState: idle → loading → ready | failed
-                try? await coordinator.load(
-                    modelID: selectedModelID,
-                    backend: backend
-                )
+                do {
+                    try await coordinator.load(
+                        modelID: selectedModelID,
+                        backend: backend
+                    )
+                } catch {
+                    log("[Model] startup autoload failed: \(error.localizedDescription)")
+                }
             }
         } else {
             log("[Model] selected model \(config.selectedModelID) is not installed; waiting for user selection/download")
@@ -239,7 +243,6 @@ extension AgentEngine {
             return false
         }
         return modelHasRunnableArtifact(model)
-            && RuntimeMemoryAdmission.rejection(for: model, context: .loadText) == nil
     }
 
     func modelLoadRiskMessage(for modelID: String) -> String? {
@@ -247,7 +250,11 @@ extension AgentEngine {
               modelHasRunnableArtifact(model) else {
             return nil
         }
-        return RuntimeMemoryAdmission.rejectionMessage(for: model, context: .loadText)
+        return RuntimeMemoryAdmission.rejectionMessage(
+            for: model,
+            context: .loadText,
+            currentlyLoadedModel: activeRuntimeModelDescriptor()
+        )
     }
 
     func runtimeMemoryRiskMessage(
@@ -258,7 +265,11 @@ extension AgentEngine {
               modelHasRunnableArtifact(model) else {
             return nil
         }
-        return RuntimeMemoryAdmission.rejectionMessage(for: model, context: context)
+        return RuntimeMemoryAdmission.rejectionMessage(
+            for: model,
+            context: context,
+            currentlyLoadedModel: activeRuntimeModelDescriptor()
+        )
     }
 
     func installedModelID(preferredIDs: [String?]) -> String? {
@@ -322,7 +333,8 @@ extension AgentEngine {
         return true
     }
 
-    func reloadModel() {
+    @discardableResult
+    func reloadModel() -> Bool {
         reconcileSelectedModelIfUnavailable(refreshInstallStates: true)
         let selectedModelID = config.selectedModelID
         let backend = config.preferredBackend
@@ -333,37 +345,45 @@ extension AgentEngine {
             } else {
                 log("[Model] reload skipped: \(selectedModelID) is not installed")
             }
-            return
+            return false
         }
-        // 持久化用户选择 — 单一入口, 任何 caller (ConfigurationsView.applySettings,
-        // 未来其它切模型路径) 调 reloadModel 后, UserDefaults 自动同步,
-        // 下次 app 启动 ModelConfig.selectedModelID 能恢复正确值.
-        UserDefaults.standard.set(
-            selectedModelID,
-            forKey: ModelConfig.selectedModelDefaultsKey
-        )
-        UserDefaults.standard.set(
-            backend,
-            forKey: ModelConfig.preferredBackendDefaultsKey
-        )
-        UserDefaults.standard.set(
-            speculative,
-            forKey: ModelConfig.enableSpeculativeDecodingDefaultsKey
-        )
+        if let risk = modelLoadRiskMessage(for: selectedModelID) {
+            log("[Model] reload skipped: \(risk)")
+            return false
+        }
         Task { [weak self] in
             guard let self else { return }
             self.isProcessing = false
-            _ = self.catalog.select(modelID: selectedModelID)
             // MTP 偏好需要在 coordinator.load() 之前同步 — coordinator 内部不管 MTP,
             // 但 inference.load() 读取这个设置来构造 engine.
             self.inference.setEnableSpeculativeDecoding(speculative)
             // Coordinator handles: unload (if needed) → setPreferredBackend → load
             // 同时维护 RuntimeSessionState 状态机转移.
-            try? await self.coordinator.load(
-                modelID: selectedModelID,
-                backend: backend
-            )
+            do {
+                try await self.coordinator.load(
+                    modelID: selectedModelID,
+                    backend: backend
+                )
+                _ = self.catalog.select(modelID: selectedModelID)
+                // 只在运行时真实加载成功后持久化，避免内存类拒绝或 load throw
+                // 静默改写用户下次启动的模型选择。
+                UserDefaults.standard.set(
+                    selectedModelID,
+                    forKey: ModelConfig.selectedModelDefaultsKey
+                )
+                UserDefaults.standard.set(
+                    backend,
+                    forKey: ModelConfig.preferredBackendDefaultsKey
+                )
+                UserDefaults.standard.set(
+                    speculative,
+                    forKey: ModelConfig.enableSpeculativeDecodingDefaultsKey
+                )
+            } catch {
+                log("[Model] reload failed: \(error.localizedDescription)")
+            }
         }
+        return true
     }
 
     func loadSelectedModelIfInstalled(refreshInstallStates: Bool = true) {
@@ -393,13 +413,23 @@ extension AgentEngine {
         }
     }
 
+    private func activeRuntimeModelDescriptor() -> ModelDescriptor? {
+        let activeModelID = coordinator.sessionState.activeModelID ?? catalog.loadedModel?.id
+        guard let activeModelID else { return nil }
+        return availableModels.first(where: { $0.id == activeModelID })
+    }
+
     func removeModel(_ model: ModelDescriptor) async {
         let wasRuntimeModel = coordinator.sessionState.activeModelID == model.id
             || catalog.loadedModel?.id == model.id
 
         if wasRuntimeModel {
             isProcessing = false
-            await coordinator.unload()
+            let unloadResult = await coordinator.unload()
+            guard unloadResult.canRemoveRuntimeFiles else {
+                log("[Model] remove \(model.id) deferred: runtime unload result=\(unloadResult)")
+                return
+            }
             catalog.markUnloaded()
         }
 
@@ -435,6 +465,44 @@ extension AgentEngine {
 
     func clearMessages() {
         startNewSession()
+    }
+
+    @discardableResult
+    func cancelActiveGenerationAndWait() async -> ModelRuntimeCoordinator.CancelGenerationResult {
+        guard isProcessing || isModelGenerating || inference.isGenerating || coordinator.currentTransaction != nil else {
+            return .noActiveTransaction
+        }
+
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+
+        // 1. Mark transaction as cancelling BEFORE inference.cancel(),
+        //    so onComplete → finishTurn() sees .cancelling (not .streaming).
+        coordinator.currentTransaction?.cancel()
+
+        // 2. Signal inference to stop producing tokens.
+        inference.cancel()
+
+        // 3. Immediate UI cleanup — isProcessing = false is NOT via finishTurn()
+        //    because the coordinator's async cancel manages the state transition.
+        isProcessing = false
+
+        if let lastAssistant = messages.lastIndex(where: { $0.role == .assistant }) {
+            let content = messages[lastAssistant].content.replacingOccurrences(of: "▍", with: "")
+            messages[lastAssistant].update(content: content)
+        }
+
+        // 4. Await stream termination → reset KV safely.
+        //    Callers that need to start another runtime must consume the outcome.
+        let cancelledTurnContext = activeTurnContext
+        let result = await coordinator.cancelCurrentGeneration()
+        if cancelledTurnContext == nil
+            || activeTurnContext?.transactionID == cancelledTurnContext?.transactionID {
+            activeTurnContext = nil
+        }
+
+        log("[Agent] Generation cancelled")
+        return result
     }
 
     func cancelActiveGeneration() {

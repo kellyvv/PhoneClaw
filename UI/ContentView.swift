@@ -2005,6 +2005,34 @@ struct ContentView: View {
             showVoiceModelsRequiredPrompt()
             return
         }
+        if canCancelGeneration {
+            showTransientTopNotice(
+                tr(
+                    "正在停止上一轮生成...",
+                    "Stopping the current response...",
+                    "前の応答を停止しています..."
+                ),
+                symbolName: "hourglass",
+                isWarning: true
+            )
+            Task { @MainActor in
+                let result = await engine.cancelActiveGenerationAndWait()
+                guard result.canStartNewRuntime else {
+                    showTransientTopNotice(
+                        tr(
+                            "上一轮生成仍在停止中，请稍后或重启 App 后再试。",
+                            "The previous response is still stopping. Try again shortly or restart the app.",
+                            "前の応答を停止中です。しばらくしてから、またはアプリ再起動後にお試しください。"
+                        ),
+                        symbolName: "exclamationmark.triangle",
+                        isWarning: true
+                    )
+                    return
+                }
+                enterLiveMode(showLoadingNotice: false)
+            }
+            return
+        }
         guard engine.isModelReady else {
             if selectedModelCanRun {
                 pendingVoiceEntryAfterModelLoad = true
@@ -2027,7 +2055,6 @@ struct ContentView: View {
         stopLiveLand()
         showLiveMode = true
 
-        engine.cancelActiveGeneration()
         if audioCapture.isCapturing {
             _ = audioCapture.stopCapture()
         }
@@ -2051,6 +2078,34 @@ struct ContentView: View {
             return
         }
         pendingLiveLandEntryAfterModelLoad = false
+        if canCancelGeneration {
+            showTransientTopNotice(
+                tr(
+                    "正在停止上一轮生成...",
+                    "Stopping the current response...",
+                    "前の応答を停止しています..."
+                ),
+                symbolName: "hourglass",
+                isWarning: true
+            )
+            Task { @MainActor in
+                let result = await engine.cancelActiveGenerationAndWait()
+                guard result.canStartNewRuntime else {
+                    showTransientTopNotice(
+                        tr(
+                            "上一轮生成仍在停止中，请稍后或重启 App 后再试。",
+                            "The previous response is still stopping. Try again shortly or restart the app.",
+                            "前の応答を停止中です。しばらくしてから、またはアプリ再起動後にお試しください。"
+                        ),
+                        symbolName: "exclamationmark.triangle",
+                        isWarning: true
+                    )
+                    return
+                }
+                enterLiveLand(showLoadingNotice: false)
+            }
+            return
+        }
         if let risk = engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive) {
             showTransientTopNotice(risk, symbolName: "memorychip", isWarning: true)
             return
@@ -2060,7 +2115,6 @@ struct ContentView: View {
         showLiveMode = false
         showLiveLand = true
 
-        engine.cancelActiveGeneration()
         if audioCapture.isCapturing {
             _ = audioCapture.stopCapture()
         }
@@ -2075,7 +2129,6 @@ struct ContentView: View {
             showLiveLand = false
         }
         Task {
-            await engine.coordinator.cancelCurrentGeneration()
             await liveLandRuntime.start(agentEngine: engine)
         }
     }
@@ -2609,6 +2662,7 @@ struct UserBubble: View, Equatable {
 private struct ModelSwitcherSheet: View {
     @Environment(\.dismiss) private var dismiss
     var engine: AgentEngine
+    @State private var selectionMessage: String?
 
     /// 已就绪的本地权重模型 (已下载;artifactPath 存在才算可切)。
     private var localModels: [ModelDescriptor] {
@@ -2647,6 +2701,14 @@ private struct ModelSwitcherSheet: View {
                 if isEmpty {
                     emptyHint
                 } else {
+                    if let selectionMessage {
+                        Text(selectionMessage)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(Theme.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 24)
+                            .padding(.bottom, 10)
+                    }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 24) {
                             if !localModels.isEmpty {
@@ -2732,6 +2794,9 @@ private struct ModelSwitcherSheet: View {
     }
 
     private func rowSubtitle(_ model: ModelDescriptor) -> String? {
+        if let risk = engine.modelLoadRiskMessage(for: model.id) {
+            return risk
+        }
         guard model.id.hasPrefix("remote::") else {
             if model.artifactKind == .foundationModels {
                 return tr("Apple Intelligence · 无需下载", "Apple Intelligence · no download", "Apple Intelligence · ダウンロード不要")
@@ -2756,8 +2821,20 @@ private struct ModelSwitcherSheet: View {
 
     private func select(_ model: ModelDescriptor) {
         guard model.id != engine.config.selectedModelID else { dismiss(); return }
+        if let risk = engine.modelLoadRiskMessage(for: model.id) {
+            selectionMessage = risk
+            return
+        }
         engine.config.selectedModelID = model.id
-        engine.reloadModel()   // 持久化 + reconcile + coordinator.load(选中模型)
+        let didStartReload = engine.reloadModel()
+        guard didStartReload else {
+            selectionMessage = engine.modelLoadRiskMessage(for: model.id) ?? tr(
+                "当前模型暂时无法加载",
+                "This model cannot be loaded right now",
+                "現在このモデルを読み込めません"
+            )
+            return
+        }
         dismiss()
     }
 }

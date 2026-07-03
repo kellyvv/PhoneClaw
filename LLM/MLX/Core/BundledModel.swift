@@ -98,6 +98,30 @@ public struct ModelRuntimeProfile: Sendable {
     /// safeHistoryDepth: 整数离散映射, 保留 tier 表
     public let historyDepthTiers: [BudgetTier]
 
+    /// Estimated resident memory for a text-only loaded runtime.
+    ///
+    /// This is intentionally a runtime admission estimate, not a precise profiler
+    /// value. It lets load gates reason in "headroom after this runtime is loaded"
+    /// terms instead of comparing a raw pre-load headroom number to model-specific
+    /// constants.
+    public let estimatedTextResidentMB: Int
+
+    /// Estimated resident memory when the runtime has multimodal encoders loaded.
+    public let estimatedMultimodalResidentMB: Int
+
+    /// Estimated resident memory for LIVE mode, including persistent audio/vision
+    /// runtime overhead.
+    public let estimatedLiveResidentMB: Int
+
+    /// Whether text-only loading is allowed on 6 GB class devices.
+    public let allowsLowRAMTextLoad: Bool
+
+    /// Whether multimodal generation is allowed on 6 GB class devices.
+    public let allowsLowRAMMultimodal: Bool
+
+    /// Whether LIVE entry is allowed on 6 GB class devices.
+    public let allowsLowRAMLive: Bool
+
     public init(
         thinkingMarker: String?,
         textOutputBudget: LinearBudgetFormula,
@@ -105,7 +129,13 @@ public struct ModelRuntimeProfile: Sendable {
         multimodalOutputTiers: [MultimodalTier],
         multimodalCriticalHeadroomMB: Int,
         headroomFloorMB: Int,
-        historyDepthTiers: [BudgetTier]
+        historyDepthTiers: [BudgetTier],
+        estimatedTextResidentMB: Int,
+        estimatedMultimodalResidentMB: Int,
+        estimatedLiveResidentMB: Int,
+        allowsLowRAMTextLoad: Bool = true,
+        allowsLowRAMMultimodal: Bool = true,
+        allowsLowRAMLive: Bool = true
     ) {
         self.thinkingMarker = thinkingMarker
         self.textOutputBudget = textOutputBudget
@@ -114,6 +144,12 @@ public struct ModelRuntimeProfile: Sendable {
         self.multimodalCriticalHeadroomMB = multimodalCriticalHeadroomMB
         self.headroomFloorMB = headroomFloorMB
         self.historyDepthTiers = historyDepthTiers
+        self.estimatedTextResidentMB = estimatedTextResidentMB
+        self.estimatedMultimodalResidentMB = estimatedMultimodalResidentMB
+        self.estimatedLiveResidentMB = estimatedLiveResidentMB
+        self.allowsLowRAMTextLoad = allowsLowRAMTextLoad
+        self.allowsLowRAMMultimodal = allowsLowRAMMultimodal
+        self.allowsLowRAMLive = allowsLowRAMLive
     }
 }
 
@@ -155,7 +191,13 @@ public enum MLXModelProfiles {
             BudgetTier(headroomMaxMB: 900,    tokens: 2),
             BudgetTier(headroomMaxMB: 1_500,  tokens: 4),
             BudgetTier(headroomMaxMB: .max,   tokens: 6),
-        ]
+        ],
+        estimatedTextResidentMB: 3_100,
+        estimatedMultimodalResidentMB: 3_900,
+        estimatedLiveResidentMB: 4_300,
+        allowsLowRAMTextLoad: true,
+        allowsLowRAMMultimodal: false,
+        allowsLowRAMLive: false
     )
 
     // MARK: Gemma 4 E4B — 重量, 42 layers (KV cache 大, 更紧)
@@ -188,7 +230,13 @@ public enum MLXModelProfiles {
             BudgetTier(headroomMaxMB: 1_100,  tokens: 2),
             BudgetTier(headroomMaxMB: 1_700,  tokens: 4),
             BudgetTier(headroomMaxMB: .max,   tokens: 6),
-        ]
+        ],
+        estimatedTextResidentMB: 4_900,
+        estimatedMultimodalResidentMB: 5_700,
+        estimatedLiveResidentMB: 5_700,
+        allowsLowRAMTextLoad: false,
+        allowsLowRAMMultimodal: false,
+        allowsLowRAMLive: false
     )
 
     // MARK: MiniCPM-V 4.6 — 1.3B (Qwen3.5-0.8B + SigLIP2-400M), Q4_K_M
@@ -224,7 +272,13 @@ public enum MLXModelProfiles {
             BudgetTier(headroomMaxMB: 900,    tokens: 2),
             BudgetTier(headroomMaxMB: 1_500,  tokens: 4),
             BudgetTier(headroomMaxMB: .max,   tokens: 6),
-        ]
+        ],
+        estimatedTextResidentMB: 1_700,
+        estimatedMultimodalResidentMB: 2_300,
+        estimatedLiveResidentMB: 2_500,
+        allowsLowRAMTextLoad: true,
+        allowsLowRAMMultimodal: true,
+        allowsLowRAMLive: false
     )
 
     // MARK: - Lookup

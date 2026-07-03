@@ -995,7 +995,7 @@ extension AgentEngine {
             PCLog.warn("turn_stream_start_ignored", detail: ownerDetail(context))
             return
         }
-        coordinator.currentTransaction?.begin()
+        coordinator.currentTransaction?.beginStreamAttempt()
     }
 
     func markFirstTokenReceived(context: GenerationTurnContext? = nil) {

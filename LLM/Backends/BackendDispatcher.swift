@@ -74,7 +74,11 @@ final class BackendDispatcher: InferenceService {
     func load(modelID: String) async throws {
         let descriptor = modelLookup(modelID)
         if let descriptor {
-            try RuntimeMemoryAdmission.preflight(model: descriptor, context: .loadText)
+            try RuntimeMemoryAdmission.preflight(
+                model: descriptor,
+                context: .loadText,
+                currentlyLoadedModel: activeModel
+            )
         }
         try await switchActive(forModelID: modelID)
         try await active.load(modelID: modelID)
@@ -103,7 +107,11 @@ final class BackendDispatcher: InferenceService {
 
     func enterLiveMode(systemPrompt: String?) async throws {
         if let activeModel {
-            try RuntimeMemoryAdmission.preflight(model: activeModel, context: .enterLive)
+            try RuntimeMemoryAdmission.preflight(
+                model: activeModel,
+                context: .enterLive,
+                currentlyLoadedModel: activeModel
+            )
         }
         try await active.enterLiveMode(systemPrompt: systemPrompt)
     }
@@ -129,7 +137,11 @@ final class BackendDispatcher: InferenceService {
         systemPrompt: String
     ) -> AsyncThrowingStream<String, Error> {
         if let activeModel,
-           let error = RuntimeMemoryAdmission.rejection(for: activeModel, context: .multimodalInput) {
+           let error = RuntimeMemoryAdmission.rejection(
+            for: activeModel,
+            context: .multimodalInput,
+            currentlyLoadedModel: activeModel
+           ) {
             return AsyncThrowingStream { continuation in
                 continuation.finish(throwing: error)
             }

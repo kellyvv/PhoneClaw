@@ -47,6 +47,21 @@ final class GenerationTransactionTests: XCTestCase {
         XCTAssertTrue(streamingTxn.didReceiveFirstToken)
     }
 
+    func testFirstTokenFlagResetsForEachStreamAttempt() {
+        let txn = GenerationTransaction(modelID: "test")
+        txn.begin()
+        txn.markFirstTokenReceived()
+        XCTAssertTrue(txn.didReceiveFirstToken)
+
+        txn.beginStreamAttempt()
+        XCTAssertEqual(txn.state, .streaming)
+        XCTAssertTrue(txn.didBeginStreaming)
+        XCTAssertFalse(txn.didReceiveFirstToken)
+
+        txn.markFirstTokenReceived()
+        XCTAssertTrue(txn.didReceiveFirstToken)
+    }
+
     func testCommitFromStreamingReachesTerminal() {
         let txn = GenerationTransaction(modelID: "test")
         txn.begin()

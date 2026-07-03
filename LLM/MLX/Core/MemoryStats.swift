@@ -87,17 +87,22 @@ enum RuntimeMemoryAdmissionContext: Equatable, Sendable {
 enum RuntimeMemoryAdmission {
     static let lowRAMDevicePhysicalMB = 6_500
 
-    private static let e4bLoadFloorMB = 2_400
-    private static let gemmaMultimodalFloorMB = 1_400
-    private static let liveFloorMB = 1_400
-    private static let miniCPMMultimodalFloorMB = 900
+    private static let textPostLoadFloorMB = 250
+    private static let multimodalPostLoadFloorMB = 450
+    private static let livePostLoadFloorMB = 550
 
     static func preflight(
         model: ModelDescriptor,
         context: RuntimeMemoryAdmissionContext,
+        currentlyLoadedModel: ModelDescriptor? = nil,
         sample: RuntimeMemorySample = MemoryStats.currentSample
     ) throws {
-        if let error = rejection(for: model, context: context, sample: sample) {
+        if let error = rejection(
+            for: model,
+            context: context,
+            currentlyLoadedModel: currentlyLoadedModel,
+            sample: sample
+        ) {
             throw error
         }
     }
@@ -105,80 +110,32 @@ enum RuntimeMemoryAdmission {
     static func rejection(
         for model: ModelDescriptor,
         context: RuntimeMemoryAdmissionContext,
+        currentlyLoadedModel: ModelDescriptor? = nil,
         sample: RuntimeMemorySample = MemoryStats.currentSample
     ) -> ModelBackendError? {
         guard model.requiresLocalArtifact else { return nil }
 
-        switch context {
-        case .loadText:
-            if model.id == ModelDescriptor.gemma4E4B.id {
-                if sample.isLowRAMDevice {
-                    return memoryRisk(
-                        model: model,
-                        sample: sample,
-                        recommendation: tr(
-                            "这台设备内存较低，默认禁用 E4B。请使用 Gemma 4 E2B 或远程 Mac 推理。",
-                            "This lower-memory device disables E4B by default. Use Gemma 4 E2B or remote Mac inference."
-                        )
-                    )
-                }
-                if sample.availableMemoryMB < e4bLoadFloorMB {
-                    return memoryRisk(
-                        model: model,
-                        sample: sample,
-                        recommendation: tr(
-                            "请关闭后台应用释放内存，或切换到 Gemma 4 E2B。",
-                            "Close background apps to free memory, or switch to Gemma 4 E2B."
-                        )
-                    )
-                }
-            }
+        let lowRAMRejection = lowRAMPolicyRejection(
+            for: model,
+            context: context,
+            sample: sample
+        )
+        if let lowRAMRejection {
+            return lowRAMRejection
+        }
 
-        case .loadMultimodal, .multimodalInput:
-            if sample.isLowRAMDevice, model.family == .gemma4 {
-                return memoryRisk(
-                    model: model,
-                    sample: sample,
-                    recommendation: tr(
-                        "这台设备运行 Gemma 多模态容易被系统杀掉。请改用纯文本、远程推理，或换高内存设备。",
-                        "Gemma multimodal is likely to be killed on this device. Use text-only chat, remote inference, or a higher-memory device."
-                    )
-                )
-            }
-
-            let floor = model.family == .miniCPMV ? miniCPMMultimodalFloorMB : gemmaMultimodalFloorMB
-            if sample.availableMemoryMB < floor {
-                return memoryRisk(
-                    model: model,
-                    sample: sample,
-                    recommendation: tr(
-                        "请关闭后台应用后重试，或减少图片/音频输入。",
-                        "Close background apps and retry, or reduce image/audio input."
-                    )
-                )
-            }
-
-        case .enterLive:
-            if sample.isLowRAMDevice {
-                return memoryRisk(
-                    model: model,
-                    sample: sample,
-                    recommendation: tr(
-                        "LIVE 会常驻额外音频/视觉运行时，这台设备容易触发系统内存强杀。请使用文字模式或远程推理。",
-                        "LIVE keeps extra audio/vision runtime resident and is likely to be killed on this device. Use text mode or remote inference."
-                    )
-                )
-            }
-            if sample.availableMemoryMB < liveFloorMB {
-                return memoryRisk(
-                    model: model,
-                    sample: sample,
-                    recommendation: tr(
-                        "请关闭后台应用释放内存后再进入 LIVE。",
-                        "Close background apps to free memory before entering LIVE."
-                    )
-                )
-            }
+        let requiredResidentMB = estimatedResidentMB(for: model, context: context)
+        let releasedResidentMB = currentlyLoadedModel.map {
+            estimatedResidentMB(for: $0, context: .loadText)
+        } ?? 0
+        let projectedHeadroomMB = sample.availableMemoryMB + releasedResidentMB - requiredResidentMB
+        let floor = postLoadFloorMB(for: context)
+        if projectedHeadroomMB < floor {
+            return memoryRisk(
+                model: model,
+                availableHeadroomMB: max(0, projectedHeadroomMB),
+                recommendation: recommendation(for: context)
+            )
         }
 
         return nil
@@ -187,19 +144,121 @@ enum RuntimeMemoryAdmission {
     static func rejectionMessage(
         for model: ModelDescriptor,
         context: RuntimeMemoryAdmissionContext,
+        currentlyLoadedModel: ModelDescriptor? = nil,
         sample: RuntimeMemorySample = MemoryStats.currentSample
     ) -> String? {
-        rejection(for: model, context: context, sample: sample)?.localizedDescription
+        rejection(
+            for: model,
+            context: context,
+            currentlyLoadedModel: currentlyLoadedModel,
+            sample: sample
+        )?.localizedDescription
+    }
+
+    private static func lowRAMPolicyRejection(
+        for model: ModelDescriptor,
+        context: RuntimeMemoryAdmissionContext,
+        sample: RuntimeMemorySample
+    ) -> ModelBackendError? {
+        guard sample.isLowRAMDevice else { return nil }
+
+        switch context {
+        case .loadText:
+            guard !model.runtimeProfile.allowsLowRAMTextLoad else { return nil }
+            return memoryRisk(
+                model: model,
+                availableHeadroomMB: sample.availableMemoryMB,
+                recommendation: tr(
+                    "这台设备内存较低，默认禁用该模型。请使用 Gemma 4 E2B 或远程 Mac 推理。",
+                    "This lower-memory device disables this model by default. Use Gemma 4 E2B or remote Mac inference.",
+                    "この低メモリのデバイスでは、このモデルは既定で無効です。Gemma 4 E2B またはリモート Mac 推論を使用してください。"
+                )
+            )
+
+        case .loadMultimodal, .multimodalInput:
+            guard !model.runtimeProfile.allowsLowRAMMultimodal else { return nil }
+            return memoryRisk(
+                model: model,
+                availableHeadroomMB: sample.availableMemoryMB,
+                recommendation: tr(
+                    "这台设备运行该模型的多模态容易被系统杀掉。请改用纯文本、远程推理，或换高内存设备。",
+                    "This model's multimodal runtime is likely to be killed on this device. Use text-only chat, remote inference, or a higher-memory device.",
+                    "このデバイスでは、このモデルのマルチモーダル実行がシステムに終了される可能性があります。テキストのみ、リモート推論、または高メモリのデバイスを使用してください。"
+                )
+            )
+
+        case .enterLive:
+            guard !model.runtimeProfile.allowsLowRAMLive else { return nil }
+            return memoryRisk(
+                model: model,
+                availableHeadroomMB: sample.availableMemoryMB,
+                recommendation: tr(
+                    "LIVE 会常驻额外音频/视觉运行时，这台设备容易触发系统内存强杀。请使用文字模式或远程推理。",
+                    "LIVE keeps extra audio/vision runtime resident and is likely to be killed on this device. Use text mode or remote inference.",
+                    "LIVE は追加の音声/視覚ランタイムを常駐させるため、このデバイスではシステムに終了される可能性があります。テキストモードまたはリモート推論を使用してください。"
+                )
+            )
+        }
+    }
+
+    private static func estimatedResidentMB(
+        for model: ModelDescriptor,
+        context: RuntimeMemoryAdmissionContext
+    ) -> Int {
+        switch context {
+        case .loadText:
+            return model.runtimeProfile.estimatedTextResidentMB
+        case .loadMultimodal, .multimodalInput:
+            return model.runtimeProfile.estimatedMultimodalResidentMB
+        case .enterLive:
+            return model.runtimeProfile.estimatedLiveResidentMB
+        }
+    }
+
+    private static func postLoadFloorMB(for context: RuntimeMemoryAdmissionContext) -> Int {
+        switch context {
+        case .loadText:
+            return textPostLoadFloorMB
+        case .loadMultimodal, .multimodalInput:
+            return multimodalPostLoadFloorMB
+        case .enterLive:
+            return livePostLoadFloorMB
+        }
+    }
+
+    private static func recommendation(for context: RuntimeMemoryAdmissionContext) -> String {
+        switch context {
+        case .loadText:
+            return tr(
+                "请关闭后台应用释放内存，或切换到更轻量模型/远程推理。",
+                "Close background apps to free memory, or switch to a lighter model or remote inference.",
+                "バックグラウンドアプリを閉じてメモリを空けるか、より軽いモデルまたはリモート推論に切り替えてください。"
+            )
+
+        case .loadMultimodal, .multimodalInput:
+            return tr(
+                "请关闭后台应用后重试，或减少图片/音频输入。",
+                "Close background apps and retry, or reduce image/audio input.",
+                "バックグラウンドアプリを閉じて再試行するか、画像/音声入力を減らしてください。"
+            )
+
+        case .enterLive:
+            return tr(
+                "请关闭后台应用释放内存后再进入 LIVE。",
+                "Close background apps to free memory before entering LIVE.",
+                "LIVE に入る前にバックグラウンドアプリを閉じてメモリを空けてください。"
+            )
+        }
     }
 
     private static func memoryRisk(
         model: ModelDescriptor,
-        sample: RuntimeMemorySample,
+        availableHeadroomMB: Int,
         recommendation: String
     ) -> ModelBackendError {
         ModelBackendError.memoryRisk(
             model: model.displayName,
-            headroomMB: max(0, sample.availableMemoryMB),
+            headroomMB: max(0, availableHeadroomMB),
             recommendation: recommendation
         )
     }

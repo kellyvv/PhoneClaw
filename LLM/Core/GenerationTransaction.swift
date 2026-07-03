@@ -131,18 +131,35 @@ public final class GenerationTransaction: @unchecked Sendable {
 
     // MARK: - Lifecycle Transitions
 
-    /// created → streaming. Call when the inference stream starts producing tokens.
+    /// created → streaming. Call when the first inference stream attempt starts.
     public func begin() {
+        beginStreamAttempt()
+    }
+
+    /// Mark that a backend stream attempt has started for this transaction.
+    ///
+    /// A single user turn can call the model more than once (for example after
+    /// tool execution). `didReceiveFirstToken` is scoped to the current stream
+    /// attempt so the slow-prefill cancellation grace applies to each attempt,
+    /// not only to the first model call in the transaction.
+    public func beginStreamAttempt() {
         let ok = stateLock.withLock { (s: inout State) -> Bool in
-            guard s == .created else { return false }
-            s = .streaming
+            switch s {
+            case .created:
+                s = .streaming
+            case .streaming:
+                break
+            default:
+                return false
+            }
             return true
         }
         if ok {
             didBeginStreaming = true
-            log.info("[\(self.id.uuidString.prefix(8), privacy: .public)] streaming started")
+            didReceiveFirstToken = false
+            log.info("[\(self.id.uuidString.prefix(8), privacy: .public)] stream attempt started")
         } else {
-            log.warning("[\(self.id.uuidString.prefix(8), privacy: .public)] begin() in wrong state: \(String(describing: self.state), privacy: .public)")
+            log.warning("[\(self.id.uuidString.prefix(8), privacy: .public)] beginStreamAttempt() in wrong state: \(String(describing: self.state), privacy: .public)")
         }
     }
 

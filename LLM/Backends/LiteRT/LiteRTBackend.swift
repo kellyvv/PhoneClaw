@@ -176,9 +176,13 @@ final class LiteRTBackend: InferenceService {
         if isLoaded, loadedModelID == modelID, currentEngineMode == mode { return }
 
         if let descriptor = ModelDescriptor.allModels.first(where: { $0.id == modelID }) {
+            let currentDescriptor = loadedModelID.flatMap { currentID in
+                ModelDescriptor.allModels.first(where: { $0.id == currentID })
+            }
             try RuntimeMemoryAdmission.preflight(
                 model: descriptor,
-                context: mode == .multimodal ? .loadMultimodal : .loadText
+                context: mode == .multimodal ? .loadMultimodal : .loadText,
+                currentlyLoadedModel: currentDescriptor
             )
         }
 

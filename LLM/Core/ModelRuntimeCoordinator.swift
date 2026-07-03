@@ -67,13 +67,32 @@ public final class ModelRuntimeCoordinator {
         case deferred
         case isolated
 
-        fileprivate var canUnloadRuntime: Bool {
+        public var canStartNewRuntime: Bool {
             switch self {
             case .noActiveTransaction, .completed:
                 return true
             case .deferred, .isolated:
                 return false
             }
+        }
+    }
+
+    public enum UnloadResult: Equatable, Sendable {
+        case noActiveRuntime
+        case unloaded
+        case deferred(CancelGenerationResult)
+
+        public var canStartNewRuntime: Bool {
+            switch self {
+            case .noActiveRuntime, .unloaded:
+                return true
+            case .deferred(let result):
+                return result.canStartNewRuntime
+            }
+        }
+
+        public var canRemoveRuntimeFiles: Bool {
+            canStartNewRuntime
         }
     }
 
@@ -116,14 +135,20 @@ public final class ModelRuntimeCoordinator {
 
         // Guard: 如果有 active session，先 unload
         if case .ready = sessionState {
-            await unload()
+            let unloadResult = await unload()
+            guard unloadResult.canStartNewRuntime else {
+                throw CoordinatorError.invalidStateTransition("Cannot load after unload result \(unloadResult)")
+            }
         } else if case .generating = sessionState {
             let cancelResult = await cancelCurrentGeneration()
-            guard cancelResult.canUnloadRuntime else {
+            guard cancelResult.canStartNewRuntime else {
                 log.warning("load(\(modelID, privacy: .public)) deferred: active generation cancellation result=\(String(describing: cancelResult), privacy: .public)")
                 throw CoordinatorError.invalidStateTransition("Cannot load while generation cancellation is \(cancelResult)")
             }
-            await unload()
+            let unloadResult = await unload()
+            guard unloadResult.canStartNewRuntime else {
+                throw CoordinatorError.invalidStateTransition("Cannot load after unload result \(unloadResult)")
+            }
         }
 
         guard sessionState == .idle || sessionState.isStable else {
@@ -274,6 +299,10 @@ public final class ModelRuntimeCoordinator {
             case .terminated:
                 break
             case .timedOut:
+                if !inference.isGenerating {
+                    txn.markTerminated(reason: .error(reason))
+                    break
+                }
                 let timeoutResult = await waitOneMoreWindowIfStillPrefilling(
                     txn,
                     operation: "recoverStuckGenerationIfBackendIdle"
@@ -384,6 +413,10 @@ public final class ModelRuntimeCoordinator {
                 case .terminated:
                     break
                 case .timedOut:
+                    if !inference.isGenerating {
+                        txn.markTerminated(reason: .userCancelled)
+                        break
+                    }
                     let timeoutResult = await waitOneMoreWindowIfStillPrefilling(
                         txn,
                         operation: "cancelCurrentGeneration"
@@ -442,15 +475,16 @@ public final class ModelRuntimeCoordinator {
     /// 卸载当前模型。
     ///
     /// 状态流: ready → unloading → idle
-    public func unload() async {
+    @discardableResult
+    public func unload() async -> UnloadResult {
         switch sessionState {
         case .idle:
-            return // nothing to unload
+            return .noActiveRuntime
         case .generating:
             let cancelResult = await cancelCurrentGeneration()
-            guard cancelResult.canUnloadRuntime else {
+            guard cancelResult.canStartNewRuntime else {
                 log.warning("unload deferred: active generation cancellation result=\(String(describing: cancelResult), privacy: .public)")
-                return
+                return .deferred(cancelResult)
             }
         default:
             break
@@ -463,6 +497,7 @@ public final class ModelRuntimeCoordinator {
         await inference.unloadAsync()
         transition(to: .idle)
         log.info("unload → idle")
+        return .unloaded
     }
 
     // MARK: - Recovery
