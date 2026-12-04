@@ -172,11 +172,6 @@ class LiveModeEngine {
     private var pendingInterruption: PendingInterruption?
     private let minInterruptionUnitsWhileAssistantActive = 3
 
-    // MARK: - Context Continuity
-
-    private var liveHistory: [ChatMessage] = []
-    private let maxLiveHistoryDepth = 4  // incomplete marker + follow-up 会让一次交互超过 2 条消息
-
     // MARK: - Echo Suppression
 
     /// Timestamp when the last assistant playback finished.
@@ -447,11 +442,13 @@ class LiveModeEngine {
         //    把 system prompt 嵌入第一条 user message, 确保模型看到指令
         var greetingText = ""
         let greetingUserText = liveLocaleConfig.greetingPrompt
+        let systemHeader = tr("【系统指令】", "[System Instructions]", "【システム指示】")
+        let userHeader = tr("【用户】", "[User]", "【ユーザー】")
         let greetingPrompt = """
-        【系统指令】
+        \(systemHeader)
         \(liveSystemPrompt)
 
-        【用户】
+        \(userHeader)
         \(greetingUserText)
         """
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -691,16 +688,6 @@ class LiveModeEngine {
         incompleteTurnTimeoutTask = nil
     }
 
-    private func appendLiveHistory(role: ChatMessage.Role, content: String) {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        liveHistory.append(ChatMessage(role: role, content: trimmed))
-        if liveHistory.count > maxLiveHistoryDepth {
-            liveHistory.removeFirst(liveHistory.count - maxLiveHistoryDepth)
-        }
-    }
-
     private func scheduleIncompleteTurnFollowUp(
         type: LiveIncompleteTurnType,
         transcript: String,
@@ -725,8 +712,8 @@ class LiveModeEngine {
                 return
             }
 
-            let followUp = await self.generateIncompleteTurnFollowUp(for: type, transcript: transcript)
-            let cleaned = self.stripForTTS(followUp.spokenText)
+            let followUpSpoken = await self.generateIncompleteTurnFollowUp(for: type, transcript: transcript)
+            let cleaned = self.stripForTTS(followUpSpoken)
             guard !cleaned.isEmpty,
                   self.turnGeneration == gen,
                   self.turnPhase == .listening
@@ -745,7 +732,6 @@ class LiveModeEngine {
             await self.ttsQueue?.waitUntilDone()
 
             guard self.turnGeneration == followUpGen, self.turnPhase == .speaking else { return }
-            self.appendLiveHistory(role: .assistant, content: followUp.historyText)
             self.lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
             self.turnPhase = .listening
             self.state = .listening
@@ -757,18 +743,25 @@ class LiveModeEngine {
     private func generateIncompleteTurnFollowUp(
         for type: LiveIncompleteTurnType,
         transcript: String
-    ) async -> (spokenText: String, historyText: String) {
+    ) async -> String {
         guard let inference, inference.isLoaded else {
-            let fallback = fallbackIncompleteTurnFollowUp(for: type)
-            return (fallback, "✓ \(fallback)")
+            return fallbackIncompleteTurnFollowUp(for: type)
         }
 
         let userMessage: String
         switch type {
         case .short:
-            userMessage = "用户刚才那句大概率被打断了，几秒后请用一句很短的中文口语提醒他继续说。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)"
+            userMessage = tr(
+                "用户刚才那句大概率被打断了，几秒后请用一句很短的中文口语提醒他继续说。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)",
+                "The user's last utterance was likely cut off. Prompt them in one very short, natural spoken English sentence to continue. You MUST output `✓` followed by a space and then the prompt; never output `○` or `◐`. Keep it to one sentence with no explanation. What the user just said: \(transcript)",
+                "ユーザーの直前の発話は途中で切れた可能性が高いです。続きを話すよう、ごく短い自然な話し言葉の日本語で一文だけ促してください。必ず先頭に `✓` と半角スペースを出力してから本文を続け、`○` や `◐` は絶対に出力しないでください。説明は不要です。ユーザーの直前の発話：\(transcript)"
+            )
         case .long:
-            userMessage = "用户刚才更像是在思考，稍等后请用一句很短的中文口语温和提醒他想好了再继续。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)"
+            userMessage = tr(
+                "用户刚才更像是在思考，稍等后请用一句很短的中文口语温和提醒他想好了再继续。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)",
+                "The user seems to be thinking. Gently let them know in one very short, natural spoken English sentence to take their time and continue when ready. You MUST output `✓` followed by a space and then the prompt; never output `○` or `◐`. Keep it to one sentence with no explanation. What the user just said: \(transcript)",
+                "ユーザーは考え中のようです。焦らずまとまったら続けてほしいと、ごく短い自然な話し言葉の日本語で一文だけ優しく伝えてください。必ず先頭に `✓` と半角スペースを出力してから本文を続け、`○` や `◐` は絶対に出力しないでください。説明は不要です。ユーザーの直前の発話：\(transcript)"
+            )
         }
 
         let prompt = PromptBuilder.buildLiveVoiceUserPrompt(
@@ -787,8 +780,7 @@ class LiveModeEngine {
                 }
             }
         } catch {
-            let fallback = fallbackIncompleteTurnFollowUp(for: type)
-            return (fallback, "✓ \(fallback)")
+            return fallbackIncompleteTurnFollowUp(for: type)
         }
 
         var parser = LiveTurnCompletionParser()
@@ -797,24 +789,31 @@ class LiveModeEngine {
         let spoken = OutputSanitizer.sanitizeFinal(parsedSpoken, mode: .liveVoice)
 
         if parser.sawCompleteMarker, !spoken.isEmpty {
-            return (spoken, "✓ \(spoken)")
+            return spoken
         }
 
         let cleaned = OutputSanitizer.sanitizeFinal(text, mode: .liveVoice)
         if !cleaned.isEmpty {
-            return (cleaned, cleaned)
+            return cleaned
         }
 
-        let fallback = fallbackIncompleteTurnFollowUp(for: type)
-        return (fallback, "✓ \(fallback)")
+        return fallbackIncompleteTurnFollowUp(for: type)
     }
 
     private func fallbackIncompleteTurnFollowUp(for type: LiveIncompleteTurnType) -> String {
         switch type {
         case .short:
-            return "你刚才那句还没说完，你继续说。"
+            return tr(
+                "你刚才那句还没说完，你继续说。",
+                "Looks like you weren't finished—go ahead.",
+                "さっきの続きをどうぞ話してください。"
+            )
         case .long:
-            return "不着急，你想好了再继续说。"
+            return tr(
+                "不着急，你想好了再继续说。",
+                "No rush—take your time and continue when you're ready.",
+                "急がなくて大丈夫です。考えがまとまったら続けてください。"
+            )
         }
     }
 
@@ -934,7 +933,11 @@ class LiveModeEngine {
                 }
             } else {
                 print("[Live] ⚠️ Skipping camera frame — headroom \(currentHeadroom) MB < \(visionHeadroomThreshold) MB threshold")
-                liveCaption = "内存不足，已跳过画面识别"
+                liveCaption = tr(
+                    "内存不足，已跳过画面识别",
+                    "Low memory — skipped camera frame",
+                    "メモリ不足のため画面認識をスキップしました"
+                )
             }
         } else {
             print("[Live] 📷 frameProvider is nil")
@@ -959,7 +962,6 @@ class LiveModeEngine {
         var sentenceBuffer = ""
         var sanitizer = StreamingSanitizer(mode: .liveVoice)
         var incompleteType: LiveIncompleteTurnType?
-        var sawCompleteMarker = false    // ✓ marker 是否实际出现, 影响历史拼接前缀
         var isFirstToken = true
         var isFirstSentence = true
 
@@ -995,7 +997,7 @@ class LiveModeEngine {
                             }
                             switch marker {
                             case .complete:
-                                sawCompleteMarker = true   // ✓, 继续接 speechToken 作为正常回答
+                                break   // ✓, 继续接 speechToken 作为正常回答
                             case .interrupted:
                                 incompleteType = .short
                                 self.inference?.cancel()
@@ -1090,8 +1092,6 @@ class LiveModeEngine {
 
             let marker = String(incompleteType.marker)
             print("[Live] \(marker) Incomplete user turn — suppressing assistant reply")
-            appendLiveHistory(role: .user, content: transcript)
-            appendLiveHistory(role: .assistant, content: marker)
 
             turnPhase = .listening
             state = .listening
@@ -1121,18 +1121,11 @@ class LiveModeEngine {
         }
         currentTurnMetrics = nil
 
-        // Final guard BEFORE updating history/metrics — don't commit interrupted turns
+        // Final guard BEFORE printing metrics — don't report interrupted turns as normal completion
         guard turnPhase == .speaking, turnGeneration == gen else {
             metrics.interrupted = true
             print(metrics.summary())
             return
-        }
-
-        // Only commit to history if turn completed without interruption
-        if !transcript.isEmpty && !lastReply.isEmpty {
-            appendLiveHistory(role: .user, content: transcript)
-            let assistantHistory = sawCompleteMarker ? "✓ \(lastReply)" : lastReply
-            appendLiveHistory(role: .assistant, content: assistantHistory)
         }
 
         // Print metrics (uninterrupted turn)

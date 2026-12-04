@@ -20,12 +20,6 @@ final class LiveModelStore {
     private var activePlans: [String: LiveAssetDownloadPlan] = [:]
     private var progressSnapshots: [String: DownloadProgressSnapshot] = [:]
 
-    @ObservationIgnored
-    private var manifestStoreStorage: DownloadManifestStore?
-
-    @ObservationIgnored
-    private var downloaderStorage: ResumableAssetDownloader?
-
     var isAvailable: Bool {
         LiveModelDefinition.isAvailable
     }
@@ -380,27 +374,6 @@ final class LiveModelStore {
         formatter.allowedUnits = [.useGB, .useMB, .useKB]
         formatter.countStyle = .file
         return formatter.string(fromByteCount: bytes)
-    }
-
-    private func manifestStore() -> DownloadManifestStore {
-        if let manifestStoreStorage {
-            return manifestStoreStorage
-        }
-        let store = DownloadManifestStore(rootDirectory: ModelPaths.documentsRoot())
-        manifestStoreStorage = store
-        return store
-    }
-
-    private func downloader() -> ResumableAssetDownloader {
-        if let downloaderStorage {
-            return downloaderStorage
-        }
-        let downloader = ResumableAssetDownloader(
-            manifestStore: manifestStore(),
-            observer: LiveDownloadObserver(store: self)
-        )
-        downloaderStorage = downloader
-        return downloader
     }
 }
 

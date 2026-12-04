@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 echo "[1/4] swift build -c release …"
 swift build -c release
 
-if [ ! -f "Assets/AppIcon.icns" ] || [ "Assets/MacAppIcon-1024.png" -nt "Assets/AppIcon.icns" ]; then
+ICON_SRC="Sources/PhoneClawGateway/Resources/AppIcon.icns"
+if [ -f "Assets/MacAppIcon-1024.png" ] && { [ ! -f "$ICON_SRC" ] || [ "Assets/MacAppIcon-1024.png" -nt "$ICON_SRC" ]; }; then
   echo "[icon] 生成 Mac AppIcon.icns …"
   python3 "Assets/generate_mac_icon.py"
 fi
@@ -19,7 +20,7 @@ mkdir -p "$APP/Contents/MacOS"
 mkdir -p "$APP/Contents/Resources"
 cp ".build/release/PhoneClawGateway" "$APP/Contents/MacOS/PhoneClawGateway"
 cp "Info.plist" "$APP/Contents/Info.plist"
-cp "Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
 copied_resource_bundle=0
 for bundle in ".build/release/"*.bundle ".build/"*/release/*.bundle; do
   if [ -d "$bundle" ]; then

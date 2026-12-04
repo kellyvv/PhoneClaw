@@ -1,6 +1,6 @@
 <div align="center">
 
-![banner](assets/banner.jpg)
+![banner](site/assets/banner.jpg)
 
 面向手机和端侧设备的完全离线优先 AI Agent 框架。
 

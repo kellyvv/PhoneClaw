@@ -453,7 +453,7 @@ enum HealthTools {
         ) {
         case .success(let steps):
             let rounded = Int(steps.rounded())
-            let summary = singleDayStepsSummary(periodZh: "今天", periodEn: "Today", steps: rounded)
+            let summary = singleDayStepsSummary(periodZh: "今天", periodEn: "Today", periodJa: "今日", steps: rounded)
             return healthSuccess(
                 summary: summary,
                 extras: ["steps": rounded, "unit": tr("步", "steps", "歩"), "date": isoDateString(now)]
@@ -477,7 +477,7 @@ enum HealthTools {
         ) {
         case .success(let steps):
             let rounded = Int(steps.rounded())
-            let summary = singleDayStepsSummary(periodZh: "昨天", periodEn: "Yesterday", steps: rounded)
+            let summary = singleDayStepsSummary(periodZh: "昨天", periodEn: "Yesterday", periodJa: "昨日", steps: rounded)
             return healthSuccess(
                 summary: summary,
                 extras: ["steps": rounded, "unit": tr("步", "steps", "歩"), "date": isoDateString(yesterdayStart)]
@@ -758,10 +758,6 @@ enum HealthTools {
                 errorCode: "HEALTH_WEIGHT_READ_FAILED"
             )
         }
-    }
-
-    private static func healthReportWeekCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
-        try await healthReportRangeCanonical(["days": 7])
     }
 
     private static func healthReportRangeCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
@@ -1598,38 +1594,43 @@ enum HealthTools {
         )
     }
 
-    private static func singleDayStepsSummary(periodZh: String, periodEn: String, steps: Int) -> String {
-        let (zhComment, enComment) = stepsActivityComment(for: steps)
-        if LanguageService.shared.current.isChinese {
-            return "\(periodZh)走了 \(steps) 步，\(zhComment)"
-        }
-        return "\(periodEn), you walked \(steps) steps. \(enComment)"
+    private static func singleDayStepsSummary(periodZh: String, periodEn: String, periodJa: String, steps: Int) -> String {
+        let (zhComment, enComment, jaComment) = stepsActivityComment(for: steps)
+        return tr(
+            "\(periodZh)走了 \(steps) 步，\(zhComment)",
+            "\(periodEn), you walked \(steps) steps. \(enComment)",
+            "\(periodJa)は \(steps) 歩歩きました。\(jaComment)"
+        )
     }
 
     private static func stepsRangeSummary(days: Int, total: Int, average: Int) -> String {
-        let (zhComment, enComment) = stepsActivityComment(for: average)
-        if LanguageService.shared.current.isChinese {
-            return "最近 \(days) 天共走了 \(total) 步，日均 \(average) 步，\(zhComment)"
-        }
-        return "Over the past \(days) days, you walked \(total) steps, averaging \(average) per day. \(enComment)"
+        let (zhComment, enComment, jaComment) = stepsActivityComment(for: average)
+        return tr(
+            "最近 \(days) 天共走了 \(total) 步，日均 \(average) 步，\(zhComment)",
+            "Over the past \(days) days, you walked \(total) steps, averaging \(average) per day. \(enComment)",
+            "直近 \(days) 日間で合計 \(total) 歩、1日平均 \(average) 歩歩きました。\(jaComment)"
+        )
     }
 
-    private static func stepsActivityComment(for steps: Int) -> (zh: String, en: String) {
+    private static func stepsActivityComment(for steps: Int) -> (zh: String, en: String, ja: String) {
         if steps < 3_000 {
             return (
                 "活动量偏少。可以出去散散步。",
-                "Activity is on the low side. A short walk may help."
+                "Activity is on the low side. A short walk may help.",
+                "活動量はやや少なめです。少し散歩するのもおすすめです。"
             )
         }
         if steps < 8_000 {
             return (
                 "活动量一般。",
-                "Activity is about average."
+                "Activity is about average.",
+                "活動量は標準的です。"
             )
         }
         return (
             "活动量不错。",
-            "Nice activity level."
+            "Nice activity level.",
+            "十分な活動量です。"
         )
     }
 

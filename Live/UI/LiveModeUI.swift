@@ -19,7 +19,6 @@ struct LiveModeView: View {
     let userSystemPrompt: String?
 
     @State private var liveEngine = LiveModeEngine()
-    @State private var animatePulse = false
     @State private var camera = LiveCameraService()
     @State private var isCameraEnabled = false
     @State private var isCameraStarting = false
@@ -27,23 +26,8 @@ struct LiveModeView: View {
     /// 只能引导用户去系统设置开。这里弹一个自有 alert 提供 "去设置" 深链。
     @State private var showCameraPermissionAlert = false
 
-    /// Live 进入前用户的模型 ID. 仅当 Live 内强制切 E2B 时才记下,
-    /// 退出 Live 在 onDisappear 切回, 让 service 恢复用户偏好.
-    /// UserDefaults 全程不动 — 用户在 Configurations 的持久化偏好不被 Live 污染.
-    @State private var preLiveModelID: String? = nil
-
     private var liveStrings: LiveLocaleConfig.StatusStrings {
         LiveLocale.zhCN.config.statusStrings
-    }
-
-    private var accentColor: Color {
-        switch liveEngine.state {
-        case .idle: return Theme.textTertiary
-        case .listening: return Theme.accentGreen
-        case .recording: return Theme.accent
-        case .processing: return Theme.accent
-        case .speaking: return Theme.accentGreen
-        }
     }
 
     private var isPreparingLive: Bool {
@@ -58,11 +42,6 @@ struct LiveModeView: View {
         usesLightVoiceChrome
             ? Theme.bg
             : Color(red: 0.08, green: 0.06, blue: 0.10)
-    }
-
-    private var liveForeground: Color {
-        if isCameraEnabled { return .white }
-        return usesLightVoiceChrome ? Theme.textPrimary : .white
     }
 
     private var liveSecondaryForeground: Color {
@@ -109,16 +88,6 @@ struct LiveModeView: View {
         case .recording:  return liveStrings.recordingHeadline
         case .processing: return liveStrings.processingHeadline
         case .speaking:   return liveStrings.speakingHeadline
-        }
-    }
-
-    private var liveIconName: String {
-        switch liveEngine.state {
-        case .idle: return "waveform.slash"
-        case .listening: return "ear.fill"
-        case .recording: return "mic.fill"
-        case .processing: return "sparkles"
-        case .speaking: return "speaker.wave.2.fill"
         }
     }
 
@@ -207,7 +176,6 @@ struct LiveModeView: View {
             await liveEngine.start()
         }
         .onAppear {
-            animatePulse = true
             #if canImport(UIKit)
             UIApplication.shared.isIdleTimerDisabled = true
             #endif
@@ -220,15 +188,16 @@ struct LiveModeView: View {
             Task { await liveEngine.stop() }
         }
         .alert(
-            tr("需要相机权限", "Camera Access Needed"),
+            tr("需要相机权限", "Camera Access Needed", "カメラの権限が必要です"),
             isPresented: $showCameraPermissionAlert
         ) {
-            Button(tr("去设置", "Open Settings")) { openAppSettings() }
-            Button(tr("取消", "Cancel"), role: .cancel) {}
+            Button(tr("去设置", "Open Settings", "設定を開く")) { openAppSettings() }
+            Button(tr("取消", "Cancel", "キャンセル"), role: .cancel) {}
         } message: {
             Text(tr(
                 "请到 设置 → 隐私与安全性 → 相机 里允许 PhoneClaw 使用相机。",
-                "Enable camera access for PhoneClaw in Settings → Privacy & Security → Camera."
+                "Enable camera access for PhoneClaw in Settings → Privacy & Security → Camera.",
+                "「設定」→「プライバシーとセキュリティ」→「カメラ」で PhoneClaw のカメラアクセスを許可してください。"
             ))
         }
     }
@@ -298,13 +267,13 @@ struct LiveModeView: View {
     /// 也会播一次 transition 动画 — 用户感知就是"弹两次"。
     /// 现在只要有转写内容 (无论 live 还是 final) 都绑同一个 bubble 身份 (user-caption),
     /// SwiftUI 只会 diff 文本, 不会 unmount/remount. 同文本时视觉零变化.
-    private var currentUserCaption: (label: String, text: String, isLive: Bool)? {
+    private var currentUserCaption: (text: String, isLive: Bool)? {
         if let caption = realtimeCaption {
-            return (label: tr("识别中", "Listening"), text: caption, isLive: true)
+            return (text: caption, isLive: true)
         }
         let trimmed = liveEngine.lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            return (label: tr("你", "You"), text: trimmed, isLive: false)
+            return (text: trimmed, isLive: false)
         }
         return nil
     }
@@ -353,57 +322,6 @@ struct LiveModeView: View {
         .animation(.easeOut(duration: 0.18), value: currentUserCaption?.text)
     }
 
-    // MARK: - 用户文字气泡
-
-    @ViewBuilder
-    private func userCaptionBubble(label: String, text: String, isLive: Bool) -> some View {
-        HStack(spacing: 0) {
-            // 左侧装饰竖线
-            RoundedRectangle(cornerRadius: 1.5)
-                .fill(isLive ? Theme.accent : Theme.accent.opacity(0.6))
-                .frame(width: 3)
-                .padding(.vertical, 4)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.accent.opacity(0.8))
-
-                Text(text)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(2)
-                    .contentTransition(.interpolate)
-            }
-            .padding(.leading, 10)
-            .padding(.trailing, 12)
-            .padding(.vertical, 8)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            (isCameraEnabled ? Color.black.opacity(0.45) : Color.white.opacity(0.08)),
-            in: RoundedRectangle(cornerRadius: 12)
-        )
-    }
-
-    // MARK: - AI 回复气泡
-
-    @ViewBuilder
-    private func replyCaptionBubble(text: String) -> some View {
-        Text(text)
-            .font(.system(size: 15, weight: .regular))
-            .foregroundStyle(.white.opacity(0.92))
-            .lineLimit(3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                (isCameraEnabled ? Color.black.opacity(0.5) : Color.white.opacity(0.12)),
-                in: RoundedRectangle(cornerRadius: 14)
-            )
-            .contentTransition(.interpolate)
-    }
-
     // MARK: - 底部按钮
 
     private var bottomBar: some View {
@@ -426,7 +344,7 @@ struct LiveModeView: View {
                 HStack(spacing: 8) {
                     Image(systemName: isCameraEnabled ? "camera.fill" : "camera")
                         .font(.system(size: 14, weight: .bold))
-                    Text(isCameraEnabled ? tr("关闭摄像头", "Stop Camera") : tr("开摄像头", "Start Camera"))
+                    Text(isCameraEnabled ? tr("关闭摄像头", "Stop Camera", "カメラを停止") : tr("开摄像头", "Start Camera", "カメラを開始"))
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                 }
                 .foregroundStyle(isCameraEnabled ? Theme.accent : (usesLightVoiceChrome ? Theme.textSecondary : .white))
@@ -451,7 +369,7 @@ struct LiveModeView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "phone.down.fill")
                         .font(.system(size: 14, weight: .bold))
-                    Text(tr("结束", "End"))
+                    Text(tr("结束", "End", "終了"))
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                 }
                 .foregroundStyle(usesLightVoiceChrome ? Theme.bg : .white)

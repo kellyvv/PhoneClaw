@@ -143,37 +143,6 @@ enum PhoneGroundFreshnessRequirement: String, Codable, Sendable, Equatable {
     case unspecified
 }
 
-struct PhoneGroundEvidenceItem: Codable, Sendable, Equatable {
-    let id: String
-    let type: PhoneGroundEvidenceType
-    let title: String
-    let content: String
-    let url: String?
-    let timestamp: String?
-    let confidence: String?
-    let metadata: [String: String]
-
-    init(
-        id: String,
-        type: PhoneGroundEvidenceType,
-        title: String,
-        content: String,
-        url: String? = nil,
-        timestamp: String? = nil,
-        confidence: String? = nil,
-        metadata: [String: String] = [:]
-    ) {
-        self.id = id
-        self.type = type
-        self.title = title
-        self.content = content
-        self.url = url
-        self.timestamp = timestamp
-        self.confidence = confidence
-        self.metadata = metadata
-    }
-}
-
 class ToolRegistry {
     static let shared = ToolRegistry()
 

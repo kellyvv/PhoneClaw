@@ -17,11 +17,4 @@ extension PromptBuilder {
     static var defaultLiveVoiceConstraints: String {
         LiveLocaleConfig.zhCN.systemPrompt
     }
-
-    /// 历史兼容占位。Phase 2 起 vision/userHint/skill 全合并进 systemPrompt，
-    /// 这些独立字段不再存在；返回空字符串避免旧 CLI / 测试代码因符号缺失而断裂。
-    static var defaultVisionConstraint: String { "" }
-    static var defaultLiveUserHint: String { "" }
-    static var defaultLiveSkillSuppressionInstruction: String { "" }
-    static var defaultSkillInvocationInstruction: String { "" }
 }

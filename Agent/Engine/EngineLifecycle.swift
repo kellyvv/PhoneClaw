@@ -596,6 +596,10 @@ extension AgentEngine {
             resetPromptPipelineState()
             clearRecentImageFollowUpContexts()
             messages = switchResult
+            Task { [inference] in
+                await inference.revertToTextOnly()
+                await inference.resetKVSession()
+            }
         }
     }
 
@@ -613,17 +617,6 @@ extension AgentEngine {
             skillEntries[index].isEnabled = enabled
         }
         skillRegistry.setEnabled(id, enabled: enabled)
-    }
-
-    // MARK: - 解析
-
-    func extractSkillName(from text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: "\"name\"\\s*:\\s*\"([^\"]+)\""),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let nameRange = Range(match.range(at: 1), in: text) else {
-            return nil
-        }
-        return String(text[nameRange])
     }
 
     // MARK: - 重试

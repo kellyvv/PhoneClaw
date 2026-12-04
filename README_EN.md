@@ -1,6 +1,6 @@
 <div align="center">
 
-![banner](assets/banner.jpg)
+![banner](site/assets/banner.jpg)
 
 A local-first AI Agent framework for phones and edge devices.
 

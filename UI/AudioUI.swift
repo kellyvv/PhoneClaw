@@ -141,14 +141,6 @@ final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency A
         try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
-    func secondaryStatusText(totalDuration: TimeInterval) -> String {
-        guard totalDuration > 0 else { return "--" }
-        if isPlaying || currentTime > 0 {
-            return "\(formatTime(currentTime))/\(formatTime(totalDuration))"
-        }
-        return formatTime(totalDuration)
-    }
-
     private func pause() {
         player?.pause()
         invalidateTimer()
@@ -219,33 +211,6 @@ final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency A
             print("[AudioUI] playback failed: \(error.localizedDescription)")
             isPlaying = false
         }
-    }
-}
-
-// MARK: - Playback Action Button
-
-struct AudioPlaybackActionButton: View {
-    let isPlaying: Bool
-    var symbolName: String? = nil
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbolName ?? (isPlaying ? "pause.fill" : "play.fill"))
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(Theme.bg)
-                .frame(width: 38, height: 38)
-                .background(
-                    LinearGradient(
-                        colors: [Theme.accent, Theme.accent.opacity(0.82)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: Circle()
-                )
-                .shadow(color: Theme.accent.opacity(0.22), radius: 10, y: 4)
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -484,19 +449,4 @@ struct RecordingLevelBars: View {
     private var highlightedBarCount: Int {
         max(2, Int((displayLevel * 24).rounded(.up)))
     }
-}
-
-// MARK: - Audio Meta Chip
-
-@ViewBuilder
-func audioMetaChip(text: String, emphasized: Bool = false) -> some View {
-    Text(text)
-        .font(.system(size: 11, weight: emphasized ? .semibold : .medium, design: .monospaced))
-        .foregroundStyle(emphasized ? Theme.textPrimary : Theme.textSecondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            emphasized ? Theme.bg.opacity(0.42) : Theme.bg.opacity(0.3),
-            in: Capsule()
-        )
 }

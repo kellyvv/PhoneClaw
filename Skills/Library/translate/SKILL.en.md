@@ -38,7 +38,7 @@ examples:
 
 # Sync anchor (see scripts/check-skill-sync.sh):
 translation-source-commit: 034c373
-translation-source-sha256: 89b5dfd5a5e9b071f81bb0fc73d5217134643dcd0d2aa4254c8aa7ea55e372f7
+translation-source-sha256: c17a699084805c82462f02c7a274d6cc5deb70983864b0efa87acbaeeaa780eb
 ---
 
 # Professional Translation
@@ -62,6 +62,7 @@ Output the translation directly, with no prefix, no explanation of the process, 
 **Faithfulness, Expressiveness, Elegance**: faithful to the original meaning + conforming to the target language's grammar and conventions + matching the register of the original (formal / colloquial / literary / technical).
 
 Specifically:
+- Completeness first: translate the entire source text inside quotation marks, after a colon, inside code blocks, or explicitly provided by the user; never drop openings, endings, greetings, modal particles, or coordinate clauses, and never translate only the last clause
 - Use equivalent expressions for idioms rather than literal translations ("画蛇添足" → "gild the lily")
 - In Chinese-to-English, supply omitted subjects; in English-to-Chinese, omit them following Chinese convention
 - For Japanese/Korean → Chinese/English, adjust SOV→SVO word order

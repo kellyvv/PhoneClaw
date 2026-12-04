@@ -25,12 +25,10 @@ extension PromptBuilder {
     /// 不再做多段拼装、禁词列表、占位渲染.
     /// 历史教训: 拼装越多, 在 Gemma 4 4bit 上 persona 漂移越严重 (白熊效应).
     static func buildLiveVoiceSystemPrompt(
-        userSystemPrompt: String?,
-        locale: LiveLocale = .zhCN,
-        preloadedSkills: [PreloadedSkill] = []
+        userSystemPrompt: String? = nil,
+        locale: LiveLocale = .zhCN
     ) -> String {
         _ = userSystemPrompt
-        _ = preloadedSkills
         return locale.config.systemPrompt
     }
 

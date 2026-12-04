@@ -50,6 +50,9 @@ final class BackendDispatcher: InferenceService {
     @ObservationIgnored
     private let modelLookup: (String) -> ModelDescriptor?
 
+    @ObservationIgnored
+    private let catalog: (any ModelCatalog)?
+
     // MARK: - Init
 
     init(
@@ -57,12 +60,14 @@ final class BackendDispatcher: InferenceService {
         miniCPMV: MiniCPMVBackend,
         remote: RemoteInferenceService,
         foundationModels: (any InferenceService)? = nil,
+        catalog: (any ModelCatalog)? = nil,
         modelLookup: @escaping (String) -> ModelDescriptor?
     ) {
         self.liteRT = liteRT
         self.miniCPMV = miniCPMV
         self.remote = remote
         self.foundationModels = foundationModels
+        self.catalog = catalog
         self.modelLookup = modelLookup
         // 默认 active 走 LiteRT — 保持现有路径行为不变 (app 启动时如果还没
         // 选 MiniCPM-V, 任何对 inference 的访问都是 LiteRT)。
@@ -81,13 +86,20 @@ final class BackendDispatcher: InferenceService {
             )
         }
         try await switchActive(forModelID: modelID)
-        try await active.load(modelID: modelID)
-        activeModel = descriptor
+        if active === liteRT, descriptor != nil {
+            try await liteRT.load(modelID: modelID, mode: .textOnly, skipMemoryPreflight: true)
+        } else {
+            try await active.load(modelID: modelID)
+        }
+        let resolvedDescriptor = descriptor ?? modelLookup(modelID)
+        activeModel = resolvedDescriptor
+        syncCatalogLoaded(modelID: modelID, descriptor: resolvedDescriptor)
     }
 
     func unload() {
         active.unload()
         activeModel = nil
+        syncCatalogUnloaded()
     }
 
     /// 异步卸载 — 转发到 active backend 的 unloadAsync。
@@ -95,10 +107,13 @@ final class BackendDispatcher: InferenceService {
     func unloadAsync() async {
         await active.unloadAsync()
         activeModel = nil
+        syncCatalogUnloaded()
     }
 
     func abandonActiveRuntime(reason: String) async {
         await active.abandonActiveRuntime(reason: reason)
+        activeModel = nil
+        syncCatalogUnloaded()
     }
 
     func cancel() {
@@ -180,6 +195,8 @@ final class BackendDispatcher: InferenceService {
     var stats: InferenceStats { active.stats }
 
     var activeCapabilities: ModelCapabilities? { active.activeCapabilities }
+    var isLiveSessionActive: Bool { active.isLiveSessionActive }
+    var usesMetalGPU: Bool { active.usesMetalGPU }
 
     // MARK: - InferenceService: Sampling
 
@@ -276,13 +293,32 @@ final class BackendDispatcher: InferenceService {
             return
         }
 
-        // 切换到不同后端 — 先把旧的 unload, 防止两个 backend 同时持模型内存。
+        // 切换到不同后端 — 先把旧的异步卸载完毕, 防止两个 backend 同时持模型内存。
         if active.isLoaded {
-            active.unload()
+            await active.unloadAsync()
+            syncCatalogUnloaded()
         }
 
         active = target
         activeModel = nil
+    }
+
+    /// 统一同步目录已加载状态，确保 Remote 与 FoundationModels 同样更新 catalog.loadedModel。
+    private func syncCatalogLoaded(modelID: String, descriptor: ModelDescriptor?) {
+        if let catalog, let descriptor {
+            catalog.markLoaded(descriptor)
+            return
+        }
+        (liteRT.onModelLoaded ?? miniCPMV.onModelLoaded)?(modelID)
+    }
+
+    /// 统一同步目录卸载状态，确保任意后端切换或卸载后清空 catalog.loadedModel。
+    private func syncCatalogUnloaded() {
+        if let catalog {
+            catalog.markUnloaded()
+            return
+        }
+        (liteRT.onModelUnloaded ?? miniCPMV.onModelUnloaded)?()
     }
 }
 

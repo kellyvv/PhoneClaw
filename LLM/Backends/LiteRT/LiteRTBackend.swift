@@ -28,6 +28,8 @@ final class LiteRTBackend: InferenceService {
     private(set) var isGenerating = false
     var statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
     private(set) var stats = InferenceStats()
+    var isLiveSessionActive: Bool { liveModeActive }
+    var usesMetalGPU: Bool { isLoaded && (preferredBackend == "gpu" || currentEngineMode == .multimodal) }
 
     // MARK: - Sampling Config
 
@@ -100,9 +102,9 @@ final class LiteRTBackend: InferenceService {
     private let modelPathResolver: (String) -> URL?
 
     /// 加载成功后回调 (modelID) — 让 catalog 同步 loadedModel
-    private let onModelLoaded: ((String) -> Void)?
+    let onModelLoaded: ((String) -> Void)?
     /// 卸载后回调 — 让 catalog 清 loadedModel
-    private let onModelUnloaded: (() -> Void)?
+    let onModelUnloaded: (() -> Void)?
 
     // MARK: - Init
 
@@ -165,7 +167,7 @@ final class LiteRTBackend: InferenceService {
     /// - 如果同一模型 + 同一 mode 已加载: no-op.
     /// - 如果同一模型但 mode 不同: unload + reload (~6-7s).
     /// - 如果不同模型: unload + reload.
-    func load(modelID: String, mode: EngineMode) async throws {
+    func load(modelID: String, mode: EngineMode, skipMemoryPreflight: Bool = false) async throws {
         if let error = runtimeAbandonedError() {
             statusMessage = error.localizedDescription
             throw error
@@ -175,7 +177,8 @@ final class LiteRTBackend: InferenceService {
         // 已加载同一模型 **且** 同一 mode — no-op
         if isLoaded, loadedModelID == modelID, currentEngineMode == mode { return }
 
-        if let descriptor = ModelDescriptor.allModels.first(where: { $0.id == modelID }) {
+        if !skipMemoryPreflight,
+           let descriptor = ModelDescriptor.allModels.first(where: { $0.id == modelID }) {
             let currentDescriptor = loadedModelID.flatMap { currentID in
                 ModelDescriptor.allModels.first(where: { $0.id == currentID })
             }
@@ -675,6 +678,7 @@ final class LiteRTBackend: InferenceService {
                         )
                     }
 
+                    let headroomFloor = self.currentHeadroomFloorMB
                     for try await token in stream {
                         if self.cancelled { continue }
                         tokenCount += 1
@@ -683,6 +687,15 @@ final class LiteRTBackend: InferenceService {
                         }
                         modelOutput += token
                         continuation.yield(token)
+
+                        if tokenCount % 32 == 0 {
+                            let currentHeadroom = MemoryStats.headroomMB
+                            if currentHeadroom < headroomFloor {
+                                PCLog.debug("[MEM] ⚠️ LiteRT text headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(tokenCount), stopping")
+                                self.cancel()
+                                break
+                            }
+                        }
                     }
                     streamError = nil
                 } catch {
@@ -860,6 +873,8 @@ final class LiteRTBackend: InferenceService {
                             continuation.yield(text)
                         }
                     } else {
+                        let headroomFloor = self.currentHeadroomFloorMB
+                        var chunkCount = 0
                         let stream = engine.multimodalStreaming(
                             audioData: audiosData,
                             imagesData: imagesData,
@@ -869,7 +884,18 @@ final class LiteRTBackend: InferenceService {
                         )
                         for try await chunk in stream {
                             if self.cancelled { break }
+                            chunkCount += 1
                             continuation.yield(chunk)
+
+                            if chunkCount % 32 == 0 {
+                                let currentHeadroom = MemoryStats.headroomMB
+                                if currentHeadroom < headroomFloor {
+                                    PCLog.debug("[MEM] ⚠️ LiteRT multimodal headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(chunkCount), stopping")
+                                    self.cancelled = true
+                                    engine.cancelConversation()
+                                    break
+                                }
+                            }
                         }
                     }
                     mmError = nil
@@ -946,6 +972,7 @@ final class LiteRTBackend: InferenceService {
                         prompt: prompt
                     )
 
+                    let headroomFloor = self.currentHeadroomFloorMB
                     for try await token in stream {
                         if self.cancelled { break }
                         tokenCount += 1
@@ -953,6 +980,15 @@ final class LiteRTBackend: InferenceService {
                             firstTokenTime = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
                         }
                         continuation.yield(token)
+
+                        if tokenCount % 32 == 0 {
+                            let currentHeadroom = MemoryStats.headroomMB
+                            if currentHeadroom < headroomFloor {
+                                PCLog.debug("[MEM] ⚠️ LiteRT live headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(tokenCount), stopping")
+                                self.cancel()
+                                break
+                            }
+                        }
                     }
                 } catch {
                     liveError = error
@@ -1030,6 +1066,14 @@ final class LiteRTBackend: InferenceService {
     }
 
     // MARK: - Private Helpers
+
+    private var currentHeadroomFloorMB: Int {
+        if let id = loadedModelID,
+           let descriptor = ModelDescriptor.allModels.first(where: { $0.id == id }) {
+            return descriptor.runtimeProfile.headroomFloorMB
+        }
+        return MLXModelProfiles.gemma4_e2b.headroomFloorMB
+    }
 
     private func runtimeAbandonedError() -> ModelBackendError? {
         guard let runtimePoisonedReason else { return nil }

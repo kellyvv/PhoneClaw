@@ -53,9 +53,13 @@ private_keys/
 .private_keys/
 .appstoreconnect/
 
-# ─── 编辑器 ───────────────────────────────────────────────────────
+# ─── 编辑器 / AI 辅助工具 / 本地虚拟环境 ──────────────────────────
 .vscode/
 .idea/
+.claude/
+.workbuddy-ai/
+.tts_venv/
+**/.oracle-venv/
 *.xcodeproj/project.xcworkspace/xcuserdata/
 
 # ─── 构建产物 / 二进制库 ──────────────────────────────────────────

@@ -81,13 +81,6 @@ final class ChatSessionStore {
         }
     }
 
-    /// 延迟保存 (debounce 350ms)。调用方在 messages.didSet 中触发。
-    func scheduleSave(messages: [ChatMessage]) {
-        scheduleSave {
-            messages
-        }
-    }
-
     /// 立即保存当前会话 (取消任何 pending debounce)。
     func flushPendingSave(messages: [ChatMessage]) {
         sessionSaveTask?.cancel()

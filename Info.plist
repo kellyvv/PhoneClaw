@@ -56,7 +56,7 @@
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>PhoneClaw does not write Health data. This permission description is included because HealthKit access requires a write-purpose string for App Store validation.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>PhoneClaw 在局域网内发现并连接你的 Mac,把推理交给 Mac 上更强的大模型运行。</string>
+	<string>PhoneClaw discovers and connects to your Mac on the local network to run inference on larger models hosted on your Mac.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>PhoneClaw uses the microphone for LIVE voice conversations, including an active LIVE session that can continue while the app is in the background.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>

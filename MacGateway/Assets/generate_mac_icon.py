@@ -12,8 +12,7 @@ ASSETS_DIR = Path(__file__).resolve().parent
 # 透明圆角主图(奶白卡片 + 金爪, 圆角外透明), 由 extract_card.py 从渲染图裁出。
 MASTER_PNG = ASSETS_DIR / "MacAppIcon-1024.png"
 ICONSET_DIR = ASSETS_DIR / "AppIcon.iconset"
-ICNS_PATH = ASSETS_DIR / "AppIcon.icns"
-RUNTIME_ICNS_PATH = ASSETS_DIR.parent / "Sources" / "PhoneClawGateway" / "Resources" / "AppIcon.icns"
+ICNS_PATH = ASSETS_DIR.parent / "Sources" / "PhoneClawGateway" / "Resources" / "AppIcon.icns"
 
 
 def load_master() -> Image.Image:
@@ -92,13 +91,12 @@ def main() -> None:
 
     master = load_master()
     write_iconset(master)
+    ICNS_PATH.parent.mkdir(parents=True, exist_ok=True)
     write_icns()
-    RUNTIME_ICNS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ICNS_PATH, RUNTIME_ICNS_PATH)
+    shutil.rmtree(ICONSET_DIR, ignore_errors=True)
 
     print(f"Master  {MASTER_PNG}")
     print(f"Wrote   {ICNS_PATH}")
-    print(f"Wrote   {RUNTIME_ICNS_PATH}")
 
 
 if __name__ == "__main__":

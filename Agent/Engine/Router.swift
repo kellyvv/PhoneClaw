@@ -35,14 +35,6 @@ struct DialogueActDecision {
     }
 }
 
-struct RecentToolObservation {
-    let toolName: String
-    let skillId: String?
-    let skillDisplayName: String
-    let summary: String
-    let detail: String
-}
-
 enum RecentContextArtifactKind: String {
     case assistantAnswer = "assistant_answer"
     case toolResult = "tool_result"
@@ -530,74 +522,6 @@ extension AgentEngine {
         return nil
     }
 
-    func latestPriorToolObservation() -> RecentToolObservation? {
-        var skippedCurrentUser = false
-        var priorUserTurnsSeen = 0
-        for message in messages.reversed() {
-            if message.role == .user {
-                if !skippedCurrentUser {
-                    skippedCurrentUser = true
-                    continue
-                }
-                priorUserTurnsSeen += 1
-                if priorUserTurnsSeen > 3 {
-                    return nil
-                }
-                continue
-            }
-            guard skippedCurrentUser else { continue }
-            guard message.role == .skillResult,
-                  message.skillResultKind == .toolExecution,
-                  let toolName = message.skillName,
-                  !toolName.isEmpty else {
-                continue
-            }
-
-            let skillId = skillRegistry.findSkillId(forTool: toolName)
-                ?? skillRegistry.canonicalSkillId(for: toolName)
-            let resolvedSkillId = skillRegistry.getDefinition(skillId) == nil ? nil : skillId
-            let displayName = resolvedSkillId
-                .flatMap { skillRegistry.getDefinition($0)?.metadata.displayName }
-                ?? findDisplayName(for: toolName)
-            let canonical = canonicalToolResult(toolName: toolName, toolResult: message.content)
-            let normalizedSummary = canonical.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedDetail = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = normalizedSummary.isEmpty ? normalizedDetail : normalizedSummary
-            guard !summary.isEmpty else { continue }
-
-            return RecentToolObservation(
-                toolName: toolName,
-                skillId: resolvedSkillId,
-                skillDisplayName: displayName,
-                summary: summary,
-                detail: normalizedDetail
-            )
-        }
-        return nil
-    }
-
-    func classifyDialogueActForToolFollowUp(
-        userQuestion: String,
-        observation: RecentToolObservation
-    ) async -> DialogueActDecision? {
-        let artifact = RecentContextArtifact(
-            id: UUID(),
-            kind: .toolResult,
-            skillId: observation.skillId,
-            skillDisplayName: observation.skillDisplayName,
-            toolName: observation.toolName,
-            visibleAnswer: nil,
-            summary: observation.summary,
-            detail: observation.detail,
-            supportsRefresh: observation.skillId != nil
-        )
-        return await classifyContextOperation(
-            userQuestion: userQuestion,
-            artifact: artifact,
-            forcedAct: nil
-        )
-    }
-
     func classifyContextOperation(
         userQuestion: String,
         artifact: RecentContextArtifact,
@@ -676,31 +600,6 @@ extension AgentEngine {
         )
     }
 
-    func answerFromPriorToolObservation(
-        userQuestion: String,
-        observation: RecentToolObservation,
-        decision: DialogueActDecision,
-        turnContext: GenerationTurnContext? = nil
-    ) async {
-        let artifact = RecentContextArtifact(
-            id: UUID(),
-            kind: .toolResult,
-            skillId: observation.skillId,
-            skillDisplayName: observation.skillDisplayName,
-            toolName: observation.toolName,
-            visibleAnswer: nil,
-            summary: observation.summary,
-            detail: observation.detail,
-            supportsRefresh: observation.skillId != nil
-        )
-        await answerFromPriorContextArtifact(
-            userQuestion: userQuestion,
-            artifact: artifact,
-            decision: decision,
-            turnContext: turnContext
-        )
-    }
-
     func answerFromPriorContextArtifact(
         userQuestion: String,
         artifact: RecentContextArtifact,
@@ -766,21 +665,6 @@ extension AgentEngine {
         }
         recordCompletedObservation(plan: plan)
         finishTurn(context: turnContext)
-    }
-
-    private func fallbackReplyForPriorToolObservation(_ observation: RecentToolObservation) -> String {
-        let artifact = RecentContextArtifact(
-            id: UUID(),
-            kind: .toolResult,
-            skillId: observation.skillId,
-            skillDisplayName: observation.skillDisplayName,
-            toolName: observation.toolName,
-            visibleAnswer: nil,
-            summary: observation.summary,
-            detail: observation.detail,
-            supportsRefresh: observation.skillId != nil
-        )
-        return fallbackReplyForPriorContextArtifact(artifact)
     }
 
     private func fallbackReplyForPriorContextArtifact(_ artifact: RecentContextArtifact) -> String {
@@ -1081,27 +965,5 @@ extension AgentEngine {
             }
         }
         return nil
-    }
-
-    // MARK: - 路由决策
-
-    func shouldUseToolingPrompt(for userQuestion: String) -> Bool {
-        let normalizedQuestion = userQuestion.lowercased()
-        guard !normalizedQuestion.isEmpty else { return false }
-        // 完全依赖 SKILL.md 的 triggers 字段，不再硬编任何领域关键词
-        return !matchedSkillIds(for: userQuestion).isEmpty
-    }
-
-    /// 纯函数：根据已计算的条件变量确定 processInput 的路由路径。
-    /// 可独立单元测试，也用于埋点日志。
-    static func decideRoute(
-        requiresMultimodal: Bool,
-        shouldUsePlanner: Bool,
-        shouldUseFullAgentPrompt: Bool
-    ) -> String {
-        if requiresMultimodal { return "vlm" }
-        if shouldUsePlanner { return "planner" }
-        if shouldUseFullAgentPrompt { return "agent" }
-        return "light"
     }
 }

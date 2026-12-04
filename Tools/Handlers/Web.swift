@@ -160,7 +160,7 @@ enum WebTools {
             case .unsupportedURLScheme:
                 return tr("只支持 http/https URL", "Only http/https URLs are supported", "http/https の URL のみ対応しています")
             case .httpStatus(let status):
-                return tr("HTTP \(status)", "HTTP \(status)")
+                return tr("HTTP \(status)", "HTTP \(status)", "HTTP \(status)")
             case .blocked(let provider):
                 return tr("\(provider) 暂时拒绝了自动搜索请求", "\(provider) temporarily blocked automated search", "\(provider) が自動検索リクエストを一時的に拒否しました")
             case .emptyResponse:
@@ -549,7 +549,7 @@ enum WebTools {
             URLQueryItem(name: "format", value: "rss"),
             URLQueryItem(name: "setlang", value: LanguageService.shared.current.isJapanese ? "ja-JP" : (LanguageService.shared.current.isChinese ? "zh-CN" : "en-US")),
             URLQueryItem(name: "cc", value: LanguageService.shared.current.isJapanese ? "JP" : (LanguageService.shared.current.isChinese ? "CN" : "US")),
-            URLQueryItem(name: "q", value: newsSearchQuery(query))
+            URLQueryItem(name: "q", value: query)
         ]
         guard let url = components.url else { throw WebToolError.invalidURL }
 
@@ -813,7 +813,7 @@ enum WebTools {
             normalizedQuery: normalizedQuery,
             queries: Array(queries),
             freshness: queryNeedsFreshness(originalQuery) ? "current" : "unspecified",
-            locale: LanguageService.shared.current.isChinese ? "zh-CN" : "en-US",
+            locale: LanguageService.shared.current.isJapanese ? "ja-JP" : (LanguageService.shared.current.isChinese ? "zh-CN" : "en-US"),
             generatedAt: fetchedAt,
             planner: planner,
             strategy: strategy
@@ -1117,6 +1117,7 @@ enum WebTools {
         }.joined(separator: "\n\n")
         return tr(
             "evidence_pack sufficiency=\(pack.sufficiency), chunks=\(pack.chunks.count), fetched_documents=\(pack.fetchedDocumentCount):\n\(lines)",
+            "evidence_pack sufficiency=\(pack.sufficiency), chunks=\(pack.chunks.count), fetched_documents=\(pack.fetchedDocumentCount):\n\(lines)",
             "evidence_pack sufficiency=\(pack.sufficiency), chunks=\(pack.chunks.count), fetched_documents=\(pack.fetchedDocumentCount):\n\(lines)"
         )
     }
@@ -1275,7 +1276,8 @@ enum WebTools {
             .joined(separator: "\n")
         let summary = tr(
             "实时搜索「\(originalQuery)」找到 \(results.count) 条结果（来源: \(provider)，搜索词: \(providerQuery)，搜索时间: \(fetchedAt)，answerability=\(answerability)）：\n\(ragGuidance)\n\(evidencePackSummary(evidencePack))\n\n\(guidanceTail)\n注意：以下是搜索结果条目，不等于已核实结论；confidence=low 或标为[建议读取原文]/[可能是首页/入口页]/[主题相关性低]的结果不能直接当作事实结论。\n\(resultLines)",
-            "Live search for \"\(originalQuery)\" found \(results.count) result(s) (source: \(provider), query: \(providerQuery), fetched at: \(fetchedAt), answerability=\(answerability)):\n\(ragGuidance)\n\(evidencePackSummary(evidencePack))\n\n\(guidanceTail)\nNote: these are search result entries, not verified conclusions; confidence=low or items labeled [fetch recommended]/[likely homepage/index]/[low query relevance] must not be treated as final facts.\n\(resultLines)"
+            "Live search for \"\(originalQuery)\" found \(results.count) result(s) (source: \(provider), query: \(providerQuery), fetched at: \(fetchedAt), answerability=\(answerability)):\n\(ragGuidance)\n\(evidencePackSummary(evidencePack))\n\n\(guidanceTail)\nNote: these are search result entries, not verified conclusions; confidence=low or items labeled [fetch recommended]/[likely homepage/index]/[low query relevance] must not be treated as final facts.\n\(resultLines)",
+            "「\(originalQuery)」のリアルタイム検索で \(results.count) 件の結果が見つかりました（ソース: \(provider)、検索語: \(providerQuery)、検索時刻: \(fetchedAt)、answerability=\(answerability)）：\n\(ragGuidance)\n\(evidencePackSummary(evidencePack))\n\n\(guidanceTail)\n注意：以下は検索結果の一覧であり、検証済みの結論ではありません。confidence=low または [原文の読み取り推奨]/[トップページ/入口ページの可能性]/[クエリとの関連性が低い] と付いた項目をそのまま事実の結論として扱わないでください。\n\(resultLines)"
         )
         var extras: [String: Any] = [
             "query": providerQuery,
@@ -1320,11 +1322,11 @@ enum WebTools {
         let days = Int((now.timeIntervalSince(date) / 86_400).rounded())
         let rel: String
         if days <= 0 {
-            rel = tr("今天", "today")
+            rel = tr("今天", "today", "今日")
         } else if days == 1 {
-            rel = tr("1天前", "1 day ago")
+            rel = tr("1天前", "1 day ago", "1日前")
         } else {
-            rel = tr("\(days)天前", "\(days) days ago")
+            rel = tr("\(days)天前", "\(days) days ago", "\(days)日前")
         }
         return "\(iso) (\(rel))"
     }
@@ -1337,12 +1339,14 @@ enum WebTools {
         if let days = freshestAgeDays, days <= toleranceDays(for: window) {
             return tr(
                 "这是时效性问题。回答时先给最新的相关条目，并标注其发布时间，按时间从新到旧组织。",
-                "This is a time-sensitive question. Lead with the freshest relevant items, state each item's publish date, and organize newest-first."
+                "This is a time-sensitive question. Lead with the freshest relevant items, state each item's publish date, and organize newest-first.",
+                "これは時効性のある質問です。まず最新の関連項目から提示し、それぞれの公開日時を明記して新しい順に整理してください。"
             )
         }
         return tr(
             "这是时效性问题，但没有检索到严格落在时间窗口内的结果。请如实说明“没有找到更新的，以下是检索到的最新内容（注明发布时间）”，然后照常给出最新的相关条目并标注日期——不要拒答，也不要谎称是当天内容。",
-            "This is a time-sensitive question, but nothing strictly inside the requested window was found. Say plainly \"nothing more recent was found; here is the latest available (with its publish date)\", then still give the freshest relevant items with their dates — do not refuse, and do not claim stale items are same-day."
+            "This is a time-sensitive question, but nothing strictly inside the requested window was found. Say plainly \"nothing more recent was found; here is the latest available (with its publish date)\", then still give the freshest relevant items with their dates — do not refuse, and do not claim stale items are same-day.",
+            "これは時効性のある質問ですが、指定された期間内に厳密に収まる結果は見つかりませんでした。「より新しい情報は見つかりませんでした。以下は取得できた最新の内容です（公開日時を明記）」と正直に伝えた上で、最も新しい関連項目を日付付きで提示してください。回答を拒否したり、古い情報を当日の内容と偽ったりしないでください。"
         )
     }
 
@@ -1364,11 +1368,12 @@ enum WebTools {
         truncated: Bool
     ) -> String {
         let suffix = truncated
-            ? tr("\n\n（内容较长，已截断。）", "\n\n(Content is long; truncated.)")
+            ? tr("\n\n（内容较长，已截断。）", "\n\n(Content is long; truncated.)", "\n\n（本文が長いため一部省略されました。）")
             : ""
         return tr(
             "已读取网页：\(title)\n来源：\(url)\n\n\(content)\(suffix)",
-            "Fetched webpage: \(title)\nSource: \(url)\n\n\(content)\(suffix)"
+            "Fetched webpage: \(title)\nSource: \(url)\n\n\(content)\(suffix)",
+            "ウェブページを読み取りました：\(title)\nソース：\(url)\n\n\(content)\(suffix)"
         )
     }
 
@@ -1653,11 +1658,6 @@ enum WebTools {
         return true
     }
 
-    private static func searchResultDate(_ result: SearchResult, now: Date) -> Date? {
-        WebFreshness.parsePublishedDate(result.publishedAt, now: now)
-            ?? searchResultSourceDate(result, now: now)
-    }
-
     private static func searchResultSourceDate(_ result: SearchResult, now: Date) -> Date? {
         WebFreshness.parsePublishedDate("\(result.url)\n\(result.title)\n\(result.snippet)", now: now)
     }
@@ -1773,7 +1773,10 @@ enum WebTools {
     }
 
     private static func acceptLanguageHeader() -> String {
-        LanguageService.shared.current.isChinese
+        if LanguageService.shared.current.isJapanese {
+            return "ja-JP,ja;q=0.9,en;q=0.8"
+        }
+        return LanguageService.shared.current.isChinese
             ? "zh-CN,zh;q=0.9,en;q=0.8"
             : "en-US,en;q=0.9"
     }
@@ -1792,10 +1795,6 @@ enum WebTools {
 
         value = normalizeWhitespace(value)
         return value.isEmpty ? query : value
-    }
-
-    private static func newsSearchQuery(_ query: String) -> String {
-        query
     }
 
     private static func regexMatches(

@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 // MARK: - Live Component Test
@@ -153,3 +154,4 @@ enum LiveComponentTest {
         print("[LiveTest] ════════════════════════════════════")
     }
 }
+#endif

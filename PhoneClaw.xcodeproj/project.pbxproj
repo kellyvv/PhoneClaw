@@ -7,13 +7,6 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		06A562E919007CEE36406DCA /* (null) in Sources */ = {isa = PBXBuildFile; };
-		06D9CC213F5773BCAF9376C9 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		07D3C1FB6D5F4849F2E8136B /* (null) in Sources */ = {isa = PBXBuildFile; };
-		084BAD9BD1E8ED10B59ACADB /* (null) in Sources */ = {isa = PBXBuildFile; };
-		08876D35D59ECC4A9406DFAE /* (null) in Sources */ = {isa = PBXBuildFile; };
-		0B263C823B20AE04F227B187 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		0C5EBE615C219F104D6D9C8D /* (null) in Sources */ = {isa = PBXBuildFile; };
 		0D58F93BFFFFE778CD8A34D1 /* LiveModeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83C5B0E5FD420CCB6BD8D1A4 /* LiveModeEngine.swift */; };
 		LLBUILD000000000000000003 /* LiveLandAgentResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000003 /* LiveLandAgentResult.swift */; };
 		LLBUILD000000000000000004 /* LiveLandSkillPromptHaptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000004 /* LiveLandSkillPromptHaptics.swift */; };
@@ -27,59 +20,29 @@
 		LLBUILD000000000000000012 /* LiveLandActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000011 /* LiveLandActivityAttributes.swift */; };
 		LLBUILD000000000000000013 /* LiveLandLauncherWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000012 /* LiveLandLauncherWidgets.swift */; };
 		0F13CB63EFD6EB20B60C013B /* ASRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C500DE8A47482D5DA7DA6D3 /* ASRService.swift */; };
-		10405212EEF000AA04B72748 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		1D6B9BBA44F194BB9B33BD65 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		20B8C55E032BA07B3E640E80 /* Skills.swift in Sources */ = {isa = PBXBuildFile; fileRef = 571908036E6DCED1D58C1E9E /* Skills.swift */; };
-		211F188F31CA459159D0E80B /* (null) in Sources */ = {isa = PBXBuildFile; };
 		23D41FD1E095FCDDC5BE04EF /* LiveOutputParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1933DF0A8083223AD681A973 /* LiveOutputParser.swift */; };
-		255B2D20006BDC90DD271C86 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		262A3E0B099DCF52616B3F0C /* (null) in Sources */ = {isa = PBXBuildFile; };
-		26929A1E3A3435B723DD604D /* (null) in Sources */ = {isa = PBXBuildFile; };
 		273143E1D4CADB93BB87D208 /* VoiceTurnController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D672ACC5EAC3A11F9A0735C /* VoiceTurnController.swift */; };
-		27C2E4D0940F10256C1A86FC /* (null) in Sources */ = {isa = PBXBuildFile; };
-		2BC8AF77F212FBB4A0A0F28B /* (null) in Sources */ = {isa = PBXBuildFile; };
-		2C6F8756897F4C01D3E190B0 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		2CADFF678567A2ECB88CE265 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		2F4A6C8E0A1B2C3D4E5F6071 /* AudioCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F4A6C8E0A1B2C3D4E5F6070 /* AudioCaptureService.swift */; };
 		32D9B612A8A28256BD2CCA55 /* LiveAudioIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8D921B323B9D6342A22A29E /* LiveAudioIO.swift */; };
 		41A4AE7307B1AEB76793BDC9 /* ASRBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A5F58AC37EA816ED739551D /* ASRBackend.swift */; };
 		41D5F6BA01C2365F10D7C4EA /* LiveSkillCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83C97FEEC133F40BDEFBD9AE /* LiveSkillCall.swift */; };
-		42C98281CDF93BA47D0FC59D /* (null) in Sources */ = {isa = PBXBuildFile; };
-		43DD7FAECE6EEBA9D504D3D5 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		44E858BC1F79BDD31F923BBC /* (null) in Sources */ = {isa = PBXBuildFile; };
 		45B7FEC6C4D055F44A87BFA9 /* PhoneClawApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DD9808FE93325C3CE4CFA00 /* PhoneClawApp.swift */; };
 		45B7FEC6C4D055F44A87BFAA /* LiveLaunchRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DD9808FE93325C3CE4CFAA1 /* LiveLaunchRouting.swift */; };
 		45B7FEC6C4D055F44A87BFAB /* LiveLandShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DD9808FE93325C3CE4CFAA2 /* LiveLandShortcuts.swift */; };
-		4A99F468A0CDF3F577738F6C /* (null) in Sources */ = {isa = PBXBuildFile; };
 		4C01A62B1E57D91C45FFEEA8 /* LiveTurnProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BCB3AA5590B964AC46945D5 /* LiveTurnProcessor.swift */; };
 		5084E1CD2E831BC05F5E4374 /* PromptBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E7C06DA449D1395217A42D5 /* PromptBuilder.swift */; };
-		542491EC62E3A48A32792C5D /* (null) in Sources */ = {isa = PBXBuildFile; };
-		583517394D45962A75274774 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		5C01BF2FA8161562894FFD97 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		5E3245AC20D4A5365C4A84E8 /* LiveLocale.swift in Sources */ = {isa = PBXBuildFile; fileRef = A263EC6C9ED96F37CF99E49E /* LiveLocale.swift */; };
 		623A278B9408C9BE8FDE61D1 /* SharedUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DBABEB8C21E7B67E5C2516D /* SharedUI.swift */; };
 		1A2B3C4D5E6F7A8B9C0D1E2F /* PorcelainOrbView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D5E6F7A8B9C0D1E30 /* PorcelainOrbView.swift */; };
 		2B3C4D5E6F7A8B9C0D1E2F30 /* UIScale.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F7A8B9C0D1E2F31 /* UIScale.swift */; };
-		64C85AE4FF9AA2C865C799E9 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		6ED70A065D44870C4B10BC01 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		70A9AFA85FC91F00D3E00387 /* OrbBackgroundView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA48303BA25916A3A431EDE6 /* OrbBackgroundView.swift */; };
-		77CE684DABF6C69ECF54AB3F /* (null) in Sources */ = {isa = PBXBuildFile; };
 		7BB3AC9437469CCB6929F015 /* LiveCameraService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 357644EE0B2A47696762E171 /* LiveCameraService.swift */; };
-		7EB3859798F050565F8C28B9 /* OrbShaderSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70EDE41C438263F820D0FCC /* OrbShaderSource.swift */; };
 		839929FB52DF6A121DCEE82C /* LiveComponentTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C503EC6B19AD0CF5515B98E /* LiveComponentTest.swift */; };
-		84DEDE5EA80ABE1575ECD383 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		8B0B3BC2CF9E5C58519C11C2 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		8D92BA73222C507ADD63ED33 /* OrbSceneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F73C9FFB0EEDE520F2885102 /* OrbSceneView.swift */; };
-		8E9B8E06D2729659B52A95C1 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		911E4634041EBFC4AAA48EFA /* (null) in Sources */ = {isa = PBXBuildFile; };
-		916086085ECE53782F3654D2 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		93BD549B99F4F88D0BEB9B2A /* (null) in Sources */ = {isa = PBXBuildFile; };
 		9412304167DACB86E5D60D49 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5ED928BF14864713A9A9D16 /* ContentView.swift */; };
-		95444CF962023FF31BA49D06 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		97E96A2FBFFAF609F276A896 /* ConfigurationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E62C3CEFC7AE63873D751E75 /* ConfigurationsView.swift */; };
 		9B17236E9D51367662BBED4C /* VADService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F18C7A5D1474A06400BE423D /* VADService.swift */; };
-		9EA6D4B6C15083B5F9C96F04 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		9FA8E14BB1B226526B8BD782 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		A24D34F106E9869C8DA166DE /* OrbAudioAnalyser.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAF684F9A04FAEE76440F69C /* OrbAudioAnalyser.swift */; };
 		A31476EA2F856FD700318978 /* ChatAttachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31476E82F856FD700318978 /* ChatAttachments.swift */; };
 		A31476EB2F856FD700318978 /* ChatMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31476E92F856FD700318978 /* ChatMessage.swift */; };
@@ -118,11 +81,8 @@
 		AA1000000000000000000020 /* Gemma4AudioFeatureExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000020 /* Gemma4AudioFeatureExtractor.swift */; };
 		AA1000000000000000000021 /* Gemma4AudioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000021 /* Gemma4AudioModel.swift */; };
 		AA1000000000000000000022 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000008 /* FluidAudio */; };
-		AA1000000000000000000023 /* MarkdownUI in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000009 /* MarkdownUI */; };
 		AA1000000000000000000030 /* PhoneClawEngine in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000010 /* PhoneClawEngine */; };
 		AA1000000000000000000031 /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000011 /* WhisperKit */; };
-		AA1000000000000000000032 /* piper_plus.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000026 /* piper_plus.xcframework */; };
-		AA1000000000000000000033 /* open_jtalk_dic_utf_8-1.11 in Resources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000027 /* open_jtalk_dic_utf_8-1.11 */; };
 		AA1000000000000000000100 /* BundledModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000100 /* BundledModel.swift */; };
 		AA1000000000000000000101 /* RuntimeBudgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000101 /* RuntimeBudgets.swift */; };
 		AA1000000000000000000103 /* ModelInstallState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000103 /* ModelInstallState.swift */; };
@@ -132,19 +92,14 @@
 		AA1000000000000000000107 /* ModelInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000107 /* ModelInstaller.swift */; };
 		AA1000000000000000000108 /* GPULifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000108 /* GPULifecycle.swift */; };
 		AA1000000000000000000109 /* LiveModelDefinition.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000109 /* LiveModelDefinition.swift */; };
-		AA1000000000000000000110 /* LiveModelDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000110 /* LiveModelDownloader.swift */; };
 		AA1000000000000000000111 /* LiveDownloadPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000111 /* LiveDownloadPlanner.swift */; };
 		AA1000000000000000000112 /* LiveModelStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000112 /* LiveModelStore.swift */; };
 		AA1000000000000000000113 /* LiveModelInstallFinalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */; };
 		AA1000000000000000000202 /* MLXLocalLLMService+KVReuse.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000202 /* MLXLocalLLMService+KVReuse.swift */; };
 		AB877F6AD9467C63509E499F /* ResponseUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4628E2A5FD49247E1D6BE283 /* ResponseUI.swift */; };
-		B0FB758750EA8CEBC4DBF08A /* (null) in Sources */ = {isa = PBXBuildFile; };
 		B1A2C3D4E5F607182930B100 /* Library in Resources */ = {isa = PBXBuildFile; fileRef = B1A2C3D4E5F607182930B101 /* Library */; };
 		B1A2C3D4E5F607182930B107 /* piz_compressed.exr in Resources */ = {isa = PBXBuildFile; fileRef = D5E6F7081A2B3C4D5E6F7094 /* piz_compressed.exr */; };
-		B1A2C3D4E5F607182930B108 /* studio_env.hdr in Resources */ = {isa = PBXBuildFile; fileRef = D5E6F7081A2B3C4D5E6F7096 /* studio_env.hdr */; };
 		B1A2C3D4E5F607182930C002 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = B1A2C3D4E5F607182930C000 /* InfoPlist.strings */; };
-		B4BDA4D032800AFB9764956A /* LiveHistoryMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1E383F793CD103FF368037A /* LiveHistoryMessage.swift */; };
-		B85F211303561796B93E9575 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		B881A2E7F9483D5ED2AC206B /* SkillsManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D269F8BFCAB68D82440F704B /* SkillsManagerView.swift */; };
 		137C43C64332571D07B4D532 /* ModelConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F0E463E3C7A27CA8DBEE333 /* ModelConfig.swift */; };
 		5D1A2B3C4E5F607180905678 /* HotfixFeatureFlags.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D1A2B3C4E5F607180901234 /* HotfixFeatureFlags.swift */; };
@@ -173,19 +128,14 @@
 		BB2000000000000000000102 /* PromptLocale.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000102 /* PromptLocale.swift */; };
 		BB2000000000000000000103 /* LiteRTBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000103 /* LiteRTBootstrap.swift */; };
 		BB2000000000000000000104 /* RuntimeSessionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000104 /* RuntimeSessionState.swift */; };
-		BB2000000000000000000105 /* InstallState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000105 /* InstallState.swift */; };
 		BB2000000000000000000106 /* GenerationTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000106 /* GenerationTransaction.swift */; };
 		BB2000000000000000000107 /* ModelRuntimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000107 /* ModelRuntimeCoordinator.swift */; };
 		BB2000000000000000000A99 /* ZipExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000000000000000000A99 /* ZipExtractor.swift */; };
 		BD75E7E5620A8FF0A868E9F0 /* libPods-PhoneClaw.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 4F4ACB3F4531FF61E0AADA07 /* libPods-PhoneClaw.a */; };
-		BE6E6C928537BCC4DBC975E9 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		C05906F882C28E546FC97B26 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		C1A2B3D4E5F607182930A1B2 /* SkillLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A2B3D4E5F607182930A1B3 /* SkillLoader.swift */; };
 		C1A2B3D4E5F607182930A1C2 /* SkillRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A2B3D4E5F607182930A1C3 /* SkillRegistry.swift */; };
 		C3C4D5E6F7081A2B3C52D3E4 /* ChatModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3C4D5E6F7081A2B3C52D3E5 /* ChatModels.swift */; };
 		C4D5E6F70819A2B3C463E4F5 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4D5E6F70819A2B3C463E4F6 /* Theme.swift */; };
-		C6C41C306E9D307AAB4F3284 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		CCBAD6C96F8385EACB195E06 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		CE2D5BD7F3C310C8CE319A6D /* LiveModeUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 840B21562E52B6B93D4410D0 /* LiveModeUI.swift */; };
 		D0B100000000000000000001 /* DownloadModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0A100000000000000000001 /* DownloadModels.swift */; };
 		D0B100000000000000000002 /* DownloadProgressSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0A100000000000000000002 /* DownloadProgressSnapshot.swift */; };
@@ -205,24 +155,12 @@
 		D3A1B2C3D4E5F60718290011 /* Health.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3A1B2C3D4E5F60718290111 /* Health.swift */; };
 		D3A1B2C3D4E5F60718290012 /* Web.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3A1B2C3D4E5F60718290112 /* Web.swift */; };
 		D56B8094D6B249DC038FAF8F /* TTSService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F06A8F86444AB26C7373919B /* TTSService.swift */; };
-		D69250E717959D2D59D57ABD /* (null) in Sources */ = {isa = PBXBuildFile; };
-		D7B5B8D3378DF49369C7F306 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		DA25510B6177007641B5978D /* SherpaOnnx.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA10A9D8F9AB4A2764A1A13 /* SherpaOnnx.swift */; };
-		DCB2FB741B3A2162725430FC /* (null) in Sources */ = {isa = PBXBuildFile; };
-		DE49DFCF4DF4FBABCBCC20DC /* (null) in Sources */ = {isa = PBXBuildFile; };
 		DISPATCHER000000000001 /* BackendDispatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = DISPATCHER000000000101 /* BackendDispatcher.swift */; };
-		E3848EFFD200BB2BCB325939 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		E9D6E75B5D98FAD1F17265D7 /* LiveOutputEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05853E0317CAA5E4BBEDD865 /* LiveOutputEvent.swift */; };
-		F1AF2D7AAB111966A35AB32E /* (null) in Sources */ = {isa = PBXBuildFile; };
 		F3B736266E38252D03E6C354 /* LiveVoiceConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6B2CA800EABEF23C3821C51 /* LiveVoiceConstants.swift */; };
 		F471632F6068D441199F62BF /* LiveMarker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A1CB1BD09C4BB76362ADC97 /* LiveMarker.swift */; };
-		F4B1F913A5419D9F98865B73 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		F6507553CBC1D3D0BCAFF1C9 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		F84BD7F445E2D383551198FB /* OutputSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D80CB631331A0CA07699BDE /* OutputSanitizer.swift */; };
-		F88825F9E29B5D7893A32873 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		F9E7622C7772C61D277B0571 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		FC40218C648A06512F52E7C8 /* (null) in Sources */ = {isa = PBXBuildFile; };
-		FD845BA1DB428F45EDEE9000 /* (null) in Sources */ = {isa = PBXBuildFile; };
 		FEFA2136332FF2B38F71C999 /* PromptBuilder+LiveVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3E547AAB840AEB6F57C71A4 /* PromptBuilder+LiveVoice.swift */; };
 		ICONASSETS0000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = ICONASSETS0000000000001 /* Assets.xcassets */; };
 		MINICPMV0000000000001 /* MiniCPMVBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = MINICPMV0000000000101 /* MiniCPMVBackend.swift */; };
@@ -328,7 +266,6 @@
 		AA2000000000000000000024 /* onnxruntime.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = onnxruntime.xcframework; path = Frameworks/onnxruntime.xcframework; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000025 /* sherpa-onnx.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = "sherpa-onnx.xcframework"; path = "Frameworks/sherpa-onnx.xcframework"; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000026 /* piper_plus.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = piper_plus.xcframework; path = Frameworks/piper_plus.xcframework; sourceTree = SOURCE_ROOT; };
-		AA2000000000000000000027 /* open_jtalk_dic_utf_8-1.11 */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "open_jtalk_dic_utf_8-1.11"; path = "Models/open_jtalk_dic_utf_8-1.11"; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000100 /* BundledModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledModel.swift; sourceTree = "<group>"; };
 		AA2000000000000000000101 /* RuntimeBudgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeBudgets.swift; sourceTree = "<group>"; };
 		AA2000000000000000000103 /* ModelInstallState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelInstallState.swift; sourceTree = "<group>"; };
@@ -338,7 +275,6 @@
 		AA2000000000000000000107 /* ModelInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelInstaller.swift; sourceTree = "<group>"; };
 		AA2000000000000000000108 /* GPULifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GPULifecycle.swift; sourceTree = "<group>"; };
 		AA2000000000000000000109 /* LiveModelDefinition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelDefinition.swift; sourceTree = "<group>"; };
-		AA2000000000000000000110 /* LiveModelDownloader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelDownloader.swift; sourceTree = "<group>"; };
 		AA2000000000000000000111 /* LiveDownloadPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveDownloadPlanner.swift; sourceTree = "<group>"; };
 		AA2000000000000000000112 /* LiveModelStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelStore.swift; sourceTree = "<group>"; };
 		AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelInstallFinalizer.swift; sourceTree = "<group>"; };
@@ -354,7 +290,6 @@
 		BB1000000000000000000005 /* RuntimePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimePolicy.swift; sourceTree = "<group>"; };
 		BB1000000000000000000103 /* LiteRTBootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiteRTBootstrap.swift; sourceTree = "<group>"; };
 		BB1000000000000000000104 /* RuntimeSessionState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeSessionState.swift; sourceTree = "<group>"; };
-		BB1000000000000000000105 /* InstallState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallState.swift; sourceTree = "<group>"; };
 		BB1000000000000000000106 /* GenerationTransaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationTransaction.swift; sourceTree = "<group>"; };
 		BB1000000000000000000107 /* ModelRuntimeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelRuntimeCoordinator.swift; sourceTree = "<group>"; };
 		BB1000000000000000000006 /* PredefinedModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PredefinedModels.swift; sourceTree = "<group>"; };
@@ -372,7 +307,6 @@
 		C3C4D5E6F7081A2B3C52D3E5 /* ChatModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatModels.swift; sourceTree = "<group>"; };
 		C4D5E6F70819A2B3C463E4F6 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		C6B2CA800EABEF23C3821C51 /* LiveVoiceConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveVoiceConstants.swift; path = LLM/LiveVoice/LiveVoiceConstants.swift; sourceTree = SOURCE_ROOT; };
-		C70EDE41C438263F820D0FCC /* OrbShaderSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OrbShaderSource.swift; path = Live/UI/LiveOrb/OrbShaderSource.swift; sourceTree = SOURCE_ROOT; };
 		CEA10A9D8F9AB4A2764A1A13 /* SherpaOnnx.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SherpaOnnx.swift; path = Shared/Audio/SherpaOnnx.swift; sourceTree = SOURCE_ROOT; };
 		D0A100000000000000000001 /* DownloadModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadModels.swift; sourceTree = "<group>"; };
 		D0A100000000000000000002 /* DownloadProgressSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadProgressSnapshot.swift; sourceTree = "<group>"; };
@@ -393,7 +327,6 @@
 		D3A1B2C3D4E5F60718290111 /* Health.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Health.swift; sourceTree = "<group>"; };
 		D3A1B2C3D4E5F60718290112 /* Web.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Web.swift; sourceTree = "<group>"; };
 		D5E6F7081A2B3C4D5E6F7094 /* piz_compressed.exr */ = {isa = PBXFileReference; lastKnownFileType = file; name = piz_compressed.exr; path = App/piz_compressed.exr; sourceTree = SOURCE_ROOT; };
-		D5E6F7081A2B3C4D5E6F7096 /* studio_env.hdr */ = {isa = PBXFileReference; lastKnownFileType = text; name = studio_env.hdr; path = App/studio_env.hdr; sourceTree = SOURCE_ROOT; };
 		DAF684F9A04FAEE76440F69C /* OrbAudioAnalyser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OrbAudioAnalyser.swift; path = Live/Audio/OrbAudioAnalyser.swift; sourceTree = SOURCE_ROOT; };
 		DISPATCHER000000000101 /* BackendDispatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackendDispatcher.swift; sourceTree = "<group>"; };
 		9F0E463E3C7A27CA8DBEE333 /* ModelConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelConfig.swift; sourceTree = "<group>"; };
@@ -409,7 +342,6 @@
 		E04567890ABCDEF012346666 /* PromptTokenEstimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTokenEstimator.swift; sourceTree = "<group>"; };
 		FE54FE54FE54FE54FE540002 /* WebFreshness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebFreshness.swift; sourceTree = "<group>"; };
 		E18A47114A10132E25E220F8 /* AgentEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentEngine.swift; sourceTree = "<group>"; };
-		E1E383F793CD103FF368037A /* LiveHistoryMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveHistoryMessage.swift; path = Live/Turn/Types/LiveHistoryMessage.swift; sourceTree = SOURCE_ROOT; };
 		E62C3CEFC7AE63873D751E75 /* ConfigurationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigurationsView.swift; sourceTree = "<group>"; };
 		F06A8F86444AB26C7373919B /* TTSService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TTSService.swift; path = Live/TTS/TTSService.swift; sourceTree = SOURCE_ROOT; };
 		F18C7A5D1474A06400BE423D /* VADService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VADService.swift; path = Live/VAD/VADService.swift; sourceTree = SOURCE_ROOT; };
@@ -444,10 +376,8 @@
 				AA1000000000000000000015 /* MLXVLM in Frameworks */,
 				AA1000000000000000000016 /* Tokenizers in Frameworks */,
 				AA1000000000000000000022 /* FluidAudio in Frameworks */,
-				AA1000000000000000000023 /* MarkdownUI in Frameworks */,
 				AA1000000000000000000030 /* PhoneClawEngine in Frameworks */,
 				AA1000000000000000000031 /* WhisperKit in Frameworks */,
-				AA1000000000000000000032 /* piper_plus.xcframework in Frameworks */,
 				BD75E7E5620A8FF0A868E9F0 /* libPods-PhoneClaw.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -477,13 +407,11 @@
 				D21E6B56B839A63857912FE0 /* PhoneClaw */,
 				A7C300000000000000000002 /* PhoneClawLiveActivityWidget */,
 				D5E6F7081A2B3C4D5E6F7094 /* piz_compressed.exr */,
-				D5E6F7081A2B3C4D5E6F7096 /* studio_env.hdr */,
 				A1B2C3D4E5F607182930D004 /* OrbWebAssets */,
 				A1B2C3D4E5F607182930D002 /* PrivacyInfo.xcprivacy */,
 				AC5E0AA2711EA01E891DE3A7 /* Products */,
 				03C67BBB35FEB376174D7420 /* Pods */,
 				E1D6A9BAE368B2FB909A7774 /* Frameworks */,
-				A34ECDFC2F9C76C1007D0FB8 /* Bundled Models */,
 			);
 			sourceTree = "<group>";
 		};
@@ -548,14 +476,6 @@
 			path = Engine;
 			sourceTree = "<group>";
 		};
-		A34ECDFC2F9C76C1007D0FB8 /* Bundled Models */ = {
-			isa = PBXGroup;
-			children = (
-				AA2000000000000000000027 /* open_jtalk_dic_utf_8-1.11 */,
-			);
-			name = "Bundled Models";
-			sourceTree = "<group>";
-		};
 		AA3000000000000000000001 /* MLX */ = {
 			isa = PBXGroup;
 			children = (
@@ -591,7 +511,6 @@
 				AA2000000000000000000111 /* LiveDownloadPlanner.swift */,
 				AA2000000000000000000112 /* LiveModelStore.swift */,
 				AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */,
-				AA2000000000000000000110 /* LiveModelDownloader.swift */,
 			);
 			path = Installation;
 			sourceTree = "<group>";
@@ -646,7 +565,6 @@
 				BB1000000000000000000005 /* RuntimePolicy.swift */,
 				BB1000000000000000000103 /* LiteRTBootstrap.swift */,
 				BB1000000000000000000104 /* RuntimeSessionState.swift */,
-				BB1000000000000000000105 /* InstallState.swift */,
 				BB1000000000000000000106 /* GenerationTransaction.swift */,
 				E04567890ABCDEF012346666 /* PromptTokenEstimator.swift */,
 				FE54FE54FE54FE54FE540002 /* WebFreshness.swift */,
@@ -722,7 +640,6 @@
 			children = (
 				A263EC6C9ED96F37CF99E49E /* LiveLocale.swift */,
 				2A1CB1BD09C4BB76362ADC97 /* LiveMarker.swift */,
-				E1E383F793CD103FF368037A /* LiveHistoryMessage.swift */,
 				83C97FEEC133F40BDEFBD9AE /* LiveSkillCall.swift */,
 				05853E0317CAA5E4BBEDD865 /* LiveOutputEvent.swift */,
 				1933DF0A8083223AD681A973 /* LiveOutputParser.swift */,
@@ -746,7 +663,6 @@
 				22A3E6DE14D68AD9C9ABF0E8 /* AudioUI.swift */,
 				BA48303BA25916A3A431EDE6 /* OrbBackgroundView.swift */,
 				F73C9FFB0EEDE520F2885102 /* OrbSceneView.swift */,
-				C70EDE41C438263F820D0FCC /* OrbShaderSource.swift */,
 				4628E2A5FD49247E1D6BE283 /* ResponseUI.swift */,
 				9DBABEB8C21E7B67E5C2516D /* SharedUI.swift */,
 				1A2B3C4D5E6F7A8B9C0D1E30 /* PorcelainOrbView.swift */,
@@ -863,6 +779,7 @@
 				479C4F7A038F48E691B8652F /* Sources */,
 				4B243621551C86F4B6922A8F /* Frameworks */,
 				E6F7081A2B3C4D5E6F708100 /* Resources */,
+				C84F91D27E3A4B609512CE84 /* Copy Optional OpenJTalk Dictionary */,
 				A7C400000000000000000004 /* Embed App Extensions */,
 				BB2000000000000000000021 /* Copy LiteRT runtime plugin frameworks */,
 				BB2000000000000000000020 /* Re-sign embedded dylibs */,
@@ -882,7 +799,6 @@
 				AA5000000000000000000005 /* MLXVLM */,
 				AA5000000000000000000006 /* Tokenizers */,
 				AA5000000000000000000008 /* FluidAudio */,
-				AA5000000000000000000009 /* MarkdownUI */,
 				AA5000000000000000000010 /* PhoneClawEngine */,
 				AA5000000000000000000011 /* WhisperKit */,
 			);
@@ -940,7 +856,6 @@
 				AA4000000000000000000002 /* XCRemoteSwiftPackageReference "mlx-swift" */,
 				AA4000000000000000000003 /* XCRemoteSwiftPackageReference "swift-transformers" */,
 				AA4000000000000000000004 /* XCLocalSwiftPackageReference "Packages/FluidAudio" */,
-				AA4000000000000000000005 /* XCRemoteSwiftPackageReference "swift-markdown-ui" */,
 				AA4000000000000000000006 /* XCLocalSwiftPackageReference "LocalPackages/PhoneClawEngine" */,
 				AA4000000000000000000007 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */,
 			);
@@ -965,9 +880,7 @@
 				A1B2C3D4E5F607182930D003 /* OrbWebAssets in Resources */,
 				B1A2C3D4E5F607182930B100 /* Library in Resources */,
 				B1A2C3D4E5F607182930B107 /* piz_compressed.exr in Resources */,
-				B1A2C3D4E5F607182930B108 /* studio_env.hdr in Resources */,
 				B1A2C3D4E5F607182930C002 /* InfoPlist.strings in Resources */,
-				AA1000000000000000000033 /* open_jtalk_dic_utf_8-1.11 in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1042,6 +955,26 @@
 			shellScript = "set -euo pipefail\n\nSRC_ROOT=\"${SRCROOT}/LocalPackages/PhoneClawEngine/Frameworks\"\nFRAMEWORKS_DIR=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nmkdir -p \"${FRAMEWORKS_DIR}\"\n\ncase \"${PLATFORM_NAME:-}\" in\n  iphoneos)\n    SLICE=\"ios-arm64\"\n    ;;\n  iphonesimulator)\n    SLICE=\"ios-arm64-simulator\"\n    ;;\n  *)\n    echo \"warning: Unknown platform '${PLATFORM_NAME:-}', skipping LiteRT runtime plugin frameworks\"\n    exit 0\n    ;;\nesac\n\ncopy_companion_framework() {\n  name=\"$1\"\n  src=\"${SRC_ROOT}/${name}.xcframework/${SLICE}/${name}.framework\"\n  dst=\"${FRAMEWORKS_DIR}/${name}.framework\"\n\n  if [ ! -d \"${src}\" ]; then\n    echo \"warning: LiteRT companion framework slice missing: ${src}; skipping\"\n    return 0\n  fi\n\n  rm -rf \"${dst}\"\n  ditto \"${src}\" \"${dst}\"\n\n  if [ \"${CODE_SIGNING_ALLOWED:-}\" = \"YES\" ]; then\n    sign_identity=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\n    if [ -z \"${sign_identity}\" ]; then\n      sign_identity=\"-\"\n    fi\n    codesign --force --sign \"${sign_identity}\" --timestamp=none --preserve-metadata=identifier,entitlements \"${dst}\"\n  fi\n}\n\ncopy_companion_framework \"LiteRtMetalAccelerator\"\ncopy_companion_framework \"LiteRtTopKMetalSampler\"\n";
 			showEnvVarsInLog = 0;
 		};
+		C84F91D27E3A4B609512CE84 /* Copy Optional OpenJTalk Dictionary */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Copy Optional OpenJTalk Dictionary";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ -f \"${SRCROOT}/Models/open_jtalk_dic_utf_8-1.11/sys.dic\" ]; then\n  mkdir -p \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/open_jtalk_dic_utf_8-1.11\"\n  rsync -a --delete \"${SRCROOT}/Models/open_jtalk_dic_utf_8-1.11/\" \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/open_jtalk_dic_utf_8-1.11/\"\nelse\n  echo \"note: Optional OpenJTalk dictionary not found in Models/, skipping copy.\"\nfi\nexit 0\n";
+			showEnvVarsInLog = 0;
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -1077,7 +1010,6 @@
 				A31476FB2F85741500318978 /* OutputCleaner.swift in Sources */,
 				5E3245AC20D4A5365C4A84E8 /* LiveLocale.swift in Sources */,
 				F471632F6068D441199F62BF /* LiveMarker.swift in Sources */,
-				B4BDA4D032800AFB9764956A /* LiveHistoryMessage.swift in Sources */,
 				41D5F6BA01C2365F10D7C4EA /* LiveSkillCall.swift in Sources */,
 				E9D6E75B5D98FAD1F17265D7 /* LiveOutputEvent.swift in Sources */,
 				23D41FD1E095FCDDC5BE04EF /* LiveOutputParser.swift in Sources */,
@@ -1098,65 +1030,10 @@
 				A784E79067D36E56702AC300 /* AudioUI.swift in Sources */,
 				70A9AFA85FC91F00D3E00387 /* OrbBackgroundView.swift in Sources */,
 				8D92BA73222C507ADD63ED33 /* OrbSceneView.swift in Sources */,
-				7EB3859798F050565F8C28B9 /* OrbShaderSource.swift in Sources */,
 				AB877F6AD9467C63509E499F /* ResponseUI.swift in Sources */,
 				623A278B9408C9BE8FDE61D1 /* SharedUI.swift in Sources */,
 				1A2B3C4D5E6F7A8B9C0D1E2F /* PorcelainOrbView.swift in Sources */,
 				2B3C4D5E6F7A8B9C0D1E2F30 /* UIScale.swift in Sources */,
-				07D3C1FB6D5F4849F2E8136B /* (null) in Sources */,
-				44E858BC1F79BDD31F923BBC /* (null) in Sources */,
-				084BAD9BD1E8ED10B59ACADB /* (null) in Sources */,
-				95444CF962023FF31BA49D06 /* (null) in Sources */,
-				2BC8AF77F212FBB4A0A0F28B /* (null) in Sources */,
-				FC40218C648A06512F52E7C8 /* (null) in Sources */,
-				43DD7FAECE6EEBA9D504D3D5 /* (null) in Sources */,
-				2C6F8756897F4C01D3E190B0 /* (null) in Sources */,
-				0C5EBE615C219F104D6D9C8D /* (null) in Sources */,
-				2CADFF678567A2ECB88CE265 /* (null) in Sources */,
-				E3848EFFD200BB2BCB325939 /* (null) in Sources */,
-				BE6E6C928537BCC4DBC975E9 /* (null) in Sources */,
-				8B0B3BC2CF9E5C58519C11C2 /* (null) in Sources */,
-				4A99F468A0CDF3F577738F6C /* (null) in Sources */,
-				64C85AE4FF9AA2C865C799E9 /* (null) in Sources */,
-				542491EC62E3A48A32792C5D /* (null) in Sources */,
-				DCB2FB741B3A2162725430FC /* (null) in Sources */,
-				F9E7622C7772C61D277B0571 /* (null) in Sources */,
-				911E4634041EBFC4AAA48EFA /* (null) in Sources */,
-				27C2E4D0940F10256C1A86FC /* (null) in Sources */,
-				42C98281CDF93BA47D0FC59D /* (null) in Sources */,
-				84DEDE5EA80ABE1575ECD383 /* (null) in Sources */,
-				DE49DFCF4DF4FBABCBCC20DC /* (null) in Sources */,
-				08876D35D59ECC4A9406DFAE /* (null) in Sources */,
-				CCBAD6C96F8385EACB195E06 /* (null) in Sources */,
-				06D9CC213F5773BCAF9376C9 /* (null) in Sources */,
-				211F188F31CA459159D0E80B /* (null) in Sources */,
-				10405212EEF000AA04B72748 /* (null) in Sources */,
-				D69250E717959D2D59D57ABD /* (null) in Sources */,
-				583517394D45962A75274774 /* (null) in Sources */,
-				6ED70A065D44870C4B10BC01 /* (null) in Sources */,
-				06A562E919007CEE36406DCA /* (null) in Sources */,
-				F88825F9E29B5D7893A32873 /* (null) in Sources */,
-				B0FB758750EA8CEBC4DBF08A /* (null) in Sources */,
-				9EA6D4B6C15083B5F9C96F04 /* (null) in Sources */,
-				F6507553CBC1D3D0BCAFF1C9 /* (null) in Sources */,
-				D7B5B8D3378DF49369C7F306 /* (null) in Sources */,
-				255B2D20006BDC90DD271C86 /* (null) in Sources */,
-				C05906F882C28E546FC97B26 /* (null) in Sources */,
-				F1AF2D7AAB111966A35AB32E /* (null) in Sources */,
-				F4B1F913A5419D9F98865B73 /* (null) in Sources */,
-				916086085ECE53782F3654D2 /* (null) in Sources */,
-				B85F211303561796B93E9575 /* (null) in Sources */,
-				93BD549B99F4F88D0BEB9B2A /* (null) in Sources */,
-				9FA8E14BB1B226526B8BD782 /* (null) in Sources */,
-				5C01BF2FA8161562894FFD97 /* (null) in Sources */,
-				77CE684DABF6C69ECF54AB3F /* (null) in Sources */,
-				26929A1E3A3435B723DD604D /* (null) in Sources */,
-				8E9B8E06D2729659B52A95C1 /* (null) in Sources */,
-				262A3E0B099DCF52616B3F0C /* (null) in Sources */,
-				FD845BA1DB428F45EDEE9000 /* (null) in Sources */,
-				0B263C823B20AE04F227B187 /* (null) in Sources */,
-				C6C41C306E9D307AAB4F3284 /* (null) in Sources */,
-				1D6B9BBA44F194BB9B33BD65 /* (null) in Sources */,
 				F84BD7F445E2D383551198FB /* OutputSanitizer.swift in Sources */,
 				32D9B612A8A28256BD2CCA55 /* LiveAudioIO.swift in Sources */,
 				0D58F93BFFFFE778CD8A34D1 /* LiveModeEngine.swift in Sources */,
@@ -1175,7 +1052,6 @@
 				AA1000000000000000000111 /* LiveDownloadPlanner.swift in Sources */,
 				AA1000000000000000000112 /* LiveModelStore.swift in Sources */,
 				AA1000000000000000000113 /* LiveModelInstallFinalizer.swift in Sources */,
-				AA1000000000000000000110 /* LiveModelDownloader.swift in Sources */,
 				AA1000000000000000000006 /* Gemma4Registration.swift in Sources */,
 				AA1000000000000000000018 /* Gemma4VisionModel.swift in Sources */,
 				AA1000000000000000000019 /* Gemma4Processor.swift in Sources */,
@@ -1221,7 +1097,6 @@
 				BB2000000000000000000005 /* RuntimePolicy.swift in Sources */,
 				BB2000000000000000000103 /* LiteRTBootstrap.swift in Sources */,
 				BB2000000000000000000104 /* RuntimeSessionState.swift in Sources */,
-				BB2000000000000000000105 /* InstallState.swift in Sources */,
 				BB2000000000000000000106 /* GenerationTransaction.swift in Sources */,
 				E04567890ABCDEF012345555 /* PromptTokenEstimator.swift in Sources */,
 				FE54FE54FE54FE54FE540001 /* WebFreshness.swift in Sources */,
@@ -1432,16 +1307,22 @@
 					"$(inherited)",
 					"$(SRCROOT)/Frameworks/onnxruntime.xcframework/ios-arm64",
 					"$(SRCROOT)/Frameworks/sherpa-onnx.xcframework/ios-arm64",
+					"$(SRCROOT)/Frameworks/piper_plus.xcframework/ios-arm64",
 				);
 				MARKETING_VERSION = 1.4.0;
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
+					"-lpiper_plus",
 					"-lonnxruntime",
 					"-lsherpa-onnx",
 					"-lc++",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.kellyvv.phoneclaw;
 				SDKROOT = iphoneos;
+				"SWIFT_INCLUDE_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks/piper_plus.xcframework/ios-arm64/Headers",
+				);
 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/PhoneClaw-Bridging-Header.h";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -1471,16 +1352,22 @@
 					"$(inherited)",
 					"$(SRCROOT)/Frameworks/onnxruntime.xcframework/ios-arm64",
 					"$(SRCROOT)/Frameworks/sherpa-onnx.xcframework/ios-arm64",
+					"$(SRCROOT)/Frameworks/piper_plus.xcframework/ios-arm64",
 				);
 				MARKETING_VERSION = 1.4.0;
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
+					"-lpiper_plus",
 					"-lonnxruntime",
 					"-lsherpa-onnx",
 					"-lc++",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.kellyvv.phoneclaw;
 				SDKROOT = iphoneos;
+				"SWIFT_INCLUDE_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks/piper_plus.xcframework/ios-arm64/Headers",
+				);
 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/PhoneClaw-Bridging-Header.h";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -1606,14 +1493,6 @@
 				minimumVersion = 1.1.9;
 			};
 		};
-		AA4000000000000000000005 /* XCRemoteSwiftPackageReference "swift-markdown-ui" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/gonzalezreal/swift-markdown-ui";
-			requirement = {
-				kind = upToNextMinorVersion;
-				minimumVersion = 2.4.1;
-			};
-		};
 		AA4000000000000000000007 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/argmaxinc/argmax-oss-swift";
@@ -1664,11 +1543,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA4000000000000000000004 /* XCLocalSwiftPackageReference "Packages/FluidAudio" */;
 			productName = FluidAudio;
-		};
-		AA5000000000000000000009 /* MarkdownUI */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AA4000000000000000000005 /* XCRemoteSwiftPackageReference "swift-markdown-ui" */;
-			productName = MarkdownUI;
 		};
 		AA5000000000000000000010 /* PhoneClawEngine */ = {
 			isa = XCSwiftPackageProductDependency;

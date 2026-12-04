@@ -417,29 +417,57 @@ enum ContactsTools {
         if let existingContact {
             mutableContact = existingContact.mutableCopy() as! CNMutableContact
             action = "updated"
+            applyUpdatedContactName(name, to: mutableContact, existing: existingContact)
         } else {
             mutableContact = CNMutableContact()
             action = "created"
+            mutableContact.givenName = name
+            mutableContact.familyName = ""
         }
 
-        mutableContact.givenName = name
-        mutableContact.familyName = ""
-
         if let phone, !phone.isEmpty {
-            mutableContact.phoneNumbers = [
-                CNLabeledValue(
-                    label: CNLabelPhoneNumberMobile,
-                    value: CNPhoneNumber(stringValue: phone)
-                )
-            ]
+            if existingContact != nil {
+                let alreadyHasPhone = mutableContact.phoneNumbers.contains {
+                    phoneMatches($0.value.stringValue, query: phone)
+                }
+                if !alreadyHasPhone {
+                    var updatedPhones = mutableContact.phoneNumbers
+                    updatedPhones.append(
+                        CNLabeledValue(
+                            label: CNLabelPhoneNumberMobile,
+                            value: CNPhoneNumber(stringValue: phone)
+                        )
+                    )
+                    mutableContact.phoneNumbers = updatedPhones
+                }
+            } else {
+                mutableContact.phoneNumbers = [
+                    CNLabeledValue(
+                        label: CNLabelPhoneNumberMobile,
+                        value: CNPhoneNumber(stringValue: phone)
+                    )
+                ]
+            }
         }
         if let company, !company.isEmpty {
             mutableContact.organizationName = company
         }
         if let email, !email.isEmpty {
-            mutableContact.emailAddresses = [
-                CNLabeledValue(label: CNLabelWork, value: email as NSString)
-            ]
+            if existingContact != nil {
+                let alreadyHasEmail = mutableContact.emailAddresses.contains {
+                    String($0.value).trimmingCharacters(in: .whitespacesAndNewlines)
+                        .caseInsensitiveCompare(email) == .orderedSame
+                }
+                if !alreadyHasEmail {
+                    var updatedEmails = mutableContact.emailAddresses
+                    updatedEmails.append(CNLabeledValue(label: CNLabelWork, value: email as NSString))
+                    mutableContact.emailAddresses = updatedEmails
+                }
+            } else {
+                mutableContact.emailAddresses = [
+                    CNLabeledValue(label: CNLabelWork, value: email as NSString)
+                ]
+            }
         }
         if let notes, !notes.isEmpty {
             mutableContact.note = notes
@@ -474,6 +502,46 @@ enum ContactsTools {
         return CanonicalToolResult(success: true, summary: summary, detail: detail)
         #endif
     }
+
+    #if os(iOS)
+    /// 更新已有联系人姓名时保留未变更的姓氏拆分，避免按手机号补充字段时清空原有 familyName。
+    private static func applyUpdatedContactName(
+        _ newName: String,
+        to mutableContact: CNMutableContact,
+        existing: CNContact
+    ) {
+        let family = existing.familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let middle = existing.middleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let given = existing.givenName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = [family, middle, given].filter { !$0.isEmpty }
+        let westernParts = [given, middle, family].filter { !$0.isEmpty }
+        let candidateFullNames = Set([
+            formattedContactName(existing),
+            parts.joined(),
+            parts.joined(separator: " "),
+            westernParts.joined(separator: " ")
+        ].filter { !$0.isEmpty })
+
+        if candidateFullNames.contains(where: { $0.caseInsensitiveCompare(newName) == .orderedSame }) {
+            return
+        }
+
+        if !family.isEmpty, newName.hasPrefix(family) {
+            let remainder = String(newName.dropFirst(family.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !remainder.isEmpty {
+                mutableContact.familyName = family
+                mutableContact.middleName = ""
+                mutableContact.givenName = remainder
+                return
+            }
+        }
+
+        mutableContact.givenName = newName
+        mutableContact.middleName = ""
+        mutableContact.familyName = ""
+    }
+    #endif
 
     private static func searchCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
         let identifier = (args["identifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -628,39 +696,21 @@ enum ContactsTools {
             )
         }
 
-        MacContactsMock.delete(matches)
-        if matches.count == 1 {
-            let contact = matches[0]
-            let summary = tr(
-                "已删除联系人\u{201C}\(contact.name)\u{201D}。",
-                "Deleted contact \u{201C}\(contact.name)\u{201D}.",
-                "連絡先\u{201C}\(contact.name)\u{201D}を削除しました。"
-            )
-            let detail = successPayload(
-                result: summary,
-                extras: [
-                    "identifier": contact.identifier,
-                    "name": contact.name,
-                    "phone": ContactsTools.displayPhoneNumber(contact.phone),
-                    "email": contact.email,
-                    "deletedCount": "1",
-                    "_macMock": true
-                ]
-            )
-            return CanonicalToolResult(success: true, summary: summary, detail: detail)
-        }
-
-        let names = matches.map(\.name)
+        let contact = matches[0]
+        MacContactsMock.delete([contact])
         let summary = tr(
-            "已删除 \(matches.count) 位联系人：\(names.joined(separator: "、"))。",
-            "Deleted \(matches.count) contacts: \(names.joined(separator: ", ")).",
-            "\(matches.count) 件の連絡先を削除しました：\(names.joined(separator: "、"))。"
+            "已删除联系人\u{201C}\(contact.name)\u{201D}。",
+            "Deleted contact \u{201C}\(contact.name)\u{201D}.",
+            "連絡先\u{201C}\(contact.name)\u{201D}を削除しました。"
         )
         let detail = successPayload(
             result: summary,
             extras: [
-                "deletedCount": "\(matches.count)",
-                "deletedNames": names.joined(separator: ","),
+                "identifier": contact.identifier,
+                "name": contact.name,
+                "phone": ContactsTools.displayPhoneNumber(contact.phone),
+                "email": contact.email,
+                "deletedCount": "1",
                 "_macMock": true
             ]
         )
@@ -712,45 +762,26 @@ enum ContactsTools {
             )
         }
 
+        let contact = matches[0]
         let saveRequest = CNSaveRequest()
-        var deletedNames: [String] = []
-        for contact in matches {
-            let mutableContact = contact.mutableCopy() as! CNMutableContact
-            saveRequest.delete(mutableContact)
-            deletedNames.append(formattedContactName(contact))
-        }
+        let mutableContact = contact.mutableCopy() as! CNMutableContact
+        saveRequest.delete(mutableContact)
         try SystemStores.contacts.execute(saveRequest)
 
-        if matches.count == 1 {
-            let contact = matches[0]
-            let summary = tr(
-                "已删除联系人\u{201C}\(formattedContactName(contact))\u{201D}。",
-                "Deleted contact \u{201C}\(formattedContactName(contact))\u{201D}.",
-                "連絡先\u{201C}\(formattedContactName(contact))\u{201D}を削除しました。"
-            )
-            let detail = successPayload(
-                result: summary,
-                extras: [
-                    "identifier": contact.identifier,
-                    "name": formattedContactName(contact),
-                    "phone": primaryPhone(contact) ?? "",
-                    "email": primaryEmail(contact) ?? "",
-                    "deletedCount": "1"
-                ]
-            )
-            return CanonicalToolResult(success: true, summary: summary, detail: detail)
-        }
-
+        let contactName = formattedContactName(contact)
         let summary = tr(
-            "已删除 \(matches.count) 位联系人：\(deletedNames.joined(separator: "、"))。",
-            "Deleted \(matches.count) contacts: \(deletedNames.joined(separator: ", ")).",
-            "\(matches.count) 件の連絡先を削除しました：\(deletedNames.joined(separator: "、"))。"
+            "已删除联系人\u{201C}\(contactName)\u{201D}。",
+            "Deleted contact \u{201C}\(contactName)\u{201D}.",
+            "連絡先\u{201C}\(contactName)\u{201D}を削除しました。"
         )
         let detail = successPayload(
             result: summary,
             extras: [
-                "deletedCount": "\(matches.count)",
-                "deletedNames": deletedNames.joined(separator: ",")
+                "identifier": contact.identifier,
+                "name": contactName,
+                "phone": primaryPhone(contact) ?? "",
+                "email": primaryEmail(contact) ?? "",
+                "deletedCount": "1"
             ]
         )
         return CanonicalToolResult(success: true, summary: summary, detail: detail)

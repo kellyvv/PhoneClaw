@@ -2,18 +2,15 @@ import Foundation
 
 // MARK: - JSON Utilities
 
-func jsonEscape(_ str: String) -> String {
-    str.replacingOccurrences(of: "\\", with: "\\\\")
-       .replacingOccurrences(of: "\"", with: "\\\"")
-       .replacingOccurrences(of: "\n", with: "\\n")
-       .replacingOccurrences(of: "\t", with: "\\t")
-}
-
 func jsonString(_ object: Any) -> String {
     guard JSONSerialization.isValidJSONObject(object),
           let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
           let string = String(data: data, encoding: .utf8) else {
-        return "{\"success\": false, \"error\": \"JSON 编码失败\"}"
+        return tr(
+            "{\"success\": false, \"error\": \"JSON 编码失败\"}",
+            "{\"success\": false, \"error\": \"JSON encoding failed\"}",
+            "{\"success\": false, \"error\": \"JSON エンコードに失敗しました\"}"
+        )
     }
     return string
 }
@@ -49,7 +46,8 @@ func canonicalToolResult(
             success: true,
             summary: tr(
                 "已完成，但没有返回可展示的内容。",
-                "Done, but there was no displayable result."
+                "Done, but there was no displayable result.",
+                "完了しましたが、表示できる内容はありませんでした。"
             ),
             detail: ""
         )
@@ -64,10 +62,16 @@ func canonicalToolResult(
             return CanonicalToolResult(
                 success: false,
                 summary: errorText.isEmpty
-                    ? tr("这项操作没有完成。",
-                         "This action could not be completed.")
-                    : tr("这项操作没有完成：\(errorText)",
-                         "This action could not be completed: \(errorText)"),
+                    ? tr(
+                        "这项操作没有完成。",
+                        "This action could not be completed.",
+                        "この操作は完了できませんでした。"
+                    )
+                    : tr(
+                        "这项操作没有完成：\(errorText)",
+                        "This action could not be completed: \(errorText)",
+                        "この操作は完了できませんでした：\(errorText)"
+                    ),
                 detail: trimmed,
                 errorCode: payload["error_code"] as? String
             )

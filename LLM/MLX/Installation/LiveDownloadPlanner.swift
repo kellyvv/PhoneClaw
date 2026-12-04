@@ -48,14 +48,19 @@ enum LiveDownloadPlanner {
         // ModelScope(kilywei/LIVE) → HuggingFace(kellyxiaowei/LIVE)。
         // 这避免每次安装前访问 HF tree API, 也是国内 LIVE 下载卡顿的主要优化点。
         if let manifest = asset.downloadManifest, !manifest.isEmpty {
-            let downloadFiles = manifest.map { entry in
+            let scoped: [(remote: String, local: String, size: Int64?)] = manifest.map { entry in
+                (
+                    remote: LiveModelDefinition.remotePath(for: entry.path, in: asset),
+                    local: entry.path,
+                    size: entry.expectedSize
+                )
+            }
+            try assertNoNativeBinaryDownloads(asset: asset, scoped: scoped)
+            let downloadFiles = scoped.map { entry in
                 DownloadFile(
-                    relativePath: entry.path,
-                    expectedSize: normalizedExpectedSize(entry.expectedSize),
-                    sources: downloadSources(
-                        for: asset,
-                        remoteFile: LiveModelDefinition.remotePath(for: entry.path, in: asset)
-                    )
+                    relativePath: entry.local,
+                    expectedSize: normalizedExpectedSize(entry.size),
+                    sources: downloadSources(for: asset, remoteFile: entry.remote)
                 )
             }
             PCLog.debug("[LiveDL] \(asset.id) baked manifest: \(downloadFiles.count) files (no tree API)")
@@ -154,9 +159,10 @@ enum LiveDownloadPlanner {
         scoped: [(remote: String, local: String, size: Int64?)]
     ) throws {
         for entry in scoped {
-            let lowered = entry.local.lowercased()
-            for ext in forbiddenDownloadExtensions where lowered.hasSuffix(ext) {
-                let detail = "LiveModelAsset[\(asset.id)] HF tree returned native binary '\(entry.remote)'. " +
+            let loweredLocal = entry.local.lowercased()
+            let loweredRemote = entry.remote.lowercased()
+            for ext in forbiddenDownloadExtensions where loweredLocal.hasSuffix(ext) || loweredRemote.hasSuffix(ext) {
+                let detail = "LiveModelAsset[\(asset.id)] download plan contained native binary '\(entry.remote)'. " +
                              "Native runtime (frameworks/dylibs) must ship with the App, not be downloaded. " +
                              "See App Store Review Guidelines 2.5.2 / RUNTIME_ARCHITECTURE_PLAN.md §10.3."
                 assertionFailure(detail)
@@ -223,28 +229,6 @@ enum LiveDownloadPlanner {
         }
 
         return try JSONDecoder().decode([TreeItem].self, from: data)
-    }
-
-    private static func validateRequiredFiles(
-        _ asset: LiveModelAsset,
-        repositoryFiles: [RepositoryFile]
-    ) throws {
-        let missing = asset.requiredFiles.filter { required in
-            !repositoryContains(required, in: repositoryFiles)
-        }
-        guard missing.isEmpty else {
-            throw DownloadFailure.invalidResponse(
-                "\(asset.id) repository schema changed; missing required files: \(missing.joined(separator: ", "))"
-            )
-        }
-    }
-
-    private static func repositoryContains(_ requiredPath: String, in files: [RepositoryFile]) -> Bool {
-        if files.contains(where: { $0.path == requiredPath }) {
-            return true
-        }
-        let directoryPrefix = requiredPath.hasSuffix("/") ? requiredPath : "\(requiredPath)/"
-        return files.contains { $0.path.hasPrefix(directoryPrefix) }
     }
 
     /// 拼下载 URL 用 **repository 相对路径** (含 prefix), 跟远端文件实际位置对应。

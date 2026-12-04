@@ -1,5 +1,4 @@
 import SwiftUI
-import MarkdownUI
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
@@ -278,8 +277,8 @@ struct ContentView: View {
             guard !ProcessInfo.processInfo.isRunningXCTest else { return }
             engine.setup()
             refreshDisplayItems()
-            if !consumePendingLiveLandLaunchIfNeeded(), !consumePendingLiveLaunchIfNeeded() {
-                prewarmLiveIfPossible()
+            if !consumePendingLiveLandLaunchIfNeeded() {
+                _ = consumePendingLiveLaunchIfNeeded()
             }
             // 不在这里 initialize hold-to-talk ASR. 改为用户第一次按住说话时
             // 通过 ASRService.ensureInitialized 懒加载, 避免 cold start 就占用 ASR 内存 (zh ~160MB / en ~180MB).
@@ -295,8 +294,8 @@ struct ContentView: View {
                         await liveLandRuntime.restoreRuntimeForForeground()
                     }
                 }
-                if !consumePendingLiveLandLaunchIfNeeded(), !consumePendingLiveLaunchIfNeeded() {
-                    prewarmLiveIfPossible()
+                if !consumePendingLiveLandLaunchIfNeeded() {
+                    _ = consumePendingLiveLaunchIfNeeded()
                 }
                 return
             }
@@ -1127,7 +1126,6 @@ struct ContentView: View {
                 enterLiveMode()
                 return
             }
-            prewarmLiveIfPossible()
         }
     }
 
@@ -1177,52 +1175,6 @@ struct ContentView: View {
         BrandMarkView(size: UIScale.orbSize)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .allowsHitTesting(false)
-    }
-
-    // MARK: - Skill 快捷标签
-    //
-    // Chip 完全由 SKILL.md 数据驱动:
-    //   - UI 显示 = skill.chipLabel (来自 SKILL.md `chip_label`, 短) ?? chipPrompt (兜底)
-    //   - 点击发送 = skill.chipPrompt (来自 SKILL.md `chip_prompt`, 长完整命令)
-    //   - 图标 = skill.icon (来自 SKILL.md `icon` 字段)
-    //
-    // Decoupled: chip 视觉短紧凑 ("创建日程"), 发送给 LLM 的是完整意图
-    // ("帮我创建明天下午两点的产品评审会议") —— LLM 拿到具体例子能直接执行,
-    // 不用反问 "什么时间什么主题".
-    //
-    // 没声明 chip_prompt 的 skill 不会出现在 chip 列表.
-
-    private var skillChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(engine.enabledSkillInfos.compactMap { skill -> (SkillInfo, label: String, prompt: String)? in
-                    guard let prompt = skill.chipPrompt, !prompt.isEmpty else { return nil }
-                    let label = (skill.chipLabel?.isEmpty == false) ? skill.chipLabel! : prompt
-                    return (skill, label, prompt)
-                }, id: \.0.name) { skill, chipLabel, chipPrompt in
-                    Button {
-                        inputText = chipPrompt
-                        pendingContextFollowUpAct = nil
-                        pendingContextFollowUpDraft = nil
-                        pendingContextFollowUpTargetItemID = nil
-                        submitComposer()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(chipLabel).font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundStyle(Theme.textSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 20)
-                                .strokeBorder(Theme.border, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, Theme.chatPadH)
-        }
     }
 
     private var composerDock: some View {
@@ -2177,10 +2129,6 @@ struct ContentView: View {
         return true
     }
 
-    private func prewarmLiveIfPossible() {
-        guard !showLiveMode, !showLiveLand, engine.isModelReady else { return }
-    }
-
     private func showVoiceModelsRequiredPrompt() {
         withAnimation(.easeInOut(duration: 0.16)) {
             showVoiceModelPrompt = true
@@ -2229,13 +2177,12 @@ struct ContentView: View {
             }
             // PDF → 提取文字内容
             else if ext == "pdf" {
-                if let pdfDoc = CGPDFDocument(url as CFURL) {
+                if let pdfDoc = PDFDocument(url: url) {
+                    let pageCount = pdfDoc.pageCount
                     var pdfText = ""
-                    for pageNum in 1...pdfDoc.numberOfPages {
-                        guard let page = pdfDoc.page(at: pageNum) else { continue }
-                        // 尝试用 PDFKit 提取文字
-                        if let pdfPage = PDFDocument(url: url)?.page(at: pageNum - 1) {
-                            pdfText += pdfPage.string ?? ""
+                    for pageIndex in 0..<pageCount {
+                        if let pageString = pdfDoc.page(at: pageIndex)?.string {
+                            pdfText += pageString
                             pdfText += "\n"
                         }
                     }
@@ -2250,7 +2197,7 @@ struct ContentView: View {
                             : trimmed
                         inputText += (inputText.isEmpty ? "" : "\n") + tr("以下是 \(filename) 的内容:\n\(content)", "Contents of \(filename):\n\(content)", "\(filename) の内容:\n\(content)")
                     }
-                    print("[UI] PDF imported: \(filename) (\(pdfDoc.numberOfPages) pages)")
+                    print("[UI] PDF imported: \(filename) (\(pageCount) pages)")
                 } else {
                     inputText += (inputText.isEmpty ? "" : "\n") + tr("[附件: \(filename) — PDF 打开失败]", "[Attachment: \(filename) — couldn't open PDF]", "[添付: \(filename) — PDF を開けません]")
                 }

@@ -541,7 +541,10 @@ final class LiveLandVoiceRuntime {
     }
 
     private func playSkillPromptHaptic(for detail: String) {
-        skillPromptHaptics.play(for: detail)
+        let phase = (detail == IslandStatus.result.rawValue)
+            ? IslandStatus.result.activityPhase
+            : pendingSkillPrompt?.phase
+        skillPromptHaptics.play(for: detail, phase: phase)
     }
 
     private func showStartupConfirmationThenListen() async {

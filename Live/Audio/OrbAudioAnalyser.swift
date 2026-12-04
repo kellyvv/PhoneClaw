@@ -195,24 +195,7 @@ final class OrbAudioAnalyser {
         }
     }
 
-    // MARK: - 主线程 API（CADisplayLink 60fps 调用）
-
-    /// 读取单个 bin（0-255 scale，对应 JS data[index]）
-    func bin(_ index: Int) -> Float {
-        guard index < halfN else { return 0 }
-        os_unfair_lock_lock(&lock)
-        let v = pubPtr[index]
-        os_unfair_lock_unlock(&lock)
-        return v
-    }
-
-    /// 批量读取前三个 bin（displayLink 最常用入口，减少加锁次数）
-    func topBins() -> (b0: Float, b1: Float, b2: Float) {
-        os_unfair_lock_lock(&lock)
-        let t = (pubPtr[0], pubPtr[1], pubPtr[2])
-        os_unfair_lock_unlock(&lock)
-        return t
-    }
+    // MARK: - 主线程 API（CADisplayLink 30fps 调用）
 
     /// 批量读取前三个 bin + 发布版本。
     /// Coordinator 可用 version 跳过无变化帧，避免每帧都跨进程 bridge 到 WKWebView。
@@ -221,56 +204,5 @@ final class OrbAudioAnalyser {
         let snapshot = (pubPtr[0], pubPtr[1], pubPtr[2], version)
         os_unfair_lock_unlock(&lock)
         return snapshot
-    }
-}
-
-// MARK: - OrbAnalyserFeed
-//
-// 原版 audio-orb 的 mic 视觉路径是：
-//   MediaStreamSource -> GainNode -> AnalyserNode
-// 同时录音发送链路再单独接 ScriptProcessor(256 frames)。
-//
-// 这里用固定 256-sample frame 把 16k mic 流喂给 OrbAudioAnalyser，
-// 尽量贴近原版的输入节奏，而不是把任意大小的 ASR/VAD chunk 直接扔进去。
-
-final class OrbAnalyserFeed {
-    private let analyser: OrbAudioAnalyser
-    private let frameSize: Int
-    private let scratch: UnsafeMutablePointer<Float>
-    private var fillCount: Int = 0
-
-    init(analyser: OrbAudioAnalyser, frameSize: Int = 256) {
-        self.analyser = analyser
-        self.frameSize = frameSize
-        self.scratch = .allocate(capacity: frameSize)
-        self.scratch.initialize(repeating: 0, count: frameSize)
-    }
-
-    deinit {
-        scratch.deallocate()
-    }
-
-    func process(samples: [Float]) {
-        samples.withUnsafeBufferPointer { buffer in
-            guard var source = buffer.baseAddress else { return }
-            var remaining = buffer.count
-
-            while remaining > 0 {
-                let writable = min(frameSize - fillCount, remaining)
-                memcpy(
-                    scratch.advanced(by: fillCount),
-                    source,
-                    writable * MemoryLayout<Float>.size
-                )
-                fillCount += writable
-                source = source.advanced(by: writable)
-                remaining -= writable
-
-                if fillCount == frameSize {
-                    analyser.process(pointer: UnsafePointer(scratch), count: frameSize)
-                    fillCount = 0
-                }
-            }
-        }
     }
 }

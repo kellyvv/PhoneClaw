@@ -76,7 +76,7 @@ public final class GenerationTransaction: @unchecked Sendable {
 
     /// 当前状态 — 通过 unfair lock 保护并发访问
     public var state: State {
-        stateLock.withLock { $0 }
+        stateLock.withLock { $0.state }
     }
 
     /// Whether `begin()` was successfully called (stream was started).
@@ -89,7 +89,9 @@ public final class GenerationTransaction: @unchecked Sendable {
     ///
     /// Once cancel() changes state to .cancelling, the original pre-cancel
     /// state (.created vs .streaming) is lost. This flag preserves that info.
-    public private(set) var didBeginStreaming: Bool = false
+    public var didBeginStreaming: Bool {
+        stateLock.withLock { $0.didBeginStreaming }
+    }
 
     /// Whether the stream has yielded at least one token to the app layer.
     ///
@@ -97,19 +99,27 @@ public final class GenerationTransaction: @unchecked Sendable {
     /// cancel during a healthy but slow prefill window, before cancellation can
     /// be observed by native code. This flag lets the coordinator distinguish
     /// that path from an in-flight stream that has already emitted output.
-    public private(set) var didReceiveFirstToken: Bool = false
+    public var didReceiveFirstToken: Bool {
+        stateLock.withLock { $0.didReceiveFirstToken }
+    }
 
     // MARK: - Private
 
-    /// Lock protecting the mutable state.
-    /// `OSAllocatedUnfairLock(initialState:)` closure receives `inout State`.
-    private let stateLock = OSAllocatedUnfairLock(initialState: State.created)
+    private struct LockedState {
+        var state: State = .created
+        var didBeginStreaming: Bool = false
+        var didReceiveFirstToken: Bool = false
+    }
 
-    /// Tagged waiter: pairs a unique ID with a continuation so we can
-    /// remove exactly our own entry during the post-registration double-check.
-    private struct Waiter {
+    /// Lock protecting mutable state and streaming progress flags atomically.
+    private let stateLock = OSAllocatedUnfairLock(initialState: LockedState())
+
+    /// Tagged waiter: pairs a unique ID with a resume callback so individual
+    /// timed/cancelled waiters can remove only their own entry without touching
+    /// other `termination` awaiters.
+    private struct Waiter: Sendable {
         let id: UInt64
-        let continuation: CheckedContinuation<Void, Never>
+        let resume: @Sendable () -> Void
     }
 
     /// Monotonic counter for waiter IDs.
@@ -143,20 +153,20 @@ public final class GenerationTransaction: @unchecked Sendable {
     /// attempt so the slow-prefill cancellation grace applies to each attempt,
     /// not only to the first model call in the transaction.
     public func beginStreamAttempt() {
-        let ok = stateLock.withLock { (s: inout State) -> Bool in
-            switch s {
+        let ok = stateLock.withLock { (s: inout LockedState) -> Bool in
+            switch s.state {
             case .created:
-                s = .streaming
+                s.state = .streaming
             case .streaming:
                 break
             default:
                 return false
             }
+            s.didBeginStreaming = true
+            s.didReceiveFirstToken = false
             return true
         }
         if ok {
-            didBeginStreaming = true
-            didReceiveFirstToken = false
             log.info("[\(self.id.uuidString.prefix(8), privacy: .public)] stream attempt started")
         } else {
             log.warning("[\(self.id.uuidString.prefix(8), privacy: .public)] beginStreamAttempt() in wrong state: \(String(describing: self.state), privacy: .public)")
@@ -165,20 +175,21 @@ public final class GenerationTransaction: @unchecked Sendable {
 
     /// Mark that the backend produced at least one token for this transaction.
     public func markFirstTokenReceived() {
-        let ok = stateLock.withLock { (s: inout State) -> Bool in
-            guard s == .streaming || s == .cancelling else { return false }
+        let transitioned = stateLock.withLock { (s: inout LockedState) -> Bool in
+            guard s.state == .streaming || s.state == .cancelling else { return false }
+            guard !s.didReceiveFirstToken else { return false }
+            s.didReceiveFirstToken = true
             return true
         }
-        guard ok, !didReceiveFirstToken else { return }
-        didReceiveFirstToken = true
+        guard transitioned else { return }
         log.info("[\(self.id.uuidString.prefix(8), privacy: .public)] first token received")
     }
 
     /// streaming → committed. Call when the full response has been received.
     public func commit() {
-        let ok = stateLock.withLock { (s: inout State) -> Bool in
-            guard s == .streaming else { return false }
-            s = .committed
+        let ok = stateLock.withLock { (s: inout LockedState) -> Bool in
+            guard s.state == .streaming else { return false }
+            s.state = .committed
             return true
         }
         if ok {
@@ -196,9 +207,9 @@ public final class GenerationTransaction: @unchecked Sendable {
     /// we still need a path to terminal (via `markTerminated`). Without this,
     /// `await termination` would deadlock on a `.created` transaction.
     public func cancel() {
-        let ok = stateLock.withLock { (s: inout State) -> Bool in
-            guard s == .created || s == .streaming else { return false }
-            s = .cancelling
+        let ok = stateLock.withLock { (s: inout LockedState) -> Bool in
+            guard s.state == .created || s.state == .streaming else { return false }
+            s.state = .cancelling
             return true
         }
         if ok {
@@ -214,9 +225,9 @@ public final class GenerationTransaction: @unchecked Sendable {
     /// Accepts `.created` for the edge case where cancel arrives before any stream
     /// starts — the transaction was never streaming, so it can terminate directly.
     public func markTerminated(reason: TerminationReason = .userCancelled) {
-        let ok = stateLock.withLock { (s: inout State) -> Bool in
-            guard s == .created || s == .cancelling || s == .streaming else { return false }
-            s = .terminated(reason: reason)
+        let ok = stateLock.withLock { (s: inout LockedState) -> Bool in
+            guard s.state == .created || s.state == .cancelling || s.state == .streaming else { return false }
+            s.state = .terminated(reason: reason)
             return true
         }
         if ok {
@@ -241,13 +252,13 @@ public final class GenerationTransaction: @unchecked Sendable {
     public var termination: Void {
         get async {
             // Fast path: already terminal
-            let alreadyDone = stateLock.withLock { (s: inout State) -> Bool in s.isTerminal }
+            let alreadyDone = stateLock.withLock { (s: inout LockedState) -> Bool in s.state.isTerminal }
             if alreadyDone { return }
 
             // Slow path: register continuation and suspend
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 // Check again under lock — might have transitioned while we were setting up
-                let done = stateLock.withLock { (s: inout State) -> Bool in s.isTerminal }
+                let done = stateLock.withLock { (s: inout LockedState) -> Bool in s.state.isTerminal }
                 if done {
                     continuation.resume()
                     return
@@ -259,26 +270,16 @@ public final class GenerationTransaction: @unchecked Sendable {
                     return id
                 }
                 contLock.withLock { (conts: inout [Waiter]) in
-                    conts.append(Waiter(id: myID, continuation: continuation))
+                    conts.append(Waiter(id: myID, resume: { continuation.resume() }))
                 }
 
                 // Double-check after registration to avoid missed wakeup.
                 // Between our append and this check, resumeAllWaiters() may have
                 // already drained and resumed our continuation. Use the tagged ID
                 // to remove exactly our entry — not someone else's.
-                let doneFinal = stateLock.withLock { (s: inout State) -> Bool in s.isTerminal }
-                if doneFinal {
-                    let found = contLock.withLock { (conts: inout [Waiter]) -> Bool in
-                        if let idx = conts.firstIndex(where: { $0.id == myID }) {
-                            conts.remove(at: idx)
-                            return true
-                        }
-                        return false
-                    }
-                    if found {
-                        continuation.resume()
-                    }
-                    // If not found, resumeAllWaiters() already drained and resumed it
+                let doneFinal = stateLock.withLock { (s: inout LockedState) -> Bool in s.state.isTerminal }
+                if doneFinal, removeWaiter(id: myID) {
+                    continuation.resume()
                 }
             }
         }
@@ -295,28 +296,67 @@ public final class GenerationTransaction: @unchecked Sendable {
 
     /// Await terminal state for a bounded time, preserving cancellation cause.
     ///
-    /// Timeout is only an observation; it does not register or resume
-    /// termination waiters, and it must not be treated as proof that native
-    /// generation stopped. Task cancellation is also not proof of a stuck native
-    /// stream, so callers must not collapse it into a timeout.
+    /// Uses continuation wakeup instead of sleep polling, while isolating its
+    /// waiter entry so timeout or task cancellation never resumes unrelated
+    /// `termination` awaiters.
     public func waitForTerminationResult(timeout seconds: TimeInterval) async -> WaitForTerminationResult {
         if isTerminal { return .terminated }
+        if Task.isCancelled { return isTerminal ? .terminated : .cancelled }
 
         let timeout = max(seconds, 0)
         guard timeout > 0 else { return isTerminal ? .terminated : .timedOut }
 
-        let deadline = Date.now.addingTimeInterval(timeout)
-        while !isTerminal {
-            if Task.isCancelled { return isTerminal ? .terminated : .cancelled }
+        let myID = nextWaiterID.withLock { (id: inout UInt64) -> UInt64 in
+            id += 1
+            return id
+        }
+        let gate = TimedTerminationGate()
+        let timeoutNanoseconds = UInt64((timeout * 1_000_000_000).rounded(.up))
 
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { return isTerminal ? .terminated : .timedOut }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<WaitForTerminationResult, Never>) in
+                if self.isTerminal {
+                    continuation.resume(returning: .terminated)
+                    return
+                }
+                guard gate.install(continuation) else {
+                    return
+                }
 
-            let sleepSeconds = max(0.001, min(remaining, 0.05))
-            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+                self.contLock.withLock { (conts: inout [Waiter]) in
+                    conts.append(Waiter(id: myID, resume: {
+                        gate.resolve(.terminated)
+                    }))
+                }
+
+                if self.isTerminal {
+                    _ = self.removeWaiter(id: myID)
+                    gate.resolve(.terminated)
+                    return
+                }
+
+                let timerTask = Task.detached { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    } catch {
+                        return
+                    }
+                    guard let self else {
+                        gate.resolve(.timedOut)
+                        return
+                    }
+                    _ = self.removeWaiter(id: myID)
+                    gate.resolve(self.isTerminal ? .terminated : .timedOut)
+                }
+                gate.attachTimer(timerTask)
+            }
+        } onCancel: {
+            _ = self.removeWaiter(id: myID)
+            gate.resolve(self.isTerminal ? .terminated : .cancelled)
         }
 
-        return .terminated
+        gate.cancelTimer()
+        return result
     }
 
     // MARK: - Queries
@@ -333,6 +373,15 @@ public final class GenerationTransaction: @unchecked Sendable {
 
     // MARK: - Private Helpers
 
+    @discardableResult
+    private func removeWaiter(id: UInt64) -> Bool {
+        contLock.withLock { (conts: inout [Waiter]) -> Bool in
+            guard let idx = conts.firstIndex(where: { $0.id == id }) else { return false }
+            conts.remove(at: idx)
+            return true
+        }
+    }
+
     /// Resume all waiting continuations. Called after state becomes terminal.
     private func resumeAllWaiters() {
         let waiters = contLock.withLock { (conts: inout [Waiter]) -> [Waiter] in
@@ -340,7 +389,78 @@ public final class GenerationTransaction: @unchecked Sendable {
             conts.removeAll()
             return copy
         }
-        for w in waiters { w.continuation.resume() }
+        for w in waiters { w.resume() }
+    }
+}
+
+private final class TimedTerminationGate: @unchecked Sendable {
+    private struct GateState {
+        var continuation: CheckedContinuation<GenerationTransaction.WaitForTerminationResult, Never>?
+        var pendingResult: GenerationTransaction.WaitForTerminationResult?
+        var timerTask: Task<Void, Never>?
+        var resolved = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: GateState())
+
+    func install(
+        _ continuation: CheckedContinuation<GenerationTransaction.WaitForTerminationResult, Never>
+    ) -> Bool {
+        let earlyResult = lock.withLock { (s: inout GateState) -> GenerationTransaction.WaitForTerminationResult? in
+            if let pending = s.pendingResult {
+                s.resolved = true
+                return pending
+            }
+            s.continuation = continuation
+            return nil
+        }
+        if let earlyResult {
+            continuation.resume(returning: earlyResult)
+            return false
+        }
+        return true
+    }
+
+    func resolve(_ result: GenerationTransaction.WaitForTerminationResult) {
+        let action = lock.withLock { (s: inout GateState) -> (
+            CheckedContinuation<GenerationTransaction.WaitForTerminationResult, Never>?,
+            Task<Void, Never>?
+        ) in
+            guard !s.resolved else { return (nil, nil) }
+            if let cont = s.continuation {
+                s.resolved = true
+                s.continuation = nil
+                let timer = s.timerTask
+                s.timerTask = nil
+                return (cont, timer)
+            }
+            s.pendingResult = result
+            return (nil, nil)
+        }
+        action.1?.cancel()
+        action.0?.resume(returning: result)
+    }
+
+    func attachTimer(_ task: Task<Void, Never>) {
+        let shouldCancel = lock.withLock { (s: inout GateState) -> Bool in
+            if s.resolved || s.pendingResult != nil {
+                return true
+            }
+            s.timerTask = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func cancelTimer() {
+        let timer = lock.withLock { (s: inout GateState) -> Task<Void, Never>? in
+            let existing = s.timerTask
+            s.timerTask = nil
+            return existing
+        }
+        timer?.cancel()
     }
 }
 

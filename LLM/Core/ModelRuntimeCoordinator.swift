@@ -1,5 +1,11 @@
 import Foundation
 import os
+#if canImport(UIKit)
+import UIKit
+#endif
+#if os(iOS) && canImport(AVFAudio)
+import AVFAudio
+#endif
 
 // MARK: - ModelRuntimeCoordinator
 //
@@ -59,6 +65,19 @@ public final class ModelRuntimeCoordinator {
 
     private let generationTerminationTimeout: TimeInterval = 8
 
+    /// 外部显式声明当前是否持有合法的后台 GPU 续期任务 (如 BGContinuedProcessingTask)。
+    public var isBackgroundGPUContinuationActive: Bool = false
+
+    /// 可选的后台推理豁免判定闭包，供宿主按需扩展自定义豁免规则。
+    @ObservationIgnored
+    public var backgroundExecutionExemption: (() -> Bool)?
+
+    @ObservationIgnored
+    private var isAppInBackground: Bool = false
+
+    @ObservationIgnored
+    nonisolated(unsafe) private var lifecycleObserverTokens: [NSObjectProtocol] = []
+
     private let log = Logger(subsystem: "PhoneClaw", category: "Coordinator")
 
     public enum CancelGenerationResult: Equatable, Sendable {
@@ -106,6 +125,13 @@ public final class ModelRuntimeCoordinator {
         self.inference = inference
         self.installer = installer
         self.requiresLocalArtifact = requiresLocalArtifact
+        configureLifecycleObservers()
+    }
+
+    deinit {
+        for token in lifecycleObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     // MARK: - Load Model
@@ -264,6 +290,10 @@ public final class ModelRuntimeCoordinator {
         }
         if let currentTransaction, !currentTransaction.isTerminal {
             log.warning("beginGeneration rejected: transaction \(currentTransaction.id.uuidString.prefix(8), privacy: .public) still active")
+            return nil
+        }
+        if isAppInBackground, !shouldAllowBackgroundGPUExecution() {
+            log.warning("beginGeneration rejected: background Metal GPU execution is not exempt")
             return nil
         }
 
@@ -573,6 +603,80 @@ public final class ModelRuntimeCoordinator {
 
         log.warning("\(operation, privacy: .public) timed out before first token for txn=\(txn.id.uuidString.prefix(8), privacy: .public); waiting one more bounded window")
         return await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
+    }
+
+    // MARK: - Background GPU Guard (Live & LiveLand Exempt)
+
+    private func configureLifecycleObservers() {
+        #if canImport(UIKit)
+        let center = NotificationCenter.default
+        isAppInBackground = UIApplication.shared.applicationState == .background
+
+        lifecycleObserverTokens = [
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleApplicationDidEnterBackground()
+                }
+            },
+            center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isAppInBackground = false
+                }
+            },
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isAppInBackground = false
+                }
+            }
+        ]
+        #endif
+    }
+
+    private func handleApplicationDidEnterBackground() {
+        isAppInBackground = true
+        guard !shouldAllowBackgroundGPUExecution() else {
+            log.info("didEnterBackground: background inference exempt (non-Metal or active Live/LiveLand session)")
+            return
+        }
+
+        guard let txn = currentTransaction, !txn.isTerminal else { return }
+        log.warning("didEnterBackground: cancelling non-exempt Metal GPU generation txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
+        inference.cancel()
+        Task { @MainActor [weak self] in
+            _ = await self?.cancelCurrentGeneration()
+        }
+    }
+
+    /// 判断当前是否允许在后台执行推理：
+    /// 1. 非本进程 Metal GPU 后端 (CPU / Remote / FoundationModels) 天然安全放行；
+    /// 2. 持有外部后台 GPU 续期标志、自定义豁免闭包或处于 Live 持久化会话时豁免；
+    /// 3. iOS 处于活跃的 `.playAndRecord` 后台语音链路 (Live 锁屏语音 / LiveLand 灵动岛后台技能) 时豁免。
+    private func shouldAllowBackgroundGPUExecution() -> Bool {
+        guard inference.usesMetalGPU else { return true }
+        if isBackgroundGPUContinuationActive
+            || backgroundExecutionExemption?() == true
+            || inference.isLiveSessionActive {
+            return true
+        }
+        #if os(iOS) && canImport(AVFAudio)
+        let audioSession = AVAudioSession.sharedInstance()
+        if audioSession.category == .playAndRecord, !audioSession.currentRoute.inputs.isEmpty {
+            return true
+        }
+        #endif
+        return false
     }
 
 }

@@ -11,6 +11,7 @@
 "NSRemindersFullAccessUsageDescription" = "PhoneClaw はリマインダーを作成する必要があります";
 "NSContactsUsageDescription" = "PhoneClaw は連絡先情報を保存する必要があります";
 "NSCameraUsageDescription" = "PhoneClaw は Live モードで周囲の状況を確認するためにカメラが必要です";
+"NSLocalNetworkUsageDescription" = "PhoneClaw は同じローカルネットワーク上の Mac を検出して接続し、Mac 上のより高性能なモデルで推論を実行します。";
 "NSMicrophoneUsageDescription" = "PhoneClaw は音声の録音と音声入力の取得のためにマイクが必要です";
 "NSHealthShareUsageDescription" = "PhoneClaw は健康データ（歩数、距離、アクティブエネルギー、心拍数、睡眠、ワークアウト、体重、心拍変動）を端末上で読み取り、要約や提案を生成します。データが端末外に送信されることはありません。";
 "NSHealthUpdateUsageDescription" = "PhoneClaw は健康データを書き込みません。HealthKit の検証要件により、この利用目的の説明を含めています。";

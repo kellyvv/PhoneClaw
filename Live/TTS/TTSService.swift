@@ -334,62 +334,6 @@ class TTSService {
         }
     }
 
-    /// 日语 Supertonic-3 TTS 初始化 (sherpa-onnx Supertonic 后端)。
-    /// Supertonic 是 char/unicode-based 多语模型 (tts.json: n_langs=0, lang_emb_dim=0):
-    /// 语言完全由输入文本字符 + unicode_indexer.bin 决定 — 喂日语文本即读日语, 无需 lang 参数,
-    /// 也不依赖 espeak/OpenJTalk g2p。核心 7 文件: 4 个 int8 onnx
-    /// (duration_predictor/text_encoder/vector_estimator/vocoder) + tts.json
-    /// + unicode_indexer.bin + voice.bin (单一内置音色)。
-    /// 跟 keqing/Piper 一样走 SherpaOnnxOfflineTtsWrapper → playWAV → 共享 AVAudioEngine → AEC,
-    /// 这样日语回声能被消掉 (旧的系统 ja-JP TTS 走独立通路绕开 AEC, 会自打断)。
-    private func initializeSupertonicJA() -> Bool {
-        guard LiveModelDefinition.supertonicJAReady else { return false }
-        #if targetEnvironment(simulator)
-        // 模拟器无 Supertonic 的 sherpa C 符号 (sim stub 只覆盖 vits);
-        // 且 initialize() 在 simulator 已 early-return 系统 TTS, 这里不会被调用。
-        return false
-        #else
-        print("[TTS] Initializing sherpa-onnx + Supertonic-3 (ja)...")
-
-        let asset = LiveModelDefinition.ttsJA
-        let modelDir: String
-        if let bundled = Bundle.main.path(forResource: asset.directoryName, ofType: nil) {
-            modelDir = bundled
-        } else if let downloaded = LiveModelDefinition.resolve(for: asset) {
-            modelDir = downloaded.path
-        } else {
-            return false
-        }
-
-        // numThreads: 4 — Supertonic 的 flow-matching vocoder 是 CPU 瓶颈, 跟 keqing/Piper 一致开 4 线程。
-        var config = sherpaOnnxOfflineTtsConfig(
-            model: sherpaOnnxOfflineTtsModelConfig(
-                numThreads: 4,
-                debug: 0,
-                supertonic: sherpaOnnxOfflineTtsSupertonicModelConfig(
-                    durationPredictor: modelDir + "/duration_predictor.int8.onnx",
-                    textEncoder: modelDir + "/text_encoder.int8.onnx",
-                    vectorEstimator: modelDir + "/vector_estimator.int8.onnx",
-                    vocoder: modelDir + "/vocoder.int8.onnx",
-                    ttsJson: modelDir + "/tts.json",
-                    unicodeIndexer: modelDir + "/unicode_indexer.bin",
-                    voiceStyle: modelDir + "/voice.bin"
-                )
-            )
-        )
-
-        guard let wrapper = SherpaOnnxOfflineTtsWrapper(config: &config) else {
-            print("[TTS] ❌ sherpa-onnx create failed (Supertonic-3 ja)")
-            return false
-        }
-        tts = wrapper
-        // Supertonic-3 单一内置音色 (voice.bin), sid 固定 0。
-        defaultSid = 0
-        print("[TTS] ✅ sherpa-onnx ready (Supertonic-3 ja, unicode-based)")
-        return true
-        #endif
-    }
-
     // MARK: - Synthesize (CPU-heavy, NOT main thread)
 
     func synthesize(_ text: String) -> Data? {

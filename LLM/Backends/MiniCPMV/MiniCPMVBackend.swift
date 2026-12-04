@@ -59,6 +59,8 @@ final class MiniCPMVBackend: InferenceService {
     private(set) var isGenerating = false
     var statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込み待ち...")
     private(set) var stats = InferenceStats()
+    var isLiveSessionActive: Bool { isLiveMode }
+    var usesMetalGPU: Bool { isLoaded && preferGPU }
 
     // MARK: Sampling (per InferenceService)
     //
@@ -75,8 +77,8 @@ final class MiniCPMVBackend: InferenceService {
     // MARK: Private
 
     @ObservationIgnored private let bundleResolver: (String) -> MTMDPathBundle?
-    @ObservationIgnored private let onModelLoaded: ((String) -> Void)?
-    @ObservationIgnored private let onModelUnloaded: (() -> Void)?
+    @ObservationIgnored let onModelLoaded: ((String) -> Void)?
+    @ObservationIgnored let onModelUnloaded: (() -> Void)?
 
     /// MTMDWrapper 在 @MainActor 上构造, 首次 load 时懒加载。
     @ObservationIgnored private var wrapper: MTMDWrapper?
@@ -248,7 +250,9 @@ final class MiniCPMVBackend: InferenceService {
 
     func unload() {
         // 协议是 sync, 实际清理需要跑 @MainActor 上的 wrapper.cleanup。
-        // 同步状态先翻掉, 后台异步执行 wrapper 清理 — 跟 LiteRTBackend 同款套路。
+        // 同步状态先翻掉, 后台异步执行 wrapper 清理 — 需要完整等待释放时请调 unloadAsync()。
+        isLiveMode = false
+        isGenerating = false
         isLoaded = false
         loadedModelID = nil
         statusMessage = tr("已卸载", "Unloaded", "アンロード済み")
@@ -256,8 +260,51 @@ final class MiniCPMVBackend: InferenceService {
         onModelUnloaded?()
 
         Task { @MainActor [weak self] in
+            self?.wrapper?.stopGeneration()
             await self?.wrapper?.cleanup()
             self?.wrapper = nil
+        }
+    }
+
+    /// 真正异步卸载：排空活跃事务并等待底层 C++ 上下文 (cmtmd_free) 完全释放后再返回，
+    /// 根除切换模型时新旧后端双倍权重驻留引发的 Jetsam 强杀竞态。
+    func unloadAsync() async {
+        isLiveMode = false
+        liveTxLock.lock()
+        let previousTail = liveTxTail
+        liveTxTail = nil
+        liveTxLock.unlock()
+
+        if let previousTail {
+            previousTail.cancel()
+            await MainActor.run { [weak self] in
+                self?.wrapper?.stopGeneration()
+            }
+            await previousTail.value
+        }
+
+        let (hadLoadedModel, existingWrapper) = await MainActor.run { () -> (Bool, MTMDWrapper?) in
+            let wasLoaded = self.isLoaded || self.loadedModelID != nil
+            let currentWrapper = self.wrapper
+            currentWrapper?.stopGeneration()
+            self.wrapper = nil
+            return (wasLoaded, currentWrapper)
+        }
+
+        if let existingWrapper {
+            await existingWrapper.cleanup()
+        }
+
+        await MainActor.run {
+            self.isGenerating = false
+            self.isLoaded = false
+            self.loadedModelID = nil
+            self.statusMessage = tr("已卸载", "Unloaded", "アンロード済み")
+            self.prefilledSegments = []
+        }
+
+        if hadLoadedModel {
+            onModelUnloaded?()
         }
     }
 
@@ -515,6 +562,7 @@ final class MiniCPMVBackend: InferenceService {
                 // 计时起点: prefill 开始的瞬间。TTFT = 这个时刻到首个非空 chunk
                 // 的间隔, 包括 prefill 延迟 + 首 token 解码, 跟 LiteRT 对齐。
                 let startTime = CFAbsoluteTimeGetCurrent()
+                let headroomFloor = self.currentHeadroomFloorMB
 
                 state.c = w.$currentToken
                     .dropFirst()  // 忽略初始 .empty
@@ -531,6 +579,40 @@ final class MiniCPMVBackend: InferenceService {
                             // yield 走 decoded 形式 — UI 拿真换行才能让 MarkdownUI
                             // 正确渲染 `###` 标题、`---` 分隔线等结构。
                             continuation.yield(Self.decodeEscapes(token.content))
+
+                            if !token.isEnd, state.chunkCount % 32 == 0 {
+                                let currentHeadroom = MemoryStats.headroomMB
+                                if currentHeadroom < headroomFloor {
+                                    PCLog.debug("[MEM] ⚠️ MiniCPMV text headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
+                                    state.completedSuccessfully = true
+                                    continuation.finish()
+                                    state.c?.cancel()
+                                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                                    let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
+                                        ? Double(state.chunkCount) / elapsed
+                                        : 0
+                                    let finalTtftMs = state.ttftMs ?? 0
+                                    let finalChunkCount = state.chunkCount
+                                    Task { @MainActor [weak self] in
+                                        guard let self else { return }
+                                        self.wrapper?.stopGeneration()
+                                        self.isGenerating = false
+                                        self.stats.ttftMs = finalTtftMs
+                                        self.stats.totalChunks = finalChunkCount
+                                        self.stats.chunksPerSec = chunksPerSec
+                                        PCLog.perf(
+                                            ttftMs: Int(finalTtftMs),
+                                            chunks: finalChunkCount,
+                                            chunksPerSec: chunksPerSec,
+                                            headroomMB: currentHeadroom
+                                        )
+                                        self.prefilledSegments = [
+                                            PromptSegment(role: "__cancelled__", content: "")
+                                        ]
+                                    }
+                                    return
+                                }
+                            }
                         }
                         if token.isEnd {
                             state.completedSuccessfully = true
@@ -714,6 +796,7 @@ final class MiniCPMVBackend: InferenceService {
                 }
                 let state = StreamState()
                 let startTime = CFAbsoluteTimeGetCurrent()
+                let headroomFloor = self.currentHeadroomFloorMB
 
                 // Combine sink — 跟文本路径一模一样的格式 (perf + [Perf] + stats 写回)
                 state.c = w.$currentToken
@@ -727,6 +810,45 @@ final class MiniCPMVBackend: InferenceService {
                             // decodeEscapes: 把字面 `\n` 转真换行, 让 MarkdownUI 能渲染
                             // (multimodal 不做 KV reuse, 不用保存 raw 版本)
                             continuation.yield(Self.decodeEscapes(token.content))
+
+                            if !token.isEnd, state.chunkCount % 32 == 0 {
+                                let currentHeadroom = MemoryStats.headroomMB
+                                if currentHeadroom < headroomFloor {
+                                    PCLog.debug("[MEM] ⚠️ MiniCPMV multimodal headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
+                                    state.completedSuccessfully = true
+                                    continuation.finish()
+                                    state.c?.cancel()
+                                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                                    let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
+                                        ? Double(state.chunkCount) / elapsed
+                                        : 0
+                                    let finalTtftMs = state.ttftMs ?? 0
+                                    let finalChunkCount = state.chunkCount
+                                    let tempFilesCopy = state.tempFiles
+                                    Task { @MainActor [weak self] in
+                                        guard let self else {
+                                            Self.cleanupTempFiles(tempFilesCopy)
+                                            return
+                                        }
+                                        self.wrapper?.stopGeneration()
+                                        self.isGenerating = false
+                                        self.stats.ttftMs = finalTtftMs
+                                        self.stats.totalChunks = finalChunkCount
+                                        self.stats.chunksPerSec = chunksPerSec
+                                        PCLog.perf(
+                                            ttftMs: Int(finalTtftMs),
+                                            chunks: finalChunkCount,
+                                            chunksPerSec: chunksPerSec,
+                                            headroomMB: currentHeadroom
+                                        )
+                                        self.prefilledSegments = [
+                                            PromptSegment(role: "__multimodal__", content: "")
+                                        ]
+                                        Self.cleanupTempFiles(tempFilesCopy)
+                                    }
+                                    return
+                                }
+                            }
                         }
                         if token.isEnd {
                             state.completedSuccessfully = true
@@ -1027,6 +1149,7 @@ final class MiniCPMVBackend: InferenceService {
         }
         let state = StreamState()
         let startTime = CFAbsoluteTimeGetCurrent()
+        let headroomFloor = self.currentHeadroomFloorMB
         let (doneStream, doneCont) = AsyncStream<Void>.makeStream()
         state.doneCont = doneCont
 
@@ -1041,6 +1164,48 @@ final class MiniCPMVBackend: InferenceService {
                     // decodeEscapes: 字面 `\n` → 真换行。Live 也走 markdown UI
                     // (虽然 TTS 朗读时 sanitizer 会再扁平化掉换行)
                     continuation.yield(Self.decodeEscapes(token.content))
+
+                    if !token.isEnd, state.chunkCount % 32 == 0 {
+                        let currentHeadroom = MemoryStats.headroomMB
+                        if currentHeadroom < headroomFloor {
+                            PCLog.debug("[MEM] ⚠️ MiniCPMV live headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
+                            state.completedSuccessfully = true
+                            state.closeTextHandled = true
+                            continuation.finish()
+                            state.c?.cancel()
+                            let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                            let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
+                                ? Double(state.chunkCount) / elapsed
+                                : 0
+                            let finalTtftMs = state.ttftMs ?? 0
+                            let finalChunkCount = state.chunkCount
+                            let tempFilesCopy = state.tempFiles
+                            Task { @MainActor [weak self] in
+                                guard let self else {
+                                    Self.cleanupTempFiles(tempFilesCopy)
+                                    state.signalDone()
+                                    return
+                                }
+                                self.wrapper?.stopGeneration()
+                                if let activeWrapper = self.wrapper {
+                                    try? await activeWrapper.addTextInBackground(" ", role: "assistant")
+                                }
+                                self.isGenerating = false
+                                self.stats.ttftMs = finalTtftMs
+                                self.stats.totalChunks = finalChunkCount
+                                self.stats.chunksPerSec = chunksPerSec
+                                PCLog.perf(
+                                    ttftMs: Int(finalTtftMs),
+                                    chunks: finalChunkCount,
+                                    chunksPerSec: chunksPerSec,
+                                    headroomMB: currentHeadroom
+                                )
+                                Self.cleanupTempFiles(tempFilesCopy)
+                                state.signalDone()
+                            }
+                            return
+                        }
+                    }
                 }
                 if token.isEnd {
                     state.completedSuccessfully = true
@@ -1245,6 +1410,14 @@ final class MiniCPMVBackend: InferenceService {
         }
         try jpegData.write(to: url, options: .atomic)
         return url
+    }
+
+    private var currentHeadroomFloorMB: Int {
+        if let id = loadedModelID,
+           let descriptor = ModelDescriptor.allModels.first(where: { $0.id == id }) {
+            return descriptor.runtimeProfile.headroomFloorMB
+        }
+        return MLXModelProfiles.miniCPMV_4_6.headroomFloorMB
     }
 
     // MARK: - Backend-specific overrides

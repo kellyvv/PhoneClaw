@@ -310,17 +310,18 @@ class AgentEngine {
         let normalizedToolName = toolName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedSkillID = skillID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedSkillName = skillName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detail = skillActivityDetail(
+        let rawDetail = skillActivityDetail(
             skillID: normalizedSkillID,
             skillName: normalizedSkillName,
             toolName: normalizedToolName,
             phase: phase
         )
+        let detail = localizedSkillActivityDetail(rawDetail)
 
         await activityEventSink(
             AgentActivityEvent(
                 phase: phase,
-                headline: "正在执行",
+                headline: tr("正在执行", "Executing", "実行中"),
                 detail: detail,
                 skillID: normalizedSkillID?.isEmpty == false ? normalizedSkillID : nil,
                 skillName: normalizedSkillName?.isEmpty == false ? normalizedSkillName : nil,
@@ -396,6 +397,47 @@ class AgentEngine {
         }
 
         return "正在执行"
+    }
+
+    private func localizedSkillActivityDetail(_ detail: String) -> String {
+        switch detail {
+        case "已收到，正在理解":
+            return tr("已收到，正在理解", "Received, understanding", "受信しました、内容を確認中")
+        case "正在查询":
+            return tr("正在查询", "Searching", "検索中")
+        case "正在处理":
+            return tr("正在处理", "Processing", "処理中")
+        case "正在整理结果":
+            return tr("正在整理结果", "Summarizing results", "結果を整理中")
+        case "正在查询网页":
+            return tr("正在查询网页", "Searching the web", "ウェブを検索中")
+        case "正在读取健康数据":
+            return tr("正在读取健康数据", "Reading Health data", "ヘルスデータを読み取り中")
+        case "正在处理日历":
+            return tr("正在处理日历", "Processing Calendar", "カレンダーを処理中")
+        case "正在处理联系人":
+            return tr("正在处理联系人", "Processing Contacts", "連絡先を処理中")
+        case "正在处理提醒事项":
+            return tr("正在处理提醒事项", "Processing Reminders", "リマインダーを処理中")
+        case "正在处理剪贴板":
+            return tr("正在处理剪贴板", "Processing Clipboard", "クリップボードを処理中")
+        case "正在处理文件":
+            return tr("正在处理文件", "Processing files", "ファイルを処理中")
+        case "正在处理系统数据":
+            return tr("正在处理系统数据", "Processing system data", "システムデータを処理中")
+        case "正在处理内容":
+            return tr("正在处理内容", "Processing content", "コンテンツを処理中")
+        case "正在执行":
+            return tr("正在执行", "Executing", "実行中")
+        default:
+            if detail.hasPrefix("正在执行") {
+                let target = String(detail.dropFirst("正在执行".count))
+                if !target.isEmpty {
+                    return tr(detail, "Executing \(target)", "\(target)を実行中")
+                }
+            }
+            return detail
+        }
     }
 
     var availableModels: [ModelDescriptor] {

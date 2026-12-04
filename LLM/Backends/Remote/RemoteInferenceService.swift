@@ -133,10 +133,25 @@ final class RemoteInferenceService: InferenceService {
     }
 
     func unload() {
+        isGenerating = false
+        isLoaded = false
+        statusMessage = ""
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.streamTask?.cancel()
             self.streamTask = nil
+        }
+    }
+
+    func unloadAsync() async {
+        let runningTask = await MainActor.run { () -> Task<Void, Never>? in
+            let task = self.streamTask
+            self.streamTask = nil
+            task?.cancel()
+            return task
+        }
+        await runningTask?.value
+        await MainActor.run {
             self.isGenerating = false
             self.isLoaded = false
             self.statusMessage = ""
@@ -144,6 +159,7 @@ final class RemoteInferenceService: InferenceService {
     }
 
     func cancel() {
+        isGenerating = false
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.streamTask?.cancel()

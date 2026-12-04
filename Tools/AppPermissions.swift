@@ -19,30 +19,6 @@ enum AppPermissionKind: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .microphone: return "麦克风"
-        case .camera: return "摄像头"
-        case .calendar: return "日历"
-        case .calendarRead: return "日历读取"
-        case .reminders: return "提醒事项"
-        case .contacts: return "通讯录"
-        case .health: return "健康数据"
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .microphone: return "允许录音并采集实时音频输入"
-        case .camera: return "允许在 Live 模式中观察周围环境"
-        case .calendar: return "允许创建和写入日历事项"
-        case .calendarRead: return "允许读取日程用于本地分析"
-        case .reminders: return "允许创建提醒和待办"
-        case .contacts: return "允许查询、保存和删除联系人"
-        case .health: return "允许读取 HealthKit 健康数据用于本地摘要"
-        }
-    }
-
     var icon: String {
         switch self {
         case .microphone: return "mic"
@@ -61,24 +37,6 @@ enum AppPermissionStatus: Equatable {
     case denied
     case restricted
     case granted
-
-    var label: String {
-        switch self {
-        case .notDetermined: return "未请求"
-        case .denied: return "已拒绝"
-        case .restricted: return "受限制"
-        case .granted: return "已授权"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .notDetermined: return "首次使用时会弹出系统授权框"
-        case .denied: return "请到系统设置里手动开启权限"
-        case .restricted: return "当前设备限制了这项权限"
-        case .granted: return "可以直接执行相关 Skill"
-        }
-    }
 
     var isGranted: Bool {
         self == .granted

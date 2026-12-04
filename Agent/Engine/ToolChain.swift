@@ -36,6 +36,12 @@ private struct SideEffectGateBlock {
     let reply: String
 }
 
+struct PreparedToolInvocation {
+    let canonicalToolName: String
+    let normalizedArguments: [String: Any]
+    let gateBlockReply: String?
+}
+
 protocol ToolResultCanonicalizer {
     func canonicalize(toolName: String, toolResult: String) -> CanonicalToolResult
 }
@@ -73,7 +79,8 @@ extension AgentEngine {
     private func modelPlannedWebQueries(
         userQuestion: String,
         initialQuery: String,
-        images: [CIImage]
+        images: [CIImage],
+        turnContext: GenerationTurnContext? = nil
     ) async -> [String] {
         let trimmedQuestion = userQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedQuery = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,7 +93,7 @@ extension AgentEngine {
             initialQuery: trimmedQuery.isEmpty ? trimmedQuestion : trimmedQuery,
             currentImageCount: images.count
         )
-        guard let raw = await streamLLM(prompt: prompt, images: images),
+        guard let raw = await streamLLM(prompt: prompt, images: images, turnContext: turnContext),
               let payload = parseJSONObject(raw) ?? parseJSONObject(cleanOutput(raw)) else {
             return []
         }
@@ -148,7 +155,8 @@ extension AgentEngine {
     private func curateWebEvidence(
         userQuestion: String,
         toolResultDetail: String,
-        images: [CIImage]
+        images: [CIImage],
+        turnContext: GenerationTurnContext? = nil
     ) async -> String? {
         let candidates = webEvidenceCandidatesText(fromToolResultDetail: toolResultDetail)
         guard candidates.count >= 40 else { return nil }
@@ -158,7 +166,7 @@ extension AgentEngine {
             candidates: candidates,
             currentImageCount: images.count
         )
-        guard let raw = await streamLLM(prompt: prompt, images: images) else { return nil }
+        guard let raw = await streamLLM(prompt: prompt, images: images, turnContext: turnContext) else { return nil }
         let digest = cleanOutput(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard digest.count >= 8,
               !looksLikePromptEcho(digest),
@@ -226,7 +234,8 @@ extension AgentEngine {
     private func modelReplannedWebQueries(
         userQuestion: String,
         previousSearchDetail: String,
-        images: [CIImage]
+        images: [CIImage],
+        turnContext: GenerationTurnContext? = nil
     ) async -> [String] {
         guard webSearchResultNeedsReplan(previousSearchDetail) else {
             return []
@@ -237,7 +246,7 @@ extension AgentEngine {
             previousSearchSummary: compactWebSearchDetailForReplan(previousSearchDetail),
             currentImageCount: images.count
         )
-        guard let raw = await streamLLM(prompt: prompt, images: images),
+        guard let raw = await streamLLM(prompt: prompt, images: images, turnContext: turnContext),
               let payload = parseJSONObject(raw) ?? parseJSONObject(cleanOutput(raw)) else {
             return []
         }
@@ -260,12 +269,14 @@ extension AgentEngine {
     private func retryWebSearchWithReplannedQueriesIfNeeded(
         searchDetail: String,
         userQuestion: String,
-        images: [CIImage]
+        images: [CIImage],
+        turnContext: GenerationTurnContext? = nil
     ) async -> CanonicalToolResult? {
         let queries = await modelReplannedWebQueries(
             userQuestion: userQuestion,
             previousSearchDetail: searchDetail,
-            images: images
+            images: images,
+            turnContext: turnContext
         )
         guard !queries.isEmpty else { return nil }
 
@@ -387,25 +398,14 @@ extension AgentEngine {
         return (tool.name, [:])
     }
 
-    func singleRegisteredToolForLoadedSkills(skillIds: [String]) -> RegisteredTool? {
-        let uniqueSkillIds = Array(NSOrderedSet(array: skillIds)) as? [String] ?? skillIds
-        guard uniqueSkillIds.count == 1,
-              let skillId = uniqueSkillIds.first else {
-            return nil
-        }
-
-        let tools = registeredTools(for: skillId)
-        guard tools.count == 1 else { return nil }
-        return tools.first
-    }
-
     func extractToolCallForLoadedSkills(
         originalPrompt: String,
         userQuestion: String,
         skillInstructions: String,
         skillIds: [String],
         images: [CIImage],
-        allowedToolNames: [String]? = nil
+        allowedToolNames: [String]? = nil,
+        turnContext: GenerationTurnContext? = nil
     ) async -> SingleToolExtractionOutcome {
         let uniqueSkillIds = Array(NSOrderedSet(array: skillIds)) as? [String] ?? skillIds
         guard uniqueSkillIds.count == 1,
@@ -430,7 +430,7 @@ extension AgentEngine {
                 currentImageCount: images.count
             )
 
-            if let raw = await streamLLM(prompt: extractionPrompt, images: images) {
+            if let raw = await streamLLM(prompt: extractionPrompt, images: images, turnContext: turnContext) {
                 let cleaned = cleanOutput(raw)
                 if let payload = parseJSONObject(cleaned) {
                     if let clarification = payload["_needs_clarification"] as? String,
@@ -460,7 +460,7 @@ extension AgentEngine {
             currentImageCount: images.count
         )
 
-        if let raw = await streamLLM(prompt: extractionPrompt, images: images) {
+        if let raw = await streamLLM(prompt: extractionPrompt, images: images, turnContext: turnContext) {
             let cleaned = cleanOutput(raw)
             if let payload = parseJSONObject(cleaned) {
                 if let clarification = payload["_needs_clarification"] as? String,
@@ -774,7 +774,8 @@ extension AgentEngine {
             skillInstructions: skillInstructions,
             skillIds: skillIds,
             images: images,
-            allowedToolNames: scopedToolNames
+            allowedToolNames: scopedToolNames,
+            turnContext: turnContext
         )
         guard !Task.isCancelled else {
             abandonTurnIfOwner(turnContext, reason: "preloaded_fallback_task_cancelled")
@@ -850,6 +851,76 @@ extension AgentEngine {
             return nil
         }
         return payload
+    }
+
+    func prepareValidatedToolInvocation(
+        skillId: String,
+        displayName: String,
+        toolName: String,
+        arguments: [String: Any],
+        userQuestion: String
+    ) -> PreparedToolInvocation {
+        let canonicalCallName = canonicalToolName(
+            toolName,
+            arguments: arguments,
+            preferredSkillId: skillId
+        )
+        let normalizedCallArguments = regroundedTemporalArguments(
+            toolName: canonicalCallName,
+            arguments: arguments,
+            userQuestion: userQuestion
+        )
+        let block = sideEffectGateBlock(
+            skillId: skillId,
+            displayName: displayName,
+            toolName: canonicalCallName,
+            arguments: normalizedCallArguments,
+            userQuestion: userQuestion
+        )
+        return PreparedToolInvocation(
+            canonicalToolName: canonicalCallName,
+            normalizedArguments: normalizedCallArguments,
+            gateBlockReply: block?.reply
+        )
+    }
+
+    func executeTracedToolCall(
+        toolName: String,
+        arguments: [String: Any],
+        shouldContinue: () -> Bool
+    ) async throws -> (result: CanonicalToolResult, detail: String)? {
+        await toolCallTraceSink?(RuntimeToolCall(
+            name: toolName,
+            arguments: arguments,
+            source: .textProtocol
+        ))
+        guard shouldContinue() else { return nil }
+
+        let canonicalResult: CanonicalToolResult
+        let toolResultDetail: String
+        if HotfixFeatureFlags.useHotfixPromptPipeline && HotfixFeatureFlags.enableCanonicalToolResult {
+            canonicalResult = try await handleToolExecutionCanonical(toolName: toolName, args: arguments)
+            toolResultDetail = canonicalResult.detail
+        } else {
+            let toolResult = try await handleToolExecution(toolName: toolName, args: arguments)
+            canonicalResult = canonicalToolResult(toolName: toolName, toolResult: toolResult)
+            toolResultDetail = toolResult
+        }
+        guard shouldContinue() else { return nil }
+        return (canonicalResult, toolResultDetail)
+    }
+
+    func finalizeExecutedToolResultDetail(
+        _ detail: String,
+        toolName: String,
+        arguments: [String: Any]
+    ) -> String {
+        let normalized = normalizePhoneGroundPayloadIfNeeded(toolName: toolName, detail: detail)
+        return annotateToolResultDetailWithRequest(
+            normalized,
+            toolName: toolName,
+            arguments: arguments
+        )
     }
 
     private func regroundedTemporalArguments(
@@ -1351,7 +1422,8 @@ extension AgentEngine {
         toolResultSummary: String,
         toolResultDetail: String,
         userQuestion: String,
-        images: [CIImage]
+        images: [CIImage],
+        turnContext: GenerationTurnContext? = nil
     ) async -> String {
         guard usesGroundedSourcesContract(toolName) else {
             return answer
@@ -1384,7 +1456,7 @@ extension AgentEngine {
         // over the already-visible answer. The caller writes the returned text to
         // the message exactly once, so the user sees the answer settle, not a
         // jarring refresh + re-output.
-        guard let repairedText = await streamLLM(prompt: repairPrompt, images: images) else {
+        guard let repairedText = await streamLLM(prompt: repairPrompt, images: images, turnContext: turnContext) else {
             return normalized
         }
 
@@ -1682,6 +1754,9 @@ extension AgentEngine {
             || normalized == "引用链接"
             || normalized == "参考来源"
             || normalized == "参考链接"
+            || normalized == "出典"
+            || normalized == "参照元"
+            || normalized == "参考リンク"
             || normalized == "sources"
             || normalized == "references"
             || normalized.hasPrefix("引用网址：")
@@ -1689,6 +1764,12 @@ extension AgentEngine {
             || normalized.hasPrefix("引用链接：")
             || normalized.hasPrefix("参考来源：")
             || normalized.hasPrefix("参考链接：")
+            || normalized.hasPrefix("出典：")
+            || normalized.hasPrefix("出典:")
+            || normalized.hasPrefix("参照元：")
+            || normalized.hasPrefix("参照元:")
+            || normalized.hasPrefix("参考リンク：")
+            || normalized.hasPrefix("参考リンク:")
             || normalized.hasPrefix("sources:")
             || normalized.hasPrefix("references:")
     }
@@ -1770,14 +1851,22 @@ extension AgentEngine {
         let cjkCount = cleaned.unicodeScalars.filter { scalar in
             (0x4E00...0x9FFF).contains(Int(scalar.value))
         }.count
+        let kanaCount = cleaned.unicodeScalars.filter { scalar in
+            let v = Int(scalar.value)
+            return (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) || (0xFF66...0xFF9F).contains(v)
+        }.count
 
         if LanguageService.shared.current.isChinese {
             return cjkCount < 6
         }
 
+        if LanguageService.shared.current.isJapanese {
+            return kanaCount < 2 || (kanaCount + cjkCount) < 6
+        }
+
         let latinWords = regexMatchCount(pattern: #"\b[A-Za-z][A-Za-z'-]{2,}\b"#, in: cleaned)
         let cjkLimit = max(12, cleaned.count / 20)
-        return latinWords < 5 || cjkCount > cjkLimit
+        return latinWords < 5 || (cjkCount + kanaCount) > cjkLimit
     }
 
     private func isSummarySectionHeading(_ text: String) -> Bool {
@@ -1788,8 +1877,17 @@ extension AgentEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
         return normalized == "总结"
+            || normalized == "総結"
+            || normalized == "要約"
+            || normalized == "まとめ"
             || normalized == "summary"
             || normalized.hasPrefix("总结：")
+            || normalized.hasPrefix("総結：")
+            || normalized.hasPrefix("総結:")
+            || normalized.hasPrefix("要約：")
+            || normalized.hasPrefix("要約:")
+            || normalized.hasPrefix("まとめ：")
+            || normalized.hasPrefix("まとめ:")
             || normalized.hasPrefix("summary:")
     }
 
@@ -1875,12 +1973,6 @@ extension AgentEngine {
 
     func normalizePhoneGroundPayloadIfNeeded(toolName: String, detail: String) -> String {
         normalizePhoneGroundPayload(toolName: toolName, detail: detail).detail
-    }
-
-    @discardableResult
-    private func validatePhoneGroundPayloadIfNeeded(toolName: String, detail: String) -> PhoneGroundPayloadValidation {
-        let normalized = normalizePhoneGroundPayload(toolName: toolName, detail: detail)
-        return PhoneGroundPayloadValidation(issues: normalized.remainingIssues)
     }
 
     private func normalizePhoneGroundPayload(
@@ -2368,7 +2460,8 @@ extension AgentEngine {
         followUpToolName: String,
         toolResultDetail: String,
         userQuestion: String,
-        images: [CIImage]
+        images: [CIImage],
+        turnContext: GenerationTurnContext? = nil
     ) async -> (answer: String, toolName: String, toolResultSummary: String, toolResultDetail: String)? {
         let validation = validateGroundedWebAnswer(
             appendSourceCitationIfNeeded(to: answer, toolName: followUpToolName, toolResultDetail: toolResultDetail),
@@ -2405,7 +2498,7 @@ extension AgentEngine {
         // Headless: generate the fallback re-answer off-screen so the visible
         // message is not cleared to "▍" and re-streamed. It is written once by
         // the caller after finalizeWebAnswer.
-        guard let retryText = await streamLLM(prompt: retryPrompt, images: images) else {
+        guard let retryText = await streamLLM(prompt: retryPrompt, images: images, turnContext: turnContext) else {
             return nil
         }
 
@@ -2808,7 +2901,8 @@ extension AgentEngine {
                 userQuestion: userQuestion,
                 skillInstructions: allInstructions,
                 skillIds: loadedSkillIds,
-                images: images
+                images: images,
+                turnContext: turnContext
             )
             guard continueIfCurrentToolChainSession() else { return }
             switch singleToolExtraction {
@@ -2991,27 +3085,24 @@ extension AgentEngine {
             return
         }
 
-        let canonicalCallName = canonicalToolName(call.name, arguments: call.arguments)
-        let normalizedCallArguments = regroundedTemporalArguments(
-            toolName: canonicalCallName,
+        let preparedInvocation = prepareValidatedToolInvocation(
+            skillId: ownerSkillId,
+            displayName: displayName,
+            toolName: call.name,
             arguments: call.arguments,
             userQuestion: userQuestion
         )
+        let canonicalCallName = preparedInvocation.canonicalToolName
+        let normalizedCallArguments = preparedInvocation.normalizedArguments
 
-        if let block = sideEffectGateBlock(
-            skillId: ownerSkillId,
-            displayName: displayName,
-            toolName: canonicalCallName,
-            arguments: normalizedCallArguments,
-            userQuestion: userQuestion
-        ) {
+        if let gateReply = preparedInvocation.gateBlockReply {
             guard updateMessageStateIfCurrent(
                 at: cardIndex,
                 role: .system,
                 content: "done",
                 skillName: displayName
             ) else { return }
-            messages.append(ChatMessage(role: .assistant, content: block.reply))
+            messages.append(ChatMessage(role: .assistant, content: gateReply))
             finishTurnIfCurrentToolChainSession()
             return
         }
@@ -3042,7 +3133,8 @@ extension AgentEngine {
                 let plannedQueries = await modelPlannedWebQueries(
                     userQuestion: userQuestion,
                     initialQuery: initialQuery,
-                    images: images
+                    images: images,
+                    turnContext: turnContext
                 )
                 guard continueIfCurrentToolChainSession() else { return }
                 if !plannedQueries.isEmpty {
@@ -3050,24 +3142,13 @@ extension AgentEngine {
                 }
             }
 
-            await toolCallTraceSink?(RuntimeToolCall(
-                name: call.name,
+            guard let executed = try await executeTracedToolCall(
+                toolName: call.name,
                 arguments: executionArguments,
-                source: .textProtocol
-            ))
-            guard continueIfCurrentToolChainSession() else { return }
-
-            var canonicalResult: CanonicalToolResult
-            var toolResultDetail: String
-            if HotfixFeatureFlags.useHotfixPromptPipeline && HotfixFeatureFlags.enableCanonicalToolResult {
-                canonicalResult = try await handleToolExecutionCanonical(toolName: call.name, args: executionArguments)
-                toolResultDetail = canonicalResult.detail
-            } else {
-                let toolResult = try await handleToolExecution(toolName: call.name, args: executionArguments)
-                canonicalResult = canonicalToolResult(toolName: call.name, toolResult: toolResult)
-                toolResultDetail = toolResult
-            }
-            guard continueIfCurrentToolChainSession() else { return }
+                shouldContinue: { continueIfCurrentToolChainSession() }
+            ) else { return }
+            var canonicalResult = executed.result
+            var toolResultDetail = executed.detail
 
             if call.name == "web-fetch",
                webFetchResultNeedsSourceFallback(toolResultDetail, userQuestion: userQuestion),
@@ -3084,8 +3165,7 @@ extension AgentEngine {
                 content: "done",
                 skillName: displayName
             ) else { return }
-            toolResultDetail = normalizePhoneGroundPayloadIfNeeded(toolName: call.name, detail: toolResultDetail)
-            toolResultDetail = annotateToolResultDetailWithRequest(
+            toolResultDetail = finalizeExecutedToolResultDetail(
                 toolResultDetail,
                 toolName: call.name,
                 arguments: executionArguments
@@ -3111,7 +3191,8 @@ extension AgentEngine {
                 } else if let replannedSearchResult = await retryWebSearchWithReplannedQueriesIfNeeded(
                     searchDetail: toolResultDetail,
                     userQuestion: userQuestion,
-                    images: images
+                    images: images,
+                    turnContext: turnContext
                 ) {
                     guard continueIfCurrentToolChainSession() else { return }
                     canonicalResult = replannedSearchResult
@@ -3157,7 +3238,8 @@ extension AgentEngine {
                 ? await curateWebEvidence(
                     userQuestion: userQuestion,
                     toolResultDetail: toolResultDetail,
-                    images: images
+                    images: images,
+                    turnContext: turnContext
                 )
                 : nil
             guard continueIfCurrentToolChainSession() else { return }
@@ -3256,7 +3338,8 @@ extension AgentEngine {
                         followUpToolName: followUpToolName,
                         toolResultDetail: toolResultDetail,
                         userQuestion: userQuestion,
-                        images: images
+                        images: images,
+                        turnContext: turnContext
                     ) {
                         guard continueIfCurrentToolChainSession() else { return }
                         finalAnswer = retry.answer
@@ -3276,7 +3359,8 @@ extension AgentEngine {
                         toolResultSummary: finalToolResultSummary,
                         toolResultDetail: finalToolResultDetail,
                         userQuestion: userQuestion,
-                        images: images
+                        images: images,
+                        turnContext: turnContext
                     )
                     guard continueIfCurrentToolChainSession() else { return }
                     guard updateMessageContentIfCurrent(at: followUpIndex, content: finalizedAnswer) else { return }

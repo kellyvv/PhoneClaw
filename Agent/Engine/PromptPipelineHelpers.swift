@@ -123,6 +123,7 @@ extension AgentEngine {
     }
 
     func logPromptDiagnostics(label: String, prompt: String) {
+        #if DEBUG
         let markers = [
             "<|turn>system",
             "<|turn>user",
@@ -145,6 +146,10 @@ extension AgentEngine {
             "sha=\(promptSHA256(prompt)) \(markerSummary) sections=\(sectionHashes)"
         lastTurnPromptDiagnostics.append(diagnostic)
         log(diagnostic)
+        #else
+        _ = label
+        _ = prompt
+        #endif
     }
 
     private func promptSHA256(_ text: String) -> String {

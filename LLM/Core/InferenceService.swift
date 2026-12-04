@@ -142,6 +142,12 @@ public protocol InferenceService: AnyObject {
     /// Coordinator 据此判断状态转移（如是否支持 GPU、多模态等）。
     var activeCapabilities: ModelCapabilities? { get }
 
+    /// 当前是否处于持久化实时语音会话中。
+    var isLiveSessionActive: Bool { get }
+
+    /// 当前活跃运行时是否直接提交本进程 Metal GPU 计算。
+    var usesMetalGPU: Bool { get }
+
     // MARK: - Sampling Configuration
 
     var samplingTopK: Int { get set }
@@ -201,6 +207,8 @@ public extension InferenceService {
     func unloadAsync() async { unload() }
     func abandonActiveRuntime(reason: String) async { cancel() }
     var activeCapabilities: ModelCapabilities? { nil }
+    var isLiveSessionActive: Bool { false }
+    var usesMetalGPU: Bool { false }
     var lastKVPrefillTokens: Int { 0 }
     var kvSessionActive: Bool { false }
     var sessionHasContext: Bool { false }

@@ -53,10 +53,11 @@ extension AgentEngine {
             } else {
                 let tools = registeredTools(for: entry.id).map {
                     "\($0.name): \($0.description)"
-                }.joined(separator: "；")
+                }.joined(separator: tr("；", "; ", "；"))
+                let toolsLabel = tr("可用工具", "Available tools", "利用可能なツール")
                 return """
                 - \(entry.id)(\(entry.name)): \(entry.description)
-                  可用工具: \(tools)
+                  \(toolsLabel): \(tools)
                 """
             }
         }.joined(separator: "\n")
@@ -256,10 +257,12 @@ extension AgentEngine {
                 compactSummary = summary
             }
 
+            let goalLabel = tr("目标", "Goal", "目標")
+            let resultLabel = tr("可直接给用户的结果", "Result ready for user", "ユーザーにそのまま提示できる結果")
             let block = """
             [\(completedStep.step.id)] \(completedStep.step.tool)
-            目标:\(completedStep.step.intent)
-            可直接给用户的结果:\(compactSummary)
+            \(goalLabel):\(completedStep.step.intent)
+            \(resultLabel):\(compactSummary)
             """
 
             return block
@@ -337,7 +340,8 @@ extension AgentEngine {
         guard !selectionSkillsSummary.isEmpty else {
             messages.append(ChatMessage(role: .assistant, content: tr(
                 "⚠️ 当前没有可用于编排的 Skill。",
-                "⚠️ No Skills are currently available for orchestration."
+                "⚠️ No Skills are currently available for orchestration.",
+                "⚠️ 現在オーケストレーションに利用できる Skill がありません。"
             )))
             finishTurnIfCurrentPlanningSession()
             return true
@@ -466,10 +470,16 @@ extension AgentEngine {
 
             guard let rawPlan = await streamLLM(prompt: planningPrompt, images: images, turnContext: turnContext) else {
                 let message = completedSteps.isEmpty
-                    ? tr("⚠️ 无法生成执行计划，请重试。",
-                         "⚠️ Could not generate an execution plan. Please retry.")
-                    : tr("⚠️ 无法继续规划剩余步骤，请重试。",
-                         "⚠️ Could not continue planning the remaining steps. Please retry.")
+                    ? tr(
+                        "⚠️ 无法生成执行计划，请重试。",
+                        "⚠️ Could not generate an execution plan. Please retry.",
+                        "⚠️ 実行プランを生成できませんでした。再試行してください。"
+                    )
+                    : tr(
+                        "⚠️ 无法继续规划剩余步骤，请重试。",
+                        "⚠️ Could not continue planning the remaining steps. Please retry.",
+                        "⚠️ 残りのステップの計画を続行できませんでした。再試行してください。"
+                    )
                 finishPlanning(with: message)
                 return true
             }
@@ -479,10 +489,16 @@ extension AgentEngine {
             guard let parsedPlan = parseExecutionPlan(cleanedPlan),
                   let validatedPlan = validateExecutionPlan(parsedPlan, candidateSkillIds: remainingSkillIds) else {
                 let message = completedSteps.isEmpty
-                    ? tr("⚠️ 当前无法生成有效计划，请把需求说得更具体一些。",
-                         "⚠️ Could not produce a valid plan. Please be more specific about what you need.")
-                    : tr("⚠️ 当前无法继续规划剩余步骤，请把需求说得更具体一些。",
-                         "⚠️ Could not continue planning the remaining steps. Please be more specific.")
+                    ? tr(
+                        "⚠️ 当前无法生成有效计划，请把需求说得更具体一些。",
+                        "⚠️ Could not produce a valid plan. Please be more specific about what you need.",
+                        "⚠️ 有効なプランを生成できませんでした。もう少し具体的に教えてください。"
+                    )
+                    : tr(
+                        "⚠️ 当前无法继续规划剩余步骤，请把需求说得更具体一些。",
+                        "⚠️ Could not continue planning the remaining steps. Please be more specific.",
+                        "⚠️ 残りのステップを計画できませんでした。もう少し具体的に教えてください。"
+                    )
                 finishPlanning(with: message)
                 return true
             }
@@ -496,10 +512,16 @@ extension AgentEngine {
 
             guard !validatedPlan.steps.isEmpty else {
                 let message = completedSteps.isEmpty
-                    ? tr("⚠️ 当前没有可执行步骤，请补充更具体的信息。",
-                         "⚠️ No executable steps right now. Please provide more specific details.")
-                    : tr("⚠️ 当前无法继续规划剩余步骤，请补充更具体的信息。",
-                         "⚠️ Cannot continue planning the remaining steps. Please provide more specific details.")
+                    ? tr(
+                        "⚠️ 当前没有可执行步骤，请补充更具体的信息。",
+                        "⚠️ No executable steps right now. Please provide more specific details.",
+                        "⚠️ 実行可能なステップがありません。もう少し詳しい情報を教えてください。"
+                    )
+                    : tr(
+                        "⚠️ 当前无法继续规划剩余步骤，请补充更具体的信息。",
+                        "⚠️ Cannot continue planning the remaining steps. Please provide more specific details.",
+                        "⚠️ 残りのステップを続行できません。もう少し詳しい情報を教えてください。"
+                    )
                 finishPlanning(with: message)
                 return true
             }
@@ -525,7 +547,8 @@ extension AgentEngine {
                         ) else { return true }
                         finishPlanning(with: tr(
                             "⚠️ 无法加载 Skill \(displayName)，已停止执行。",
-                            "⚠️ Could not load Skill \(displayName). Execution stopped."
+                            "⚠️ Could not load Skill \(displayName). Execution stopped.",
+                            "⚠️ Skill \(displayName) を読み込めなかったため、実行を停止しました。"
                         ))
                         return true
                     }
@@ -545,7 +568,8 @@ extension AgentEngine {
                 guard let cardIndex = skillCardIndices[step.skill] else {
                     finishPlanning(with: tr(
                         "⚠️ 当前规划步骤无效，已停止执行。",
-                        "⚠️ Current plan step is invalid. Execution stopped."
+                        "⚠️ Current plan step is invalid. Execution stopped.",
+                        "⚠️ 現在の計画ステップが無効なため、実行を停止しました。"
                     ))
                     return true
                 }
@@ -588,7 +612,8 @@ extension AgentEngine {
                         ) else { return true }
                         finishPlanning(with: tr(
                             "⚠️ \(displayName) 步骤无回复，请重试。",
-                            "⚠️ \(displayName) step produced no reply. Please retry."
+                            "⚠️ \(displayName) step produced no reply. Please retry.",
+                            "⚠️ \(displayName) ステップから応答がありませんでした。再試行してください。"
                         ))
                         return true
                     }
@@ -619,7 +644,8 @@ extension AgentEngine {
                 guard let tool = toolRegistry.find(name: step.tool) else {
                     finishPlanning(with: tr(
                         "⚠️ 当前规划步骤无效，已停止执行。",
-                        "⚠️ Current plan step is invalid. Execution stopped."
+                        "⚠️ Current plan step is invalid. Execution stopped.",
+                        "⚠️ 現在の計画ステップが無効なため、実行を停止しました。"
                     ))
                     return true
                 }
@@ -643,7 +669,8 @@ extension AgentEngine {
                     guard let rawArguments = await streamLLM(prompt: argumentsPrompt, images: images, turnContext: turnContext) else {
                         finishPlanning(with: tr(
                             "⚠️ 无法提取步骤参数，请重试。",
-                            "⚠️ Could not extract step parameters. Please retry."
+                            "⚠️ Could not extract step parameters. Please retry.",
+                            "⚠️ ステップのパラメータを抽出できませんでした。再試行してください。"
                         ))
                         return true
                     }
@@ -653,7 +680,8 @@ extension AgentEngine {
                     guard let payload = parseJSONObject(cleanedArguments) else {
                         finishPlanning(with: tr(
                             "⚠️ 无法提取步骤参数，请把需求说得更具体一些。",
-                            "⚠️ Could not extract step parameters. Please be more specific."
+                            "⚠️ Could not extract step parameters. Please be more specific.",
+                            "⚠️ ステップのパラメータを抽出できませんでした。もう少し具体的に教えてください。"
                         ))
                         return true
                     }
@@ -667,12 +695,32 @@ extension AgentEngine {
                     guard toolRegistry.validatesArguments(payload, for: step.tool) else {
                         finishPlanning(with: tr(
                             "⚠️ 当前步骤缺少必要参数，请把需求说得更具体一些。",
-                            "⚠️ Current step is missing required parameters. Please be more specific."
+                            "⚠️ Current step is missing required parameters. Please be more specific.",
+                            "⚠️ 現在のステップに必要なパラメータが不足しています。もう少し具体的に教えてください。"
                         ))
                         return true
                     }
 
                     arguments = payload
+                }
+
+                let preparedInvocation = prepareValidatedToolInvocation(
+                    skillId: step.skill,
+                    displayName: displayName,
+                    toolName: step.tool,
+                    arguments: arguments,
+                    userQuestion: userQuestion
+                )
+                let executionArguments = preparedInvocation.normalizedArguments
+                if let gateReply = preparedInvocation.gateBlockReply {
+                    guard updatePlannerMessageStateIfCurrent(
+                        at: cardIndex,
+                        role: .system,
+                        content: "done",
+                        skillName: displayName
+                    ) else { return true }
+                    finishPlanning(with: gateReply)
+                    return true
                 }
 
                 guard updatePlannerMessageStateIfCurrent(
@@ -690,20 +738,12 @@ extension AgentEngine {
                 guard continueIfCurrentPlanningSession() else { return true }
 
                 do {
-                    let canonicalResult: CanonicalToolResult
-                    var toolResultDetail: String
-                    if HotfixFeatureFlags.useHotfixPromptPipeline && HotfixFeatureFlags.enableCanonicalToolResult {
-                        canonicalResult = try await handleToolExecutionCanonical(
-                            toolName: step.tool,
-                            args: arguments
-                        )
-                        toolResultDetail = canonicalResult.detail
-                    } else {
-                        let toolResult = try await handleToolExecution(toolName: step.tool, args: arguments)
-                        canonicalResult = canonicalToolResult(toolName: step.tool, toolResult: toolResult)
-                        toolResultDetail = toolResult
-                    }
-                    guard continueIfCurrentPlanningSession() else { return true }
+                    guard let executed = try await executeTracedToolCall(
+                        toolName: step.tool,
+                        arguments: executionArguments,
+                        shouldContinue: { continueIfCurrentPlanningSession() }
+                    ) else { return true }
+                    let canonicalResult = executed.result
 
                     guard updatePlannerMessageStateIfCurrent(
                         at: cardIndex,
@@ -711,7 +751,11 @@ extension AgentEngine {
                         content: "done",
                         skillName: displayName
                     ) else { return true }
-                    toolResultDetail = normalizePhoneGroundPayloadIfNeeded(toolName: step.tool, detail: toolResultDetail)
+                    let toolResultDetail = finalizeExecutedToolResultDetail(
+                        executed.detail,
+                        toolName: step.tool,
+                        arguments: executionArguments
+                    )
                     messages.append(ChatMessage(role: .skillResult, content: toolResultDetail, skillName: step.tool, skillResultKind: .toolExecution))
 
                     if !canonicalResult.success {
@@ -736,7 +780,8 @@ extension AgentEngine {
                     ) else { return true }
                     finishPlanning(with: tr(
                         "这项操作没有完成：\(error.localizedDescription)",
-                        "This action could not be completed: \(error.localizedDescription)"
+                        "This action could not be completed: \(error.localizedDescription)",
+                        "この操作は完了できませんでした：\(error.localizedDescription)"
                     ))
                     return true
                 }
@@ -748,7 +793,8 @@ extension AgentEngine {
         if !remainingSkillIds.isEmpty {
             finishPlanning(with: tr(
                 "⚠️ 还缺少部分步骤未完成，请把需求说得更具体一些。",
-                "⚠️ Some steps still cannot be completed. Please be more specific."
+                "⚠️ Some steps still cannot be completed. Please be more specific.",
+                "⚠️ 一部のステップをまだ完了できません。もう少し具体的に教えてください。"
             ))
             return true
         }

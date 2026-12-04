@@ -28,7 +28,6 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
     var isCapturing = false
     var duration: TimeInterval = 0
     var peakLevel: Float = 0
-    var statusText = ""
     var lastErrorMessage: String?
 
     // AVAudioRecorder 直接录到文件 —— 与文件导入走完全相同的解码路径
@@ -42,12 +41,6 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
         super.init()
         refreshPermissionStatus()
     }
-
-    // MARK: - 旧接口兼容属性 (UI 仍然读这些)
-    var sampleRate: Double { Self.preferredSampleRate }
-    var channelCount: Int { 1 }
-    var capturedSampleCount: Int { Int(duration * Self.preferredSampleRate) }
-    var bufferedSampleCount: Int { capturedSampleCount }
 
     func refreshPermissionStatus() {
         switch audioSession.recordPermission {
@@ -99,7 +92,6 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
         guard !isCapturing else { return true }
 
         lastErrorMessage = nil
-        statusText = tr("准备录音...", "Preparing to record...", "録音の準備中...")
         decodedSnapshot = nil
 
         // 录音文件路径
@@ -149,7 +141,6 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
                 "Failed to start recording: \(error.localizedDescription)",
                 "録音の開始に失敗しました：\(error.localizedDescription)"
             )
-            statusText = lastErrorMessage ?? ""
             return false
         }
     }
@@ -173,31 +164,14 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
             do {
                 let snapshot = try Self.decodeAudioFile(url: url)
                 decodedSnapshot = snapshot
-
-                // debug: 保存一份 WAV 到 Documents 方便验证
-                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                let debugFile = docs.appendingPathComponent("debug_mic.wav")
-                let wavData = AudioInput.from(snapshot: snapshot).wavData
-                try? wavData.write(to: debugFile)
-                print("[AudioCapture] Recording decoded: \(snapshot.pcm.count) samples @ \(Int(snapshot.sampleRate))Hz, \(String(format: "%.1f", snapshot.duration))s, wavBytes=\(wavData.count)")
-                print("[AudioCapture] 🔊 Debug WAV saved: \(debugFile.path)")
-
-                statusText = String(
-                    format: tr(
-                        "已录制 %.1f 秒音频，可以直接发送给模型。",
-                        "Recorded %.1f seconds of audio, ready to send to the model.",
-                        "%.1f 秒の音声を録音しました。そのままモデルに送信できます。"
-                    ),
-                    snapshot.duration
-                )
+                PCLog.debug("[AudioCapture] Recording decoded: \(snapshot.pcm.count) samples @ \(Int(snapshot.sampleRate))Hz, \(String(format: "%.1f", snapshot.duration))s")
             } catch {
                 lastErrorMessage = tr(
                     "读取录音文件失败: \(error.localizedDescription)",
                     "Failed to read recording file: \(error.localizedDescription)",
                     "録音ファイルの読み込みに失敗しました: \(error.localizedDescription)"
                 )
-                statusText = lastErrorMessage ?? ""
-                print("[AudioCapture] Failed to read recording: \(error)")
+                PCLog.error("audio_capture_decode_failed", detail: error.localizedDescription)
             }
             // 清理临时文件
             try? FileManager.default.removeItem(at: url)
@@ -208,7 +182,6 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
     }
 
     func clearStatus() {
-        statusText = ""
         lastErrorMessage = nil
     }
 
@@ -310,18 +283,10 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
                 // dB 范围通常 -160 到 0, 映射到 0-1
                 let normalizedPeak = max(0, min(1, (peakPower + 50) / 50))
                 self.peakLevel = normalizedPeak
-                self.updateStatusText()
+                _ = avgPower
             }
         }
         RunLoop.main.add(meterTimer!, forMode: .common)
-    }
-
-    private func updateStatusText() {
-        guard isCapturing else { return }
-        statusText = String(
-            format: tr("录音中 %.1f 秒", "Recording %.1f s", "録音中 %.1f 秒"),
-            duration
-        )
     }
 
     // MARK: - AVAudioRecorderDelegate

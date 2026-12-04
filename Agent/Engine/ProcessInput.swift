@@ -243,13 +243,9 @@ extension AgentEngine {
             && !matchedSkillIdsForTurn.isEmpty
         let activeSkillInfos: [SkillInfo]
         if shouldUseFullAgentPrompt {
-            if matchedSkillIdsForTurn.isEmpty {
-                activeSkillInfos = enabledSkillInfos
-            } else {
-                let selectedIds = Set(matchedSkillIdsForTurn)
-                let matchedInfos = enabledSkillInfos.filter { selectedIds.contains($0.name) }
-                activeSkillInfos = matchedInfos.isEmpty ? enabledSkillInfos : matchedInfos
-            }
+            let selectedIds = Set(matchedSkillIdsForTurn)
+            let matchedInfos = enabledSkillInfos.filter { selectedIds.contains($0.name) }
+            activeSkillInfos = matchedInfos.isEmpty ? enabledSkillInfos : matchedInfos
         } else {
             activeSkillInfos = []
         }

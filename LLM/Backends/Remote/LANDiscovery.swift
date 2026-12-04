@@ -1,15 +1,14 @@
 import Foundation
 import Network
 
-// MARK: - LAN Discovery + Advertise (连接链路 · 第一层)
+// MARK: - LAN Discovery (连接链路 · 第一层)
 //
-// 连接链路 = 局域网发现 + 绑定。本文件只管「发现」这一层:
-//   - 手机侧 (real): LANDiscoveryService — NWBrowser 浏览, 自动列出局域网内的 Mac 网关。
-//   - Mac 网关侧:      LANAdvertiser — NWListener 发布服务 + TXT (Mac 稳定 id)。
-//     (测试期最小实现, 用来对测;以后菜单栏网关复用同一套 Network 框架代码。)
+// 连接链路 = 局域网发现 + 绑定。本文件负责手机侧局域网网关发现:
+//   - LANDiscoveryService — NWBrowser 浏览, 自动列出局域网内的 Mac 网关。
+//   - LANService — 跨端共享的 Bonjour 服务类型与 TXT 记录编码。
 //
 // 服务类型 _phoneclaw-llm._tcp;TXT 带 id (Mac 稳定身份, 供绑定层) + v (协议版本)。
-// 绑定 / 配对 / 重连在下一步 (LANBinding.swift)。
+// 绑定 / 配对 / 重连在 LANBinding.swift。
 //
 // 设计: 发现只拿 (名字 + 稳定 id + endpoint);真要连时再 resolve 成 host:port
 // 喂给 URLSession (RemoteInferenceService)。IP 不进 TXT —— 换网/换 IP 由 Bonjour
@@ -121,38 +120,6 @@ final class LANDiscoveryService {
         case .ipv6(let a): return "\(a)"
         @unknown default: return ""
         }
-    }
-}
-
-// MARK: - Advertiser (Mac 网关侧;测试期最小实现)
-
-final class LANAdvertiser {
-    private var listener: NWListener?
-
-    /// 发布 _phoneclaw-llm._tcp + TXT(id, v)。port=nil 让系统选。
-    func start(name: String, macID: String, port: UInt16? = nil) throws {
-        guard listener == nil else { return }
-        let nwListener: NWListener
-        if let port, let nwPort = NWEndpoint.Port(rawValue: port) {
-            nwListener = try NWListener(using: .tcp, on: nwPort)
-        } else {
-            nwListener = try NWListener(using: .tcp)
-        }
-        nwListener.service = NWListener.Service(
-            name: name, type: LANService.type, domain: nil, txtRecord: LANService.txtData(macID: macID)
-        )
-        nwListener.newConnectionHandler = { conn in
-            // 测试期不真正 serve —— resolve 探测连进来, ready 后立即关。
-            conn.stateUpdateHandler = { if case .ready = $0 { conn.cancel() } }
-            conn.start(queue: .global())
-        }
-        nwListener.start(queue: .main)
-        self.listener = nwListener
-    }
-
-    func stop() {
-        listener?.cancel()
-        listener = nil
     }
 }
 
