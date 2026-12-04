@@ -1,6 +1,7 @@
 import Foundation
 import Network
-import Security
+import PhoneClawCore
+import PhoneClawRemoteProtocol
 
 // MARK: - LAN Binding (连接链路 · 第二层)
 //
@@ -12,142 +13,9 @@ import Security
 //   - 传输无关:现在在同一局域网 → 发现层 resolve 直连;未来不在同网 → 云 relay
 //     复用同一条 binding (secret 做鉴权)。所以 binding 里不绑死任何 transport。
 //
-// secret:配对握手时跟 Mac 换得。持久化时只进 Keychain,UserDefaults 只保留
+// secret:配对握手时跟 Mac 换得。持久化由 PhoneClawRemoteProtocol 中的
+// MacBinding / BindingStore / KeychainCredentialStore 统一管理，UserDefaults 只保留
 // macID/name/endpoint 这些非秘密元数据。
-
-struct MacBinding: Codable, Equatable, Sendable {
-    let macID: String
-    var name: String
-    var secret: String        // 配对握手得来 (现阶段占位 pending-handshake)
-    var boundAt: Date
-    var endpoint: String? = nil   // 配对时 resolve 到的直连根 http://ip:port;之后不靠发现层也能连
-}
-
-/// 绑定持久化。UserDefaults JSON 只保存非秘密元数据;secret/token 存 Keychain。
-final class BindingStore {
-    static let defaultsKey = "PhoneClaw.remote.bindings"
-    private let defaults: UserDefaults
-    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
-
-    func all() -> [MacBinding] {
-        guard let data = defaults.data(forKey: Self.defaultsKey),
-              let list = try? JSONDecoder().decode([MacBinding].self, from: data) else { return [] }
-
-        var needsScrub = false
-        let hydrated = list.map { stored -> MacBinding in
-            var binding = stored
-            if let secret = RemoteBindingCredentialStore.loadBindingSecret(macID: binding.macID), !secret.isEmpty {
-                binding.secret = secret
-            } else {
-                let legacySecret = binding.secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !legacySecret.isEmpty && legacySecret != "(pending-handshake)" {
-                    RemoteBindingCredentialStore.saveBindingSecret(legacySecret, macID: binding.macID)
-                    binding.secret = legacySecret
-                    needsScrub = true
-                }
-            }
-            if !stored.secret.isEmpty {
-                needsScrub = true
-            }
-            return binding
-        }
-        if needsScrub {
-            persist(hydrated)
-        }
-        return hydrated
-    }
-
-    func binding(macID: String) -> MacBinding? { all().first { $0.macID == macID } }
-
-    func save(_ binding: MacBinding) {
-        let secret = binding.secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        if secret.isEmpty || secret == "(pending-handshake)" {
-            RemoteBindingCredentialStore.deleteBindingSecret(macID: binding.macID)
-        } else {
-            RemoteBindingCredentialStore.saveBindingSecret(secret, macID: binding.macID)
-        }
-        var list = all().filter { $0.macID != binding.macID }
-        list.append(binding)
-        persist(list)
-    }
-
-    func remove(macID: String) {
-        let remaining = all().filter { $0.macID != macID }
-        RemoteBindingCredentialStore.deleteBindingSecret(macID: macID)
-        persist(remaining)
-    }
-
-    private func persist(_ list: [MacBinding]) {
-        let scrubbed = list.map { binding -> MacBinding in
-            var copy = binding
-            copy.secret = ""
-            return copy
-        }
-        if let data = try? JSONEncoder().encode(scrubbed) {
-            defaults.set(data, forKey: Self.defaultsKey)
-        }
-    }
-}
-
-private enum RemoteBindingCredentialStore {
-    private static let service = "ai.phoneclaw.remote.bindings"
-
-    static func loadBindingSecret(macID: String) -> String? {
-        load(account: macID)
-    }
-
-    @discardableResult
-    static func saveBindingSecret(_ secret: String, macID: String) -> Bool {
-        save(secret, account: macID)
-    }
-
-    @discardableResult
-    static func deleteBindingSecret(macID: String) -> Bool {
-        delete(account: macID)
-    }
-
-    private static func load(account: String) -> String? {
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(baseQuery(account: account, returningData: true) as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    private static func save(_ value: String, account: String) -> Bool {
-        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return delete(account: account) }
-        let data = Data(clean.utf8)
-        let query = baseQuery(account: account, returningData: false)
-        let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if updateStatus == errSecSuccess { return true }
-        guard updateStatus == errSecItemNotFound else { return false }
-
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-    }
-
-    @discardableResult
-    private static func delete(account: String) -> Bool {
-        let status = SecItemDelete(baseQuery(account: account, returningData: false) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
-    private static func baseQuery(account: String, returningData: Bool) -> [String: Any] {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        if returningData {
-            query[kSecReturnData as String] = true
-            query[kSecMatchLimit as String] = kSecMatchLimitOne
-        }
-        return query
-    }
-}
 
 // MARK: - Connection Manager (发现 + 绑定 + 重连)
 
@@ -217,8 +85,18 @@ final class LANConnectionManager {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 8
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        if let listResponse = try? JSONDecoder().decode(GatewayModelsListResponse.self, from: data) {
+            return listResponse.data.map { item in
+                Self.remoteModelDescriptor(
+                    macID: binding.macID,
+                    macName: binding.name,
+                    modelName: item.id,
+                    displayName: item.displayName
+                )
+            }
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = json["data"] as? [[String: Any]] else { return [] }
         return arr.compactMap { item -> ModelDescriptor? in
             guard let id = item["id"] as? String else { return nil }
@@ -333,13 +211,12 @@ final class LANConnectionManager {
         req.httpMethod = "POST"
         req.timeoutInterval = 60   // 给 Mac 端点「允许」留足时间
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["name": deviceName])
+        req.httpBody = try? JSONEncoder().encode(GatewayPairRequest(name: deviceName))
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let token = json["token"] as? String else { return nil }
-            return token
+                  let pairResponse = try? JSONDecoder().decode(GatewayPairResponse.self, from: data) else { return nil }
+            return pairResponse.token
         } catch { return nil }
     }
 }

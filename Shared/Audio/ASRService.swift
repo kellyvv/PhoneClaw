@@ -1,10 +1,8 @@
 import Foundation
-import WhisperKit
 
 // MARK: - ASR Service
 //
-// Experimental WhisperKit base path for multilingual on-device ASR.
-// Keep sherpa-onnx as the fallback backend while validating WhisperKit on iPhone.
+// 基于 sherpa-onnx 的端侧语音识别服务（中英在线流式、日语离线整句识别）。
 
 class ASRService {
     /// Backwards-compat 别名 — 内部代码继续用 `Backend` 简短名,
@@ -20,7 +18,7 @@ class ASRService {
 
     /// 固定 backend (测试 / CLI harness 用); nil = 动态跟随 `Backend.current`。
     private let backendOverride: Backend?
-    /// 生效 backend。动态很关键: `Backend.current` 依赖当前语言 (日语 → whisperKitBase),
+    /// 生效 backend。动态很关键: `Backend.current` 依赖当前语言 (日语 → sherpaOfflineJA),
     /// 用户运行时切语言后, 长生命周期实例 (ContentView.holdToTalkASR / LiveModeEngine.asr) 必须跟着变。
     private var backend: Backend { backendOverride ?? Backend.current }
     /// 当前已加载状态对应的 backend; 与 `backend` 不一致 (切语言) 时先 unload 再按新 backend 重载。
@@ -31,7 +29,6 @@ class ASRService {
     /// 避免「旧 backend 初始化完成后误把 loadedBackend 提交成旧值 / 留下装错 backend 的窗口」。
     private var initGeneration: UInt64 = 0
     private var initializationTask: Task<Void, Never>?
-    private var whisperKit: WhisperKit?
     private var fullTurnRecognizer: SherpaOnnxRecognizer?
     private var streamingRecognizer: SherpaOnnxRecognizer?
     /// 日语离线 ASR (ReazonSpeech)。不参与 online streaming (full/streamingRecognizer)。
@@ -72,13 +69,6 @@ class ASRService {
         let task = Task { [weak self] in
             guard let self else { return }
             switch target {
-            case .whisperKitBase:
-                // init 函数只**构建**, 不写 self。构建期间语言可能切换 (unload bump generation),
-                // 此时旧 task 仍会跑完 — 用 generation guard 拦在提交前, 旧 recognizer 不写回。
-                let kit = await self.initializeWhisperKit()
-                guard gen == self.initGeneration, target == self.backend else { return }
-                self.whisperKit = kit
-                self.isAvailable = (kit != nil)
             case .sherpaOnnx:
                 let r = self.initializeSherpaOnnx()
                 guard gen == self.initGeneration, target == self.backend else { return }
@@ -103,48 +93,6 @@ class ASRService {
         // 只有 target 仍是当前生效 backend 才标记 loaded — 语言若在 warmup 中切走,
         // 不把旧 backend 错置成 loaded (gen 未变但 backend 已变的情况)。
         if isAvailable, target == backend { loadedBackend = target }
-    }
-
-    /// 只构建并返回 WhisperKit (不写 self) — 提交由调用方在 generation guard 后统一做。
-    private func initializeWhisperKit() async -> WhisperKit? {
-        if let whisperKit { return whisperKit }
-
-        do {
-            // 模型路径解析: bundle 优先 (向后兼容打包方式), 然后 Documents/models/openai_whisper-base/
-            // (用户在配置页通过 LIVE 语音模型按钮下载到的位置).
-            // resolve 找不到 → 用户没下载, 不能 init, 让 transcribe 路径上的 UI 报错引导。
-            guard let modelFolder = LiveModelDefinition.resolve(for: LiveModelDefinition.whisperBase) else {
-                let expected = LiveModelDefinition.downloadedDirectory(for: LiveModelDefinition.whisperBase).path
-                print("[ASR] ❌ WhisperKit base model not found. Download via LIVE Voice Models in Configurations. Expected: \(expected)")
-                return nil
-            }
-            let start = CFAbsoluteTimeGetCurrent()
-            print("[ASR] Loading WhisperKit base from: \(modelFolder.path)")
-
-            // 启动时显式校验模型是不是 multilingual. argmax repo 同时托管
-            // openai_whisper-base (multilingual) 和 openai_whisper-base.en (English-only),
-            // 配错 prefix 就会拿到只会输出英文的版本. 读 generation_config.json 的
-            // is_multilingual 字段直接确认, 不靠路径名猜。
-            logModelVariant(modelFolder: modelFolder)
-
-            // download: true — argmax repo (Core ML 大文件, ~140MB) 已经由 LIVE 下载好了,
-            // tokenizer 文件 (~3MB, JSON 文本) 不在 argmax repo 里, WhisperKit 会自动从
-            // openai/whisper-base 拉. Core ML 文件已在本地, 不会重复下载。
-            let config = WhisperKitConfig(
-                modelFolder: modelFolder.path,
-                tokenizerFolder: modelFolder,
-                verbose: false,
-                load: true,
-                download: true
-            )
-            let kit = try await WhisperKit(config)
-            let loadMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
-            print("[ASR] ✅ Ready (WhisperKit openai_whisper-base, ~140 MB, \(String(format: "%.0f", loadMs))ms)")
-            return kit
-        } catch {
-            print("[ASR] ❌ WhisperKit base init failed: \(error)")
-            return nil
-        }
     }
 
     /// 只构建并返回 recognizer (不写 self) — 提交由调用方在 generation guard 后统一做。
@@ -294,59 +242,10 @@ class ASRService {
         await ensureInitialized()
 
         switch backend {
-        case .whisperKitBase:
-            return await transcribeWithWhisperKit(samples: samples, sampleRate: sampleRate)
         case .sherpaOnnx:
             return transcribeWithSherpa(samples: samples, sampleRate: sampleRate)
         case .sherpaOfflineJA:
             return transcribeWithSherpaOfflineJA(samples: samples, sampleRate: sampleRate)
-        }
-    }
-
-    private func transcribeWithWhisperKit(samples: [Float], sampleRate: Int) async -> String {
-        guard let whisperKit else {
-            print("[ASR] WhisperKit unavailable; returning empty transcript")
-            return ""
-        }
-
-        do {
-            let start = CFAbsoluteTimeGetCurrent()
-            let audio = sampleRate == 16000
-                ? samples
-                : resampleLinear(samples: samples, from: sampleRate, to: 16000)
-            print("[ASR] WhisperKit transcribe start: \(audio.count) samples @ 16000Hz (\(String(format: "%.2f", Double(audio.count) / 16000.0))s)")
-
-            // 按当前生效语言给 WhisperKit 语言提示, 不再纯自动检测。
-            // openai_whisper-base 是 multilingual 模型, 但短语音 (1~2s) 的自动语言
-            // 检测极不稳 — 实测日语会被误判成法语 (lang=fr, "Aller cadeau."), 转录全错。
-            // 这条 WhisperKit 路径目前只在日语 backend 上用 (中/英走 sherpa), 但按
-            // resolved 通用地给提示: ja→"ja" / zh→"zh" / en→"en"; 未知才回退自动检测。
-            // task=.transcribe 保证转录原语言 (不翻译成英文)。
-            let langHint: String? = {
-                switch LanguageService.shared.current.resolved {
-                case .ja:     return "ja"
-                case .zhHans: return "zh"
-                case .en:     return "en"
-                default:      return nil
-                }
-            }()
-            let options = DecodingOptions(
-                task: .transcribe,
-                language: langHint,
-                detectLanguage: langHint == nil
-            )
-            let results = try await whisperKit.transcribe(audioArray: audio, decodeOptions: options)
-            let transcript = results
-                .map(\.text)
-                .joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let detectedLang = results.first?.language ?? "?"
-            let asrMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
-            print("[ASR] WhisperKit transcribe done: results=\(results.count), lang=\(detectedLang), \(String(format: "%.0f", asrMs))ms, text=\"\(transcript)\"")
-            return transcript
-        } catch {
-            print("[ASR] ❌ WhisperKit transcription failed: \(error)")
-            return ""
         }
     }
 
@@ -397,14 +296,11 @@ class ASRService {
             unload()
         }
         switch target {
-        case .whisperKitBase:
-            guard whisperKit == nil else { return }
-            await initialize()
         case .sherpaOnnx:
             ensureSherpaInitialized()
             if isAvailable { loadedBackend = .sherpaOnnx }
         case .sherpaOfflineJA:
-            // 离线 recognizer 模型大 (~148MB int8 encoder), 走异步 initialize() task (跟 whisperKitBase 一样)。
+            // 离线 recognizer 模型大 (~148MB int8 encoder), 走异步 initialize() task。
             guard offlineRecognizer == nil else { return }
             await initialize()
         }
@@ -431,7 +327,7 @@ class ASRService {
 
     /// 喂入一段 chunk，返回当前 partial transcript。
     func appendStreaming(samples: [Float], sampleRate: Int = 16000) -> StreamingResult {
-        // 仅当生效 + 已加载 backend 都是 sherpa 才喂流式 — 否则 (切到日语 WhisperKit) 旧 recognizer 已失效。
+        // 仅当生效 + 已加载 backend 都是 sherpa 才喂流式 — 否则 (切到日语离线识别) 旧 recognizer 已失效。
         guard backend == .sherpaOnnx, loadedBackend == .sherpaOnnx,
               let recognizer = streamingRecognizer else { return .empty }
 
@@ -472,13 +368,12 @@ class ASRService {
     func unload() {
         // 即使没有已加载的 recognizer, 也可能有在途 warmup task 要取消 (语言切换打断时),
         // 所以不能用「无 recognizer 就早退」的 guard 跳过 cancel。
-        let hadState = whisperKit != nil || fullTurnRecognizer != nil
+        let hadState = fullTurnRecognizer != nil
             || streamingRecognizer != nil || offlineRecognizer != nil || initializationTask != nil
         initializationTask?.cancel()
         initializationTask = nil
         initializingBackend = nil
         initGeneration &+= 1   // 让在途 awaiter (initialize 里 await task.value 之后) 判定自己已过期
-        whisperKit = nil
         fullTurnRecognizer = nil
         streamingRecognizer = nil
         offlineRecognizer = nil
@@ -511,30 +406,6 @@ class ASRService {
         }
     }
 
-    /// 读 generation_config.json 的 is_multilingual + vocab_size 等字段, 启动时打印一行
-    /// 明确确认本地模型变体. 不会影响加载, 只读 metadata.
-    private func logModelVariant(modelFolder: URL) {
-        let configURL = modelFolder.appendingPathComponent("generation_config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            print("[ASR] ⚠️ Cannot read generation_config.json at \(configURL.path)")
-            return
-        }
-        let isMultilingual = json["is_multilingual"] as? Bool
-        let langCount = (json["lang_to_id"] as? [String: Any])?.count
-        let suppressCount = (json["suppress_tokens"] as? [Int])?.count ?? -1
-        let multilingualLabel: String = {
-            switch isMultilingual {
-            case true: return "✅ multilingual"
-            case false: return "❌ English-only"
-            case nil: return "⚠️ unspecified"
-            }
-        }()
-        print("[ASR] Model variant check: \(multilingualLabel)" +
-              (langCount.map { ", \($0) languages" } ?? "") +
-              ", suppress_tokens=\(suppressCount)")
-    }
-
     private func resampleLinear(samples: [Float], from sourceRate: Int, to targetRate: Int) -> [Float] {
         guard !samples.isEmpty, sourceRate > 0, targetRate > 0, sourceRate != targetRate else {
             return samples
@@ -548,34 +419,6 @@ class ASRService {
             let upper = min(lower + 1, samples.count - 1)
             let fraction = Float(sourcePosition - Double(lower))
             return samples[lower] * (1 - fraction) + samples[upper] * fraction
-        }
-    }
-
-    private func bundledWhisperKitBaseFolder() -> URL? {
-        guard let resourceURL = Bundle.main.resourceURL else { return nil }
-        let candidates = [
-            resourceURL.appendingPathComponent("openai_whisper-base", isDirectory: true),
-            resourceURL
-                .appendingPathComponent("Models", isDirectory: true)
-                .appendingPathComponent("openai_whisper-base", isDirectory: true)
-        ]
-
-        return candidates.first { url in
-            FileManager.default.fileExists(
-                atPath: url.appendingPathComponent("AudioEncoder.mlmodelc", isDirectory: true).path
-            )
-            && FileManager.default.fileExists(
-                atPath: url.appendingPathComponent("TextDecoder.mlmodelc", isDirectory: true).path
-            )
-            && FileManager.default.fileExists(
-                atPath: url.appendingPathComponent("MelSpectrogram.mlmodelc", isDirectory: true).path
-            )
-            && FileManager.default.fileExists(
-                atPath: url.appendingPathComponent("config.json").path
-            )
-            && FileManager.default.fileExists(
-                atPath: url.appendingPathComponent("tokenizer.json").path
-            )
         }
     }
 }

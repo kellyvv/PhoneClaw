@@ -1,6 +1,8 @@
 import CoreImage
 import Foundation
 import Observation
+import PhoneClawCore
+import PhoneClawRemoteProtocol
 #if canImport(UIKit)
 import UIKit
 // 跨平台 image 类型别名 —— iOS 真编 UIKit 路径, macOS CLI 自动走 CIImage.

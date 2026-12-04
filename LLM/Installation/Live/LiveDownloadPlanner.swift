@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 struct LiveAssetDownloadPlan: Sendable {
     let liveAsset: LiveModelAsset

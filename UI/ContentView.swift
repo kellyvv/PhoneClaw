@@ -1,3 +1,6 @@
+import PhoneClawActivityContract
+import PhoneClawCore
+import PhoneClawRemoteProtocol
 import SwiftUI
 #if canImport(AVFoundation)
 import AVFoundation
@@ -113,8 +116,7 @@ struct ContentView: View {
     @State private var transientTopNotice: TopStatusHint?
     @State private var topNoticeDismissTask: Task<Void, Never>?
     /// ASR warmup 任务进行中. 用来在 mic 按钮 / 按住说话按钮上显示 loading 反馈,
-    /// 因为 WhisperKit 首次冷启动 ~15s (Core ML 编译 + tokenizer 自动下载),
-    /// 没视觉提示用户会以为没在加载。
+    /// 避免离线识别模型冷启动初始化期间用户误以为没有在加载。
     @State private var asrIsWarming = false
     /// 触觉反馈 generator. 用 @State 持久持有, 不能用局部变量 — 局部变量在
     /// impactOccurred() 还没真正派发到 haptic engine 之前就 deinit, 震动不触发。
@@ -1578,8 +1580,7 @@ struct ContentView: View {
             isVoiceInputMode = true
         }
         // 进入语音模式立即预热 ASR. 加载期间 asrIsWarming = true 让按住说话
-        // 按钮灰显 + 禁用点击, 加载完恢复正常. WhisperKit 首次冷启动 ~6-15s
-        // (Core ML 编译 + tokenizer 拉取), 没这反馈用户会以为按钮坏了。
+        // 按钮灰显 + 禁用点击, 加载完恢复正常, 避免冷启动初始化期间用户误以为按钮无响应。
         let alreadyLoaded = holdToTalkASR.isAvailable
         log("[UI] Mic button tapped → enter voice mode (ASR \(alreadyLoaded ? "already loaded" : "starting warmup"))")
         holdASRWarmupTask?.cancel()

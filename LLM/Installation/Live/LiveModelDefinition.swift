@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - LIVE Model Asset Definitions
 //
@@ -31,10 +32,9 @@ struct LiveModelAsset: Sendable {
     let repositoryID: String
     /// ModelScope repo id. nil means this asset is not mirrored to ModelScope yet.
     let modelScopeRepositoryID: String?
-    /// 如果 repo 是多模型仓 (e.g. argmaxinc/whisperkit-coreml 里同时有 tiny/base/small/large),
-    /// 或统一托管仓 (e.g. kellyxiaowei/LIVE 下每个资产有自己的目录), 用这个 prefix
+    /// 如果 repo 是统一托管仓 (e.g. kellyxiaowei/LIVE 下每个资产有自己的目录), 用这个 prefix
     /// 限定只下载 prefix 子目录, 本地存储时 prefix 自动剥掉.
-    /// 例: prefix="openai_whisper-base" → 只取 repo/openai_whisper-base/* 的文件,
+    /// 例: prefix="sherpa-asr-zh" → 只取 repo/sherpa-asr-zh/* 的文件,
     ///     存到 Documents/models/<directoryName>/* (没有重复 prefix).
     /// nil = 整个 repo 都下载, 路径直存。
     let repositoryPathPrefix: String?
@@ -105,8 +105,8 @@ enum LiveModelDefinition {
     )
 
     /// 日语离线 ASR — ReazonSpeech zipformer (35k 小时日语训练的 offline transducer)。
-    /// 替代旧的 WhisperKit fallback: 日语专精, 留在 sherpa 体系, 清单固定, 没有 WhisperKit
-    /// 启动时再从 openai/whisper-base 拉 tokenizer 的第二链路。
+    /// 日语专用 ASR (ReazonSpeech, 35k 小时日语语料训练, offline zipformer int8).
+    /// 留在 sherpa 体系, 清单固定 (无需额外 tokenizer 第二链路).
     /// 交互仍是「VAD 端点后整句识别」(非真流式 partial — sherpa 暂无日语 online streaming
     /// 模型, 见 ASRBackend)。manifest 只拉 int8 encoder + fp32 decoder + int8 joiner + tokens
     /// (~162MB), 排除 565MB 的 fp32 encoder / fp32 joiner / test_wavs。
@@ -420,54 +420,6 @@ enum LiveModelDefinition {
         ]
     )
 
-    /// WhisperKit base — 多语言 ASR 模型 (~140 MB Core ML 编译版, 74M 参数).
-    /// 比 tiny (39M 参数) 在中文/混合语种上识别率明显更高, 代价是下载/内存约 1.8x.
-    /// argmaxinc/whisperkit-coreml repo 里同时有 tiny / base / small / large-v3 等多个变体,
-    /// 用 repositoryPathPrefix 只取 openai_whisper-base/ 子目录, 本地落到
-    /// Documents/models/openai_whisper-base/。
-    ///
-    /// 注: argmax repo 只包含 Core ML 文件 + config, 没有 tokenizer.json (~3MB).
-    /// WhisperKit 启动时会自动从 openai/whisper-base 拉 tokenizer; 我们 LIVE
-    /// 下载只覆盖 Core ML 大文件, tokenizer 由 WhisperKit 自己处理。
-    static let whisperBase = LiveModelAsset(
-        id: "live-asr-whisper",
-        displayName: "Whisper Base (ASR)",
-        directoryName: "openai_whisper-base",
-        repositoryID: "argmaxinc/whisperkit-coreml",
-        repositoryPathPrefix: "openai_whisper-base",
-        requiredFiles: [
-            "AudioEncoder.mlmodelc",
-            "MelSpectrogram.mlmodelc",
-            "TextDecoder.mlmodelc",
-            "config.json"
-        ],
-        excludePatterns: [
-            ".gitattributes",
-            "README.md"
-        ],
-        // 直连清单 (跳过 tree API)。3 个 .mlmodelc 各 5 个标准 coremlc 文件 + config.json = 16。
-        // 这是 WhisperKit base ASR 的功能完整集 (generation_config.json 等额外文件非必需:
-        // logModelVariant 读不到只警告、不阻塞加载)。路径是 local 相对 (prefix openai_whisper-base 已剥)。
-        downloadManifest: [
-            "AudioEncoder.mlmodelc/analytics/coremldata.bin",
-            "AudioEncoder.mlmodelc/coremldata.bin",
-            "AudioEncoder.mlmodelc/metadata.json",
-            "AudioEncoder.mlmodelc/model.mil",
-            "AudioEncoder.mlmodelc/weights/weight.bin",
-            "MelSpectrogram.mlmodelc/analytics/coremldata.bin",
-            "MelSpectrogram.mlmodelc/coremldata.bin",
-            "MelSpectrogram.mlmodelc/metadata.json",
-            "MelSpectrogram.mlmodelc/model.mil",
-            "MelSpectrogram.mlmodelc/weights/weight.bin",
-            "TextDecoder.mlmodelc/analytics/coremldata.bin",
-            "TextDecoder.mlmodelc/coremldata.bin",
-            "TextDecoder.mlmodelc/metadata.json",
-            "TextDecoder.mlmodelc/model.mil",
-            "TextDecoder.mlmodelc/weights/weight.bin",
-            "config.json"
-        ]
-    )
-
     static var all: [LiveModelAsset] {
         // ASR 资产随 backend/语言变 (日语 → asrJA ReazonSpeech, 中/英 → sherpa zh/en, 见 activeASR);
         // TTS 同理 (中 keqing / 英 Piper / 日 Supertonic-3, 见 activeTTS)。
@@ -480,11 +432,9 @@ enum LiveModelDefinition {
 
     /// 当前激活的 ASR 资产 — 根据 backend 和系统语言决定。
     /// sherpaOnnx 后端下: 中文系统返回 zh-only sherpa, 英文返回 en sherpa。
-    /// whisperKitBase 后端不区分语言 (Whisper 自己支持 99 语)。
     static var activeASR: LiveModelAsset {
         switch ASRBackend.current {
         case .sherpaOfflineJA: return asrJA           // 日语: ReazonSpeech 离线
-        case .whisperKitBase: return whisperBase      // legacy 多语言 fallback (默认不再用)
         case .sherpaOnnx:
             return LanguageService.shared.current.isChinese ? asr : asrEN
         }
@@ -516,8 +466,6 @@ enum LiveModelDefinition {
         switch ASRBackend.current {
         case .sherpaOfflineJA:
             return 167  // 不会走到 (日语已在上面 early-return), 保留以满足 switch 穷尽。
-        case .whisperKitBase:
-            return 285  // Whisper base ~140MB + TTS ~136MB + VAD ~5MB (TTS 仍按中文 keqing 算)
         case .sherpaOnnx:
             if LanguageService.shared.current.isChinese {
                 return 301  // zh ASR ~160MB + TTS keqing ~136MB + VAD ~5MB

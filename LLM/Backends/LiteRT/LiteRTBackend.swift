@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import PhoneClawCore
 import PhoneClawEngine
 
 // MARK: - LiteRT Backend

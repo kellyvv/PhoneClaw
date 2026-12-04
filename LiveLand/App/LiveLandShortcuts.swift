@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PhoneClawActivityContract
 
 struct StartPhoneClawLiveModeIntent: AppIntent {
     static var title: LocalizedStringResource = "Start PhoneClaw LIVE Mode"

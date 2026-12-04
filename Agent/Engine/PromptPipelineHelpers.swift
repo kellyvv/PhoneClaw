@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PhoneClawCore
 
 private struct InferenceSamplingSnapshot {
     let topK: Int

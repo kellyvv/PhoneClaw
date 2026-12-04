@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import CoreImage
 import MTMDEngine
+import PhoneClawCore
 
 // MARK: - MiniCPM-V Backend
 //

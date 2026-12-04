@@ -1,5 +1,7 @@
 import Foundation
 import CoreImage
+import PhoneClawCore
+import PhoneClawRemoteProtocol
 
 #if canImport(FoundationModels)
 import FoundationModels
@@ -175,7 +177,7 @@ final class RemoteInferenceService: InferenceService {
     // MARK: - Generation
 
     func generate(prompt: String) -> AsyncThrowingStream<String, Error> {
-        streamChat(messages: Self.chatCompletionMessages(
+        streamChat(messages: Self.gatewayChatMessages(
             from: prompt,
             maxInputTokens: maxInputTokensForCurrentRequest()
         ))
@@ -185,7 +187,7 @@ final class RemoteInferenceService: InferenceService {
         if !images.isEmpty {
             PCLog.debug("[Remote] generateRaw: \(images.count) image(s) ignored (P0 text-only)")
         }
-        return streamChat(messages: Self.chatCompletionMessages(
+        return streamChat(messages: Self.gatewayChatMessages(
             from: text,
             maxInputTokens: maxInputTokensForCurrentRequest()
         ))
@@ -202,10 +204,11 @@ final class RemoteInferenceService: InferenceService {
             PCLog.debug("[Remote] generateMultimodal: \(images.count) img / \(audios.count) audio ignored (P0 text-only)")
         }
         let profile = PromptRuntimeProfile(instructions: systemPrompt, prompt: prompt)
-        return streamChat(messages: profile
+        let messages = profile
             .applyingTokenBudget(maxInputTokens: maxInputTokensForCurrentRequest())
             .chatCompletionMessages()
-            .map(\.dictionary))
+            .map { GatewayChatMessage(role: $0.role, content: $0.content) }
+        return streamChat(messages: messages)
     }
 
     func generateLive(
@@ -219,7 +222,7 @@ final class RemoteInferenceService: InferenceService {
 
     // MARK: - Streaming Core
 
-    private func streamChat(messages: [[String: String]]) -> AsyncThrowingStream<String, Error> {
+    private func streamChat(messages: [GatewayChatMessage]) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task { @MainActor [weak self] in
                 guard let self else { continuation.finish(); return }
@@ -241,15 +244,16 @@ final class RemoteInferenceService: InferenceService {
                     if let token = self.authToken {
                         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     }
-                    let body: [String: Any] = [
-                        "model": self.remoteModelName,
-                        "messages": messages,
-                        "stream": true,
-                        "temperature": Double(self.samplingTemperature),
-                        "top_p": Double(self.samplingTopP),
-                        "max_tokens": self.maxOutputTokens,
-                    ]
-                    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                    let body = GatewayChatCompletionRequest(
+                        model: self.remoteModelName,
+                        messages: messages,
+                        stream: true,
+                        streamOptions: nil,
+                        temperature: Double(self.samplingTemperature),
+                        topP: Double(self.samplingTopP),
+                        maxTokens: self.maxOutputTokens
+                    )
+                    req.httpBody = try JSONEncoder().encode(body)
 
                     let (bytes, response) = try await self.session.bytes(for: req)
                     guard let http = response as? HTTPURLResponse else {
@@ -260,6 +264,7 @@ final class RemoteInferenceService: InferenceService {
                     }
 
                     // SSE：每行 "data: {json}"，[DONE] 收尾。只取 choices[0].delta.content。
+                    let decoder = JSONDecoder()
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
                         guard line.hasPrefix("data:") else { continue }
@@ -267,10 +272,8 @@ final class RemoteInferenceService: InferenceService {
                         if payload.isEmpty { continue }
                         if payload == "[DONE]" { break }
                         guard let data = payload.data(using: .utf8),
-                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              let choices = json["choices"] as? [[String: Any]],
-                              let delta = choices.first?["delta"] as? [String: Any],
-                              let content = delta["content"] as? String,
+                              let chunk = try? decoder.decode(GatewayChatCompletionChunk.self, from: data),
+                              let content = chunk.choices?.first?.delta.content,
                               !content.isEmpty else { continue }
                         if ttftMs == nil { ttftMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000 }
                         chunkCount += 1
@@ -327,7 +330,7 @@ final class RemoteInferenceService: InferenceService {
         req.timeoutInterval = 300
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let authToken { req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization") }
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["model": cleanModel])
+        req.httpBody = try JSONEncoder().encode(GatewayModelPrepareRequest(model: cleanModel))
 
         do {
             let (data, response) = try await session.data(for: req)
@@ -356,7 +359,10 @@ final class RemoteInferenceService: InferenceService {
     }
 
     private static func prepareStatus(from data: Data) -> String? {
-        (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["status"] as? String
+        if let decoded = try? JSONDecoder().decode(GatewayModelPrepareResponse.self, from: data) {
+            return decoded.status
+        }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["status"] as? String
     }
 
     // MARK: - Prompt profile → OpenAI messages
@@ -366,6 +372,17 @@ final class RemoteInferenceService: InferenceService {
     // gateway boundary; PhoneClaw's text tool protocol still drives execution.
     private func maxInputTokensForCurrentRequest() -> Int {
         max(512, Self.defaultRemoteContextBudgetTokens - max(256, maxOutputTokens))
+    }
+
+    private static func gatewayChatMessages(
+        from prompt: String,
+        maxInputTokens: Int? = nil
+    ) -> [GatewayChatMessage] {
+        chatCompletionMessages(from: prompt, maxInputTokens: maxInputTokens)
+            .compactMap { dict in
+                guard let role = dict["role"], let content = dict["content"] else { return nil }
+                return GatewayChatMessage(role: role, content: content)
+            }
     }
 
     static func chatCompletionMessages(
@@ -466,16 +483,21 @@ struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor {
             urlRequest.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
         }
 
-        let messages = Self.chatCompletionMessages(from: request.transcript)
-        let body: [String: Any] = [
-            "model": model.modelName,
-            "messages": messages,
-            "stream": true,
-            "stream_options": ["include_usage": true],
-            "temperature": request.generationOptions.temperature ?? 1.0,
-            "max_tokens": request.generationOptions.maximumResponseTokens ?? 1024
-        ]
-        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let rawMessages = Self.chatCompletionMessages(from: request.transcript)
+        let messages = rawMessages.compactMap { dict -> GatewayChatMessage? in
+            guard let role = dict["role"], let content = dict["content"] else { return nil }
+            return GatewayChatMessage(role: role, content: content)
+        }
+        let body = GatewayChatCompletionRequest(
+            model: model.modelName,
+            messages: messages,
+            stream: true,
+            streamOptions: GatewayStreamOptions(includeUsage: true),
+            temperature: request.generationOptions.temperature ?? 1.0,
+            topP: nil,
+            maxTokens: request.generationOptions.maximumResponseTokens ?? 1024
+        )
+        urlRequest.httpBody = try JSONEncoder().encode(body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -483,33 +505,32 @@ struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor {
             throw ChatCompletionsLanguageModelError.httpStatus(code)
         }
 
+        let decoder = JSONDecoder()
         for try await line in bytes.lines {
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if payload.isEmpty { continue }
             if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                  let chunk = try? decoder.decode(GatewayChatCompletionChunk.self, from: data) else {
                 continue
             }
 
-            if let usage = json["usage"] as? [String: Any] {
+            if let usage = chunk.usage {
                 await channel.send(.response(action: .updateUsage(
                     input: .init(
-                        totalTokenCount: usage["prompt_tokens"] as? Int ?? 0,
+                        totalTokenCount: usage.promptTokens,
                         cachedTokenCount: 0
                     ),
                     output: .init(
-                        totalTokenCount: usage["completion_tokens"] as? Int ?? 0,
+                        totalTokenCount: usage.completionTokens,
                         reasoningTokenCount: 0
                     )
                 )))
                 continue
             }
 
-            guard let choices = json["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any],
-                  let content = delta["content"] as? String,
+            guard let content = chunk.choices?.first?.delta.content,
                   !content.isEmpty else {
                 continue
             }

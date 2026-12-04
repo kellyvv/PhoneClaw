@@ -1,4 +1,5 @@
 import XCTest
+import PhoneClawRemoteProtocol
 @testable import PhoneClawGateway
 
 final class PairOriginPolicyTests: XCTestCase {
@@ -31,5 +32,23 @@ final class PairOriginPolicyTests: XCTestCase {
         XCTAssertEqual(req.headers["origin"], "https://evil.example")
         XCTAssertEqual(req.headers["referer"], "https://evil.example/pair")
         XCTAssertFalse(PairOriginPolicy.allows(origin: req.headers["origin"], referer: req.headers["referer"]))
+    }
+
+    func testPairedDeviceEncodingOmitsTokenAndUsesStableKeychainServiceNames() throws {
+        let device = PairedDevice(
+            id: "device-123",
+            name: "iPhone",
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            lastSeenAt: Date(timeIntervalSince1970: 1_700_000_100),
+            token: "secret-gateway-token"
+        )
+        let data = try JSONEncoder().encode(device)
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertFalse(json.contains("secret-gateway-token"))
+        XCTAssertFalse(json.contains("\"token\""))
+
+        XCTAssertEqual(KeychainServiceNames.remoteBindings, "ai.phoneclaw.remote.bindings")
+        XCTAssertEqual(KeychainServiceNames.gatewayPairedDevices, "ai.phoneclaw.gateway.pairedDevices")
+        XCTAssertEqual(KeychainServiceNames.gatewayProviders, "ai.phoneclaw.gateway.providers")
     }
 }

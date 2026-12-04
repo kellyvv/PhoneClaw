@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 enum DialogueAct: String {
     case newTask = "new_task"

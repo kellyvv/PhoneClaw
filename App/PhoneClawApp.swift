@@ -1,3 +1,4 @@
+import PhoneClawCore
 import SwiftUI
 import UIKit
 
@@ -26,6 +27,9 @@ struct PhoneClawApp: App {
         // created in this process. See Docs/RUNTIME_ARCHITECTURE_PLAN.md §VI.
         LiteRTBootstrap.bootstrap()
         LiveLandBackgroundContinuation.shared.register()
+        BackgroundDownloadSession.setLogHandler { message in
+            PCLog.debug(message)
+        }
 
         #if DEBUG
         AudioBypassTest.runIfRequested()

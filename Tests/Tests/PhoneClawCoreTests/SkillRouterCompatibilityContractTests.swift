@@ -1,3 +1,6 @@
+import PhoneClawActivityContract
+import PhoneClawCore
+import PhoneClawRemoteProtocol
 import XCTest
 
 final class SkillRouterCompatibilityContractTests: XCTestCase {
@@ -52,7 +55,10 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
     }
 
     func testProductionSourcesDoNotImportIOS27OnlyFrameworksWithoutGuards() throws {
-        let productionDirectories = ["Agent", "LLM", "Shared", "Skills", "Tools", "UI", "Live", "LiveLand", "App"]
+        let productionDirectories = [
+            "Agent", "LLM", "Shared", "Skills", "Tools", "UI", "Live", "LiveLand", "App",
+            "LocalPackages/PhoneClawShared/Sources"
+        ]
         let forbiddenImports = ["import FoundationModels", "import CoreAI"]
         let fileManager = FileManager.default
 
@@ -88,25 +94,82 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
     }
 
     func testRemoteGatewaySecretsStayOutOfUserDefaultsAndPairingChecksOrigin() throws {
+        // 1. 真实行为校验：Keychain 服务名常量、PairedDevice 编解码不含 token、PairOriginPolicy 规则
+        XCTAssertEqual(KeychainServiceNames.remoteBindings, "ai.phoneclaw.remote.bindings")
+        XCTAssertEqual(KeychainServiceNames.gatewayPairedDevices, "ai.phoneclaw.gateway.pairedDevices")
+        XCTAssertEqual(KeychainServiceNames.gatewayProviders, "ai.phoneclaw.gateway.providers")
+        XCTAssertEqual(BindingStore.defaultsKey, "PhoneClaw.remote.bindings")
+
+        let device = PairedDevice(
+            id: "device-test-1",
+            name: "Test iPhone",
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            lastSeenAt: Date(timeIntervalSince1970: 1_700_000_120),
+            token: "super-secret-token"
+        )
+        let encodedDevice = try JSONEncoder().encode(device)
+        let deviceObject = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedDevice) as? [String: Any])
+        XCTAssertNil(deviceObject["token"])
+        XCTAssertEqual(deviceObject["id"] as? String, "device-test-1")
+        let decodedDevice = try JSONDecoder().decode(PairedDevice.self, from: encodedDevice)
+        XCTAssertEqual(decodedDevice.token, "")
+
+        // 使用独立 UserDefaults 测试替身验证空/待握手密钥绝不触发或保留明文秘密
+        let suiteName = "ai.phoneclaw.tests.remote.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let legacyBinding = MacBinding(
+            macID: "mac-test-1",
+            name: "Studio Mac",
+            secret: "(pending-handshake)",
+            boundAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endpoint: "http://127.0.0.1:18080"
+        )
+        isolatedDefaults.set(try JSONEncoder().encode([legacyBinding]), forKey: BindingStore.defaultsKey)
+        let store = BindingStore(defaults: isolatedDefaults)
+        let loaded = store.all()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded.first?.secret, "(pending-handshake)")
+        if let persistedData = isolatedDefaults.data(forKey: BindingStore.defaultsKey),
+           let persistedJSON = String(data: persistedData, encoding: .utf8) {
+            XCTAssertFalse(persistedJSON.contains("(pending-handshake)"))
+        }
+
+        // PairOriginPolicy 来源校验规则
+        XCTAssertTrue(PairOriginPolicy.allows(origin: nil, referer: nil))
+        XCTAssertTrue(PairOriginPolicy.allows(origin: "", referer: ""))
+        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://localhost:5173", referer: nil))
+        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://127.0.0.1:8080", referer: "http://[::1]:8080/pair"))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "https://evil.example", referer: nil))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: nil, referer: "https://evil.example/pair"))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "not a url", referer: nil))
+
+        // 2. 源码契约检查（指向迁入共享包与网关后的真实路径）
         let binding = try source("LLM/Backends/Remote/LANBinding.swift")
-        let gateway = try source("LLM/Backends/Remote/MacGateway.swift")
+        let remoteBindingStore = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawRemoteProtocol/RemoteBindingStore.swift")
+        let keychainStore = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawRemoteProtocol/KeychainCredentialStore.swift")
+        let gatewayProtocol = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawRemoteProtocol/GatewayProtocol.swift")
+        let gateway = try source("MacGateway/Sources/PhoneClawGateway/MacGateway.swift")
 
-        XCTAssertTrue(binding.contains("RemoteBindingCredentialStore.saveBindingSecret"))
-        XCTAssertTrue(binding.contains("RemoteBindingCredentialStore.loadBindingSecret"))
-        XCTAssertTrue(binding.contains("copy.secret = \"\""))
-        XCTAssertTrue(binding.contains("RemoteBindingCredentialStore.deleteBindingSecret"))
+        XCTAssertFalse(binding.contains("RemoteBindingCredentialStore"))
+        XCTAssertTrue(remoteBindingStore.contains("KeychainCredentialStore.save"))
+        XCTAssertTrue(remoteBindingStore.contains("KeychainCredentialStore.load"))
+        XCTAssertTrue(remoteBindingStore.contains("copy.secret = \"\""))
+        XCTAssertTrue(remoteBindingStore.contains("KeychainCredentialStore.delete"))
 
-        XCTAssertTrue(gateway.contains("import Security"))
+        XCTAssertTrue(keychainStore.contains("import Security"))
+        XCTAssertTrue(keychainStore.contains("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"))
         XCTAssertTrue(gateway.contains("GatewayCredentialStore.savePairedDeviceToken"))
         XCTAssertTrue(gateway.contains("GatewayCredentialStore.loadPairedDeviceToken"))
         XCTAssertTrue(gateway.contains("GatewayCredentialStore.randomToken()"))
         XCTAssertTrue(gateway.contains("Failed to persist pairing token"))
-        XCTAssertTrue(gateway.contains("case id, name, pairedAt, lastSeenAt"))
-        XCTAssertFalse(gateway.contains("case id, name, pairedAt, lastSeenAt, token"))
+        XCTAssertTrue(gatewayProtocol.contains("case id, name, pairedAt, lastSeenAt"))
+        XCTAssertFalse(gatewayProtocol.contains("case id, name, pairedAt, lastSeenAt, token"))
 
         XCTAssertTrue(gateway.contains("isAllowedPairOrigin(req)"))
         XCTAssertTrue(gateway.contains("Pairing origin denied"))
-        XCTAssertTrue(gateway.contains("host == \"localhost\" || host == \"127.0.0.1\" || host == \"::1\""))
+        XCTAssertTrue(gatewayProtocol.contains("host == \"localhost\" || host == \"127.0.0.1\" || host == \"::1\""))
     }
 
     func testStuckGenerationRecoveryCancelsActiveBackendBeforeRecovering() throws {
@@ -219,7 +282,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
     }
 
     func testBackgroundDownloadsCanRehydrateColdCompletedTasks() throws {
-        let downloader = try source("LLM/Installation/Download/ResumableAssetDownloader.swift")
+        let downloader = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawCore/Download/ResumableAssetDownloader.swift")
 
         XCTAssertTrue(downloader.contains("BackgroundDownloadTaskContext"))
         XCTAssertTrue(downloader.contains("task.taskDescription = context.taskDescription"))
@@ -478,7 +541,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
     }
 
     func testStructuredTranscriptBudgetingFeedsRuntimeObservability() throws {
-        let estimator = try source("LLM/Core/PromptTokenEstimator.swift")
+        let estimator = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawCore/PromptTokenEstimator.swift")
         let llmTypes = try source("LLM/Core/LLMTypes.swift")
         let memoryPolicy = try source("Agent/Engine/ConversationMemoryPolicy.swift")
         let observation = try source("Agent/Engine/PromptObservation.swift")
@@ -529,7 +592,17 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertTrue(remote.contains("LanguageModelCapabilities(capabilities: [])"))
         XCTAssertTrue(remote.contains("streamingInto channel: LanguageModelExecutorGenerationChannel"))
         XCTAssertTrue(remote.contains("chatCompletionMessages(from: request.transcript)"))
-        XCTAssertTrue(remote.contains("\"stream_options\": [\"include_usage\": true]"))
+        XCTAssertTrue(remote.contains("GatewayStreamOptions(includeUsage: true)"))
+        let chatReq = GatewayChatCompletionRequest(
+            model: "test-model",
+            messages: [GatewayChatMessage(role: "user", content: "hello")],
+            stream: true,
+            streamOptions: GatewayStreamOptions(includeUsage: true)
+        )
+        let chatReqData = try JSONEncoder().encode(chatReq)
+        let chatReqDict = try XCTUnwrap(JSONSerialization.jsonObject(with: chatReqData) as? [String: Any])
+        let streamOptions = try XCTUnwrap(chatReqDict["stream_options"] as? [String: Any])
+        XCTAssertEqual(streamOptions["include_usage"] as? Bool, true)
         XCTAssertTrue(remote.contains("RuntimeToolCall("))
         XCTAssertTrue(remote.contains(".textProtocolEnvelope"))
         XCTAssertFalse(remote.contains(".toolCallingMode(.allowed)"))
@@ -739,7 +812,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         let contentView = try source("UI/ContentView.swift")
         let liveModeUI = try source("Live/UI/LiveModeUI.swift")
         let liveModeEngine = try liveModeEngineSource()
-        let attributes = try source("LiveLand/Activity/LiveLandActivityAttributes.swift")
+        let attributes = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawActivityContract/LiveLandActivityAttributes.swift")
         let bridge = try source("LiveLand/Activity/LiveLandActivityBridge.swift")
         let audioIO = try source("LiveLand/Audio/LiveLandAudioIO.swift")
         let asrService = try source("Shared/Audio/ASRService.swift")
@@ -1001,7 +1074,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
     }
 
     func testLiveLandLaunchRoutingSeparatesLiveLandFromLiveMode() throws {
-        let route = try source("LiveLand/App/LiveLaunchRouting.swift")
+        let route = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawActivityContract/LiveLaunchRouting.swift")
         let contentView = try source("UI/ContentView.swift")
 
         XCTAssertTrue(route.contains("case liveLand"))
@@ -1058,7 +1131,8 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         let widget = try liveLandWidgetSource()
         let infoPlist = try source("LiveLand/Widget/Info.plist")
 
-        XCTAssertTrue(widget.contains("let phoneClawLiveLandLaunchURL = URL(string: \"phoneclaw://liveland\")!"))
+        XCTAssertTrue(widget.contains("let phoneClawLiveLandLaunchURL = LiveLaunchRoute.liveLandURL"))
+        XCTAssertEqual(LiveLaunchRoute.liveLandURL.absoluteString, "phoneclaw://liveland")
         XCTAssertFalse(widget.contains("phoneClawLiveModeLaunchURL"))
         XCTAssertTrue(widget.contains("PhoneClawLiveLandLauncherWidget()"))
         XCTAssertTrue(widget.contains("kind: \"PhoneClawLiveLandLauncherWidget\""))
@@ -1134,7 +1208,7 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
 
     func testLiveDynamicIslandSeparatesVoiceAndThinkingGlyphs() throws {
         let widget = try liveLandWidgetSource()
-        let liveLandAttributes = try source("LiveLand/Activity/LiveLandActivityAttributes.swift")
+        let liveLandAttributes = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawActivityContract/LiveLandActivityAttributes.swift")
         let liveLandBridge = try source("LiveLand/Activity/LiveLandActivityBridge.swift")
 
         XCTAssertTrue(widget.contains("private enum LiveIslandStage"))

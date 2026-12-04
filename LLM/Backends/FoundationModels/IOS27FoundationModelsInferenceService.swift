@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import PhoneClawCore
 
 #if canImport(FoundationModels)
 import FoundationModels

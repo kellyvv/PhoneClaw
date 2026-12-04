@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawActivityContract
 
 #if canImport(ActivityKit)
 import ActivityKit

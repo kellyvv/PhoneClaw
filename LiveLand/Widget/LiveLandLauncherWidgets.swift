@@ -1,4 +1,5 @@
 import AppIntents
+import PhoneClawActivityContract
 import SwiftUI
 import UIKit
 import WidgetKit

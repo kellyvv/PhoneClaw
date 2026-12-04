@@ -1,14 +1,14 @@
 import SwiftUI
 import AppKit
 import Foundation
-import Security
+import PhoneClawRemoteProtocol
 
 // MARK: - PhoneClaw Gateway (C · macOS 客户端)
 //
 // 常驻 Mac 客户端:跑 MacGateway(Bonjour 广播 + 多 provider 路由 + /pair 审批鉴权),
 // 把本机 Ollama 等暴露给局域网内的 PhoneClaw 手机。
 // UI:主窗口(状态 · Providers · 已配对设备 · 配置 · 事件) + MenuBarExtra 快捷入口。
-// 网关核心 (MacGateway / GatewayProviders / LANService) 经 symlink 复用主工程同一份。
+// 网关核心 (MacGateway / GatewayProviders) 位于本包内，跨端协议与发现层复用 PhoneClawRemoteProtocol。
 
 @main
 struct PhoneClawGatewayApp: App {
@@ -433,52 +433,6 @@ struct RuntimeEvent: Identifiable {
     let message: String
 }
 
-enum GatewayKeychain {
-    private static let service = "ai.phoneclaw.gateway.providers"
-
-    static func loadAPIKey(providerID: UUID) -> String? {
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(baseQuery(providerID: providerID, returningData: true) as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    static func saveAPIKey(_ apiKey: String, providerID: UUID) -> Bool {
-        let clean = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return deleteAPIKey(providerID: providerID) }
-        let data = Data(clean.utf8)
-        let query = baseQuery(providerID: providerID, returningData: false)
-        let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if updateStatus == errSecSuccess { return true }
-        guard updateStatus == errSecItemNotFound else { return false }
-
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-    }
-
-    @discardableResult
-    static func deleteAPIKey(providerID: UUID) -> Bool {
-        let status = SecItemDelete(baseQuery(providerID: providerID, returningData: false) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
-    private static func baseQuery(providerID: UUID, returningData: Bool) -> [String: Any] {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: providerID.uuidString
-        ]
-        if returningData {
-            query[kSecReturnData as String] = true
-            query[kSecMatchLimit as String] = kSecMatchLimitOne
-        }
-        return query
-    }
-}
-
 // MARK: - Model
 
 @MainActor
@@ -701,7 +655,10 @@ final class GatewayModel {
     func removeProvider(id: UUID) {
         providerConfigs.removeAll { $0.uuid == id }
         providerTestResults.removeValue(forKey: id)
-        GatewayKeychain.deleteAPIKey(providerID: id)
+        KeychainCredentialStore.delete(
+            service: KeychainServiceNames.gatewayProviders,
+            account: id.uuidString
+        )
     }
 
     func applyProviderKind(_ kind: ProviderKind, to id: UUID) {
@@ -717,11 +674,17 @@ final class GatewayModel {
         providerConfigs[index].modelsText = kind.defaultModelsText
         if !kind.commonlyUsesAPIKey {
             providerConfigs[index].apiKey = ""
-            GatewayKeychain.deleteAPIKey(providerID: id)
+            KeychainCredentialStore.delete(
+                service: KeychainServiceNames.gatewayProviders,
+                account: id.uuidString
+            )
         }
         if kind == .echo {
             providerConfigs[index].apiKey = ""
-            GatewayKeychain.deleteAPIKey(providerID: id)
+            KeychainCredentialStore.delete(
+                service: KeychainServiceNames.gatewayProviders,
+                account: id.uuidString
+            )
         }
     }
 
@@ -881,10 +844,18 @@ final class GatewayModel {
            var list = try? JSONDecoder().decode([ProviderConfig].self, from: data),
            !list.isEmpty {
             for index in list.indices {
-                if let key = GatewayKeychain.loadAPIKey(providerID: list[index].uuid), !key.isEmpty {
+                let account = list[index].uuid.uuidString
+                if let key = KeychainCredentialStore.load(
+                    service: KeychainServiceNames.gatewayProviders,
+                    account: account
+                ), !key.isEmpty {
                     list[index].apiKey = key
                 } else if !list[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    GatewayKeychain.saveAPIKey(list[index].apiKey, providerID: list[index].uuid)
+                    KeychainCredentialStore.save(
+                        list[index].apiKey,
+                        service: KeychainServiceNames.gatewayProviders,
+                        account: account
+                    )
                 }
             }
             return normalizedRuntimeConfigs(from: list)
@@ -896,10 +867,18 @@ final class GatewayModel {
         var persisted = normalizedRuntimeConfigs(from: list)
         for index in persisted.indices {
             let key = persisted[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let account = persisted[index].uuid.uuidString
             if key.isEmpty {
-                GatewayKeychain.deleteAPIKey(providerID: persisted[index].uuid)
+                KeychainCredentialStore.delete(
+                    service: KeychainServiceNames.gatewayProviders,
+                    account: account
+                )
             } else {
-                GatewayKeychain.saveAPIKey(key, providerID: persisted[index].uuid)
+                KeychainCredentialStore.save(
+                    key,
+                    service: KeychainServiceNames.gatewayProviders,
+                    account: account
+                )
             }
             persisted[index].apiKey = ""
         }
