@@ -184,6 +184,15 @@ public final class GenerationRecoveryCoordinator {
     public private(set) var sessionState: RuntimeSessionState = .idle
     public private(set) var currentTransaction: GenerationTransaction?
 
+    /// 可选的前置条件钩子，用于宿主注入额外运行约束（例如后台 GPU 豁免校验）。
+    public var canBeginGeneration: (() -> Bool)?
+
+    /// 状态迁移前置通知，供宿主执行状态机合法性校验或故障告警。
+    public var onStateWillTransition: ((_ from: RuntimeSessionState, _ to: RuntimeSessionState) -> Void)?
+
+    /// 状态或当前事务发生变化时同步通知宿主更新可观察镜像属性。
+    public var onStateDidChange: ((_ state: RuntimeSessionState, _ transaction: GenerationTransaction?) -> Void)?
+
     private let backend: any GenerationBackendControlling
     private let terminationTimeout: TimeInterval
     private var lastKnownBackend: String = "cpu"
@@ -198,7 +207,26 @@ public final class GenerationRecoveryCoordinator {
 
     public func setReady(modelID: String, backend backendName: String = "cpu") {
         lastKnownBackend = backendName
-        sessionState = .ready(modelID: modelID, backend: backendName)
+        setSessionState(.ready(modelID: modelID, backend: backendName))
+    }
+
+    /// 供宿主在 load / switchBackend / recover 等编排流转中同步更新权威运行时状态。
+    public func transitionSessionState(
+        to newState: RuntimeSessionState,
+        lastKnownBackend updatedBackend: String? = nil
+    ) {
+        if let updatedBackend {
+            lastKnownBackend = updatedBackend
+        }
+        setSessionState(newState)
+    }
+
+    /// 非安全退化的强制开启事务入口，仅在调用方已校验前置条件后使用。
+    public func beginGeneration(modelID: String) -> GenerationTransaction {
+        let txn = GenerationTransaction(modelID: modelID)
+        currentTransaction = txn
+        setSessionState(.generating(modelID: modelID, txnID: txn.id))
+        return txn
     }
 
     public func beginGenerationIfPossible() -> GenerationTransaction? {
@@ -208,10 +236,26 @@ public final class GenerationRecoveryCoordinator {
         if let currentTransaction, !currentTransaction.isTerminal {
             return nil
         }
+        if let canBeginGeneration, !canBeginGeneration() {
+            return nil
+        }
         let txn = GenerationTransaction(modelID: modelID)
         currentTransaction = txn
-        sessionState = .generating(modelID: modelID, txnID: txn.id)
+        setSessionState(.generating(modelID: modelID, txnID: txn.id))
         return txn
+    }
+
+    /// 当前事务已终止后由生成状态安全回归就绪状态。
+    @discardableResult
+    public func completeGeneration() -> Bool {
+        guard let txn = currentTransaction, txn.isTerminal else {
+            return false
+        }
+        guard case .generating(let modelID, _) = sessionState else {
+            return false
+        }
+        setSessionState(.ready(modelID: modelID, backend: lastKnownBackend))
+        return true
     }
 
     public func recoverStuckGenerationIfBackendIdle(
@@ -270,7 +314,7 @@ public final class GenerationRecoveryCoordinator {
             await backend.resetKVSession()
         }
         if case .generating(let modelID, _) = sessionState {
-            sessionState = .ready(modelID: modelID, backend: lastKnownBackend)
+            setSessionState(.ready(modelID: modelID, backend: lastKnownBackend))
         }
         return txn
     }
@@ -338,7 +382,7 @@ public final class GenerationRecoveryCoordinator {
         }
 
         if case .generating(let modelID, _) = sessionState {
-            sessionState = .ready(modelID: modelID, backend: lastKnownBackend)
+            setSessionState(.ready(modelID: modelID, backend: lastKnownBackend))
         }
         return .completed
     }
@@ -358,11 +402,18 @@ public final class GenerationRecoveryCoordinator {
         }
 
         if let modelID = sessionState.activeModelID {
-            sessionState = .unloading(modelID: modelID)
+            setSessionState(.unloading(modelID: modelID))
         }
         await backend.unloadAsync()
-        sessionState = .idle
+        setSessionState(.idle)
         return .unloaded
+    }
+
+    private func setSessionState(_ newState: RuntimeSessionState) {
+        let oldState = sessionState
+        onStateWillTransition?(oldState, newState)
+        sessionState = newState
+        onStateDidChange?(newState, currentTransaction)
     }
 
     private func waitOneMoreWindowIfStillPrefilling(
@@ -382,9 +433,10 @@ public final class GenerationRecoveryCoordinator {
         )
         if currentTransaction?.id == txn.id {
             currentTransaction = nil
+            onStateDidChange?(sessionState, nil)
         }
         if case .generating = sessionState {
-            sessionState = .failed(runtimeError)
+            setSessionState(.failed(runtimeError))
         }
         await backend.abandonActiveRuntime(reason: message)
     }

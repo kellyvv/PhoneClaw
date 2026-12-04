@@ -1,0 +1,280 @@
+import XCTest
+@testable import PhoneClawCore
+
+final class GuardedSkillRouterAdversarialTests: XCTestCase {
+
+    // MARK: - 已通过基线守卫的典型混合指代与边界标点（必须放行第 4 层与上下文分类）
+
+    func testMixedLanguageHybridReferencesAndPunctuationNeverBypassIntentOrContextProbes() {
+        let prompts = [
+            "帮我check下schedule",
+            "remember this to notes",
+            "请继续帮我查下刚刚提到的联系人电话",
+            "把上面那段翻译成日文",
+            "さっきの内容をメモに保存して？",
+            "  帮我check下schedule！！  ",
+            "Remember THIS to Notes."
+        ]
+
+        for prompt in prompts {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "混合指代「\(prompt)」严禁跳过第 4 层意图探测"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                ),
+                "混合指代「\(prompt)」在活跃 KV 会话下必须放行进入第 4 层探测"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldClassifyContextArtifactInActiveConversation(
+                    userQuestion: prompt,
+                    artifactKind: .assistantAnswer,
+                    artifactSupportsRefresh: false,
+                    hasForcedContextAct: false,
+                    hasMatchedSkills: false,
+                    hasStickySkill: false,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                ),
+                "混合指代「\(prompt)」必须放行上下文操作分类"
+            )
+        }
+    }
+
+    func testActiveFollowUpWithTraditionalChineseAndMixedPunctuationBypassesSafeChitchat() {
+        let safeFollowUps = [
+            "為什麼？",
+            "为什么？！",
+            "好，谢谢啦！"
+        ]
+
+        for prompt in safeFollowUps {
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "纯礼貌续接「\(prompt)」应安全跳过第 4 层探针以保护 KV 缓存"
+            )
+        }
+    }
+
+    // MARK: - 真实复现缺陷回归测试（待产品源码修复后转绿）
+
+    /// 缺陷 1：containsAsWord 对 ASCII 词使用 \b，在 ICU 正则中汉字被视为词字符，
+    /// 导致中英紧邻粘连（如 "check下schedule？"、"translate成日文？"）无法命中词边界而被漏判跳过。
+    func testCJKAsciiAdjacencyMustNotEvadeWordBoundaryToolDetection() {
+        let adjacentMixedPrompts = [
+            "check下schedule？",
+            "open一下notes？",
+            "translate成日文？",
+            "check_schedule?"
+        ]
+
+        for prompt in adjacentMixedPrompts {
+            XCTAssertTrue(
+                GuardedSkillRouter.containsModelIntentToolOrActionCue(prompt),
+                "中英粘连工具请求「\(prompt)」必须命中工具线索，不能因 \\b 与汉字粘连漏判"
+            )
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "中英粘连工具请求「\(prompt)」严禁在带问号时误跳过第 4 层探针"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldClassifyContextArtifactInActiveConversation(
+                    userQuestion: prompt,
+                    artifactKind: .assistantAnswer,
+                    artifactSupportsRefresh: false,
+                    hasForcedContextAct: false,
+                    hasMatchedSkills: false,
+                    hasStickySkill: false,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+        }
+    }
+
+    /// 缺陷 2：缺少日语及繁体中文实体/动作词，导致日语与繁体工具请求在带问号时全部漏判跳过第 4 层。
+    func testJapaneseAndTraditionalChineseToolPromptsMustNotBypassIntentProbe() {
+        let toolPrompts = [
+            "明日の予定を確認して？",
+            "今日の天気は？",
+            "日本語に翻訳して？",
+            "連絡先の電話番号を調べて？",
+            "記錄到備忘錄？"
+        ]
+
+        for prompt in toolPrompts {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "日/繁工具请求「\(prompt)」严禁误判为纯知识问句而跳过第 4 层"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+        }
+    }
+
+    /// 缺陷 3：英文复数实体/控制动作漏判，且 isPureKnowledgeQuestion 宽泛将所有 ?/？/吗/呢 结尾句归为纯知识问句。
+    func testEnglishPluralEntitiesAndImplicitControlQuestionsMustNotBypassIntentProbe() {
+        let englishToolQuestions = [
+            "any alarms?",
+            "show all timers?",
+            "turn off the lights?",
+            "dim the brightness?",
+            "remember to buy milk?",
+            "how do you say that in Japanese?"
+        ]
+
+        for prompt in englishToolQuestions {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "英文工具/控制问句「\(prompt)」严禁被宽泛问号规则误跳过第 4 层"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+        }
+    }
+
+    /// 缺陷 4：第 2 层已判定为翻译意图（translate），第 4 层与上下文分类守卫却将其视为纯知识问句而跳过。
+    func testSecondLayerTranslateIntentMustNotBeBypassedByFourthLayerGuard() {
+        let translateQuestions = [
+            "日语怎么说？",
+            "英文怎么说？"
+        ]
+
+        for prompt in translateQuestions {
+            let layer2 = GuardedSkillRouter.route(for: prompt, enabledSkillIDs: ["translate"])
+            XCTAssertEqual(layer2?.skillID, "translate")
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "第 2 层已识别为翻译技能的「\(prompt)」不得被第 4 层守卫判定为纯百科问句跳过"
+            )
+        }
+    }
+
+    /// 缺陷 5：单字动作动词（存/发/加/写）及高频词误杀纯百科问答与纯鼓励续聊，导致上下文分类触发探针销毁 KV 缓存。
+    func testPureEncyclopedicQuestionsAndPoliteEncouragementPreserveKVCache() {
+        let pureNonToolPrompts = [
+            "写得很好，继续",
+            "什么是内存？",
+            "什么是缓存？",
+            "为什么会发烧？",
+            "什么是加速度？",
+            "什么是二分查找？",
+            "什么是文件系统？",
+            "什么是电子邮件？"
+        ]
+
+        for prompt in pureNonToolPrompts {
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "纯知识问句/续聊「\(prompt)」不应被单字动词误杀而触发破坏性探针"
+            )
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldClassifyContextArtifactInActiveConversation(
+                    userQuestion: prompt,
+                    artifactKind: .assistantAnswer,
+                    artifactSupportsRefresh: false,
+                    hasForcedContextAct: false,
+                    hasMatchedSkills: false,
+                    hasStickySkill: false,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                ),
+                "普通回答后的纯百科/鼓励「\(prompt)」应跳过上下文分类探针以保护 lightDelta KV"
+            )
+        }
+    }
+
+    // MARK: - 复检新增边角探测：百科短路与词形变体回归缺陷
+
+    /// 缺陷 6：isPureEncyclopedicDefinitionOrExplanationQuery 排在设备实体检查之前过早短路，
+    /// 导致包含容器/内容/实时查询语义的 "what is in/on/the..." 与中文"讲讲/介绍一下...里的..."绕过实体检查直接漏判。
+    func testEncyclopedicShortCircuitMustNotSwallowContainerContentOrRealtimeQueries() {
+        // 真·概念定义提问仍应安全跳过（对比基线）
+        let pureConceptDefinitions = [
+            "什么是剪贴板？",
+            "what is a clipboard?",
+            "what is TLS?"
+        ]
+        for prompt in pureConceptDefinitions {
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "纯概念定义「\(prompt)」应跳过第 4 层探针"
+            )
+        }
+
+        // 查询容器内部内容、状态或实时信息绝不可被百科前缀/结构短路放行
+        let containerOrRealtimeQueries = [
+            "what is in the clipboard?",
+            "what is on the schedule?",
+            "what are the reminders?",
+            "what are the alarms?",
+            "what's in notes?",
+            "what is the exchange rate?",
+            "what is the stock price of Apple?",
+            "what is the current time?",
+            "讲讲备忘录里的内容",
+            "介绍一下通讯录里的联系人",
+            "科普一下健康步数",
+            "为什么闹钟没响？"
+        ]
+
+        for prompt in containerOrRealtimeQueries {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "含容器内容或实时查询意图的「\(prompt)」严禁被百科短路规则误跳过第 4 层"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+        }
+    }
+
+    /// 缺陷 7：日语常见口语动词（訳して/リマインド）与英语进行时分词（translating/summarizing）在带问号时漏判跳过。
+    func testColloquialJapaneseVerbsAndEnglishParticiplesMustNotBypassIntentProbe() {
+        let prompts = [
+            "さっきのを英語に訳して？",
+            "リマインドして？",
+            "translating this?",
+            "summarizing that?"
+        ]
+
+        for prompt in prompts {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "高频口语/分词工具问句「\(prompt)」严禁误跳过第 4 层"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+        }
+    }
+}

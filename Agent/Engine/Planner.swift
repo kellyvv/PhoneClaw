@@ -704,11 +704,15 @@ extension AgentEngine {
                     arguments = payload
                 }
 
-                let preparedInvocation = prepareValidatedToolInvocation(
-                    skillId: step.skill,
-                    displayName: displayName,
-                    toolName: step.tool,
+                let preparedInvocation = ToolSideEffectGate.prepareInvocation(
+                    canonicalToolName: canonicalToolName(
+                        step.tool,
+                        arguments: arguments,
+                        preferredSkillId: step.skill
+                    ),
                     arguments: arguments,
+                    skillDefinition: skillRegistry.getDefinition(step.skill),
+                    displayName: displayName,
                     userQuestion: userQuestion
                 )
                 let executionArguments = preparedInvocation.normalizedArguments

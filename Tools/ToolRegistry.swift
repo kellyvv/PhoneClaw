@@ -59,37 +59,7 @@ struct RegisteredTool {
     }
 
     func validates(arguments: [String: Any]) -> Bool {
-        if isParameterless {
-            return arguments.isEmpty
-        }
-
-        for parameter in requiredParameters {
-            guard Self.hasMeaningfulValue(arguments[parameter]) else {
-                return false
-            }
-        }
-
-        if !requiredAnyOfParameters.isEmpty,
-           !requiredAnyOfParameters.contains(where: { Self.hasMeaningfulValue(arguments[$0]) }) {
-            return false
-        }
-
-        return true
-    }
-
-    private static func hasMeaningfulValue(_ value: Any?) -> Bool {
-        switch value {
-        case let string as String:
-            return !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case let array as [Any]:
-            return !array.isEmpty
-        case let dictionary as [String: Any]:
-            return !dictionary.isEmpty
-        case nil:
-            return false
-        default:
-            return true
-        }
+        contractDescriptor.validates(arguments: arguments)
     }
 }
 
@@ -114,9 +84,8 @@ extension RegisteredTool {
 class ToolRegistry {
     static let shared = ToolRegistry()
 
+    private let contractRegistry = ToolContractRegistry()
     private var tools: [String: RegisteredTool] = [:]
-    /// alias → canonical tool name
-    private var aliasIndex: [String: String] = [:]
 
     private init() {
         registerBuiltInTools()
@@ -126,9 +95,7 @@ class ToolRegistry {
 
     func register(_ tool: RegisteredTool) {
         tools[tool.name] = tool
-        for alias in tool.aliases {
-            aliasIndex[alias] = tool.name
-        }
+        contractRegistry.register(tool.contractDescriptor)
     }
 
     func find(name: String) -> RegisteredTool? {
@@ -174,49 +141,43 @@ class ToolRegistry {
 
     /// 所有已注册的工具名
     var allToolNames: [String] {
-        Array(tools.keys).sorted()
+        contractRegistry.allToolNames
     }
 
-    // MARK: - 泛化查询（替代 AgentEngine 中的 per-tool switch）
+    // MARK: - 泛化查询（统一委托 PhoneClawCore.ToolContractRegistry）
 
     /// 将别名或格式变体解析为注册的 canonical tool name。
     func canonicalName(for rawName: String) -> String? {
-        let normalized = rawName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "_", with: "-")
-            .lowercased()
-        if tools[normalized] != nil { return normalized }
-        if let mapped = aliasIndex[normalized] { return mapped }
-        return nil
+        contractRegistry.canonicalName(for: rawName)
     }
 
     /// 某个工具的必填参数列表。
     func requiredParams(for toolName: String) -> [String] {
-        find(name: toolName)?.requiredParameters ?? []
+        contractRegistry.find(name: toolName)?.requiredParameters ?? []
     }
 
     /// 某个工具的"至少一个参数"候选列表。
     func requiredAnyOfParams(for toolName: String) -> [String] {
-        find(name: toolName)?.requiredAnyOfParameters ?? []
+        contractRegistry.find(name: toolName)?.requiredAnyOfParameters ?? []
     }
 
     /// 某个工具是否为无参工具。
     func isParameterlessTool(named toolName: String) -> Bool {
-        find(name: toolName)?.isParameterless ?? false
+        contractRegistry.find(name: toolName)?.isParameterless ?? false
     }
 
     /// 统一的参数契约校验。
     func validatesArguments(_ arguments: [String: Any], for toolName: String) -> Bool {
-        find(name: toolName)?.validates(arguments: arguments) ?? false
+        contractRegistry.validatesArguments(arguments, for: toolName)
     }
 
     /// 某个工具是否声明了跳过 LLM follow-up。
     func shouldSkipFollowUp(for toolName: String) -> Bool {
-        find(name: toolName)?.skipFollowUp ?? false
+        contractRegistry.find(name: toolName)?.skipFollowUp ?? false
     }
 
     func phoneGroundContract(for toolName: String) -> PhoneGroundToolContract? {
-        find(name: toolName)?.phoneGroundContract
+        contractRegistry.phoneGroundContract(for: toolName)
     }
 
     func answerContract(for toolName: String) -> PhoneGroundAnswerContract {

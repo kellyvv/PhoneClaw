@@ -76,11 +76,7 @@ class LiveAudioIO: AudioInputStreaming {
 
     /// 同步启动入口（默认使用 `.duplexVoiceChat` 配置，兼容 LiveModeEngine 与调试测试）。
     func start() throws {
-        if configuration.activateSessionOffMainThread {
-            try Self.configureAndActivateAudioSession(for: configuration)
-        } else {
-            try Self.configureAndActivateAudioSession(for: configuration)
-        }
+        try Self.configureAndActivateAudioSession(for: configuration)
         try startEngine()
     }
 

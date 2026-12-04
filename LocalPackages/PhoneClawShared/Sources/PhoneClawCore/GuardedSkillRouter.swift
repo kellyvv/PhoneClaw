@@ -174,7 +174,7 @@ public enum GuardedSkillRouter {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
 
-        // 1. URL / 外链 / 邮箱 / 域名线索
+        // 1. URL / 外链 / 邮箱 / 域名线索（边界与 ASCII 字母数字隔离，兼容中文紧邻如 "打开github.com"）
         if normalized.contains("http://")
             || normalized.contains("https://")
             || normalized.contains("www.")
@@ -183,75 +183,123 @@ public enum GuardedSkillRouter {
             return true
         }
         let urlPatterns = [
-            #"(?i)\b[a-z0-9-]+\.(com|cn|org|net|io|dev|ai|edu|gov|me|app)\b"#,
+            #"(?i)(?<![a-z0-9])[a-z0-9-]+\.(com|cn|org|net|io|dev|ai|edu|gov|me|app)(?![a-z0-9])"#,
             #"(?:~\/|\/[a-z0-9._-]+)"#
         ]
         if matchesAnyRegex(normalized, patterns: urlPatterns) {
             return true
         }
 
-        // 2. 混合指代与隐式工具意图短语
+        // 2. 第 2 层规则路由可直接判定的技能意图（确保第 2 层与第 4 层守卫绝不自相矛盾）
+        if contactsRouteReason(for: normalized) != nil
+            || calendarRouteReason(for: normalized) != nil
+            || reminderRequest(normalized)
+            || translateRequest(normalized) {
+            return true
+        }
+
+        // 3. 混合指代与隐式工具意图短语
         if containsAny(normalized, [
-            "顺便", "顺带", "帮我", "替我", "给我",
+            "顺便", "顺带", "帮我", "替我", "给我", "幫我", "替我", "給我", "順便", "順帶",
             "把刚才", "把上面", "把这段", "把那段", "把这句", "把那句", "把结果",
+            "把剛才", "把這段", "把這句", "把結果",
             "记到", "记在", "存到", "加到", "发到", "发给",
+            "記到", "記在", "存到", "加到", "發到", "發給",
             "保存到", "复制到", "贴到", "导出到",
-            "help me", "please check", "remind me", "save this", "copy that", "send to", "by the way"
+            "儲存到", "複製到", "貼到", "匯出到",
+            "help me", "please check", "remind me", "remind me to", "remember to",
+            "save this", "copy that", "send to", "by the way",
+            "how do you say", "how to say"
         ]) {
             return true
         }
 
-        // 3. 设备与系统实体词
+        // 4. 明确的纯百科定义/原理解释问句（排除私有/时间/实时/命令动词后直接认定无工具线索，避免实体或单字误杀）
+        if isPureEncyclopedicDefinitionOrExplanationQuery(normalized) {
+            return false
+        }
+
+        // 5. 设备与系统实体词（含简中、繁中、日文与英文单复数、实时状态词）
         if containsAny(normalized, [
-            "日程", "日历", "行程", "会议", "开会", "约会",
-            "提醒", "待办", "闹钟", "倒计时", "事项",
+            "日程", "日历", "行程", "会议", "开会", "约会", "行事曆", "會議", "約會",
+            "提醒", "待办", "闹钟", "倒计时", "事项", "待辦", "鬧鐘", "計時器", "倒數計時", "事項",
             "联系人", "通讯录", "电话", "手机", "号码", "联系方式", "邮箱", "邮件", "短信", "微信",
+            "聯絡人", "通訊錄", "電話", "手機", "號碼", "聯繫方式", "郵箱", "郵件", "簡訊",
             "健康", "步数", "心率", "睡眠", "卡路里", "体重", "血压", "血氧", "运动", "锻炼",
-            "剪贴板", "粘贴板", "剪切板",
-            "备忘录", "笔记", "便签", "日记",
-            "天气", "新闻", "热搜", "股价", "汇率", "实时", "最新", "网页", "网站", "链接", "网址",
+            "步數", "體重", "血壓", "運動", "鍛煉",
+            "剪贴板", "粘贴板", "剪切板", "剪貼簿", "貼上板",
+            "备忘录", "笔记", "便签", "日记", "備忘錄", "筆記", "便條", "日記",
+            "天气", "新闻", "热搜", "股价", "汇率", "实时", "最新", "当前时间", "现在时间", "网页", "网站", "链接", "网址",
+            "天氣", "新聞", "熱搜", "股價", "匯率", "即時", "當前時間", "現在時間", "網頁", "網站", "連結", "網址",
             "文件", "相册", "照片", "录音", "音乐", "定位", "导航", "蓝牙", "亮度", "音量",
-            "calendar", "schedule", "event", "meeting", "appointment",
-            "reminder", "reminders", "todo", "alarm", "timer",
-            "contact", "contacts", "phone", "mobile", "email", "mail", "message",
+            "檔案", "相簿", "錄音", "音樂", "導航", "藍牙",
+            // 日文实体词
+            "予定", "スケジュール", "カレンダー", "リマインダー", "リマインド", "アラーム", "タイマー",
+            "連絡先", "電話番号", "電話", "番号", "メール", "メッセージ",
+            "歩数", "心拍数", "体重", "クリップボード", "メモ", "ノート",
+            "天気", "ニュース", "株価", "為替", "現在時刻", "ウェブ", "リンク", "ファイル", "写真", "アルバム", "録音", "音楽", "明るさ", "音量",
+            // 英文实体词（单复数与实时查询）
+            "calendar", "schedule", "event", "events", "meeting", "meetings", "appointment", "appointments",
+            "reminder", "reminders", "todo", "todos", "alarm", "alarms", "timer", "timers",
+            "contact", "contacts", "phone", "phones", "mobile", "email", "emails", "mail", "message", "messages",
             "health", "steps", "heart rate", "sleep", "workout",
             "clipboard", "pasteboard", "note", "notes",
-            "weather", "news", "web", "url", "link", "website",
-            "file", "photo", "bluetooth", "wifi"
+            "weather", "news", "exchange rate", "exchange rates", "stock price", "stock prices", "current time", "current date", "timezone", "time zone",
+            "web", "url", "link", "links", "website",
+            "file", "files", "photo", "photos", "bluetooth", "wifi", "light", "lights", "brightness", "volume"
         ]) {
             return true
         }
 
-        // 4. 明确多字动作与内容变换动词
+        // 6. 明确多字动作、控制指令与内容变换动词（含简中、繁中、日文口语及英文词形变体）
         if containsAny(normalized, [
-            "查看", "查询", "查一查", "查一下", "查查", "查下",
-            "搜索", "搜一下", "搜一搜", "搜搜", "查找", "找一下", "找找",
-            "新建", "创建", "添加", "加入", "加上",
-            "删除", "删掉", "删了", "移除", "清空",
-            "修改", "更改", "改成", "改为", "改一下",
-            "记录", "记下", "记住", "记一下",
-            "保存", "存下", "存下来", "存一下", "储存",
-            "写入", "写一", "写个", "写封", "写段", "写篇",
-            "发送", "发一", "发个", "发条",
-            "翻译", "译成", "翻成", "译为", "中译英", "英译中",
-            "总结", "摘要", "概括", "归纳", "提炼",
-            "改写", "润色", "扩写", "缩写", "校对",
-            "打开", "复制", "拷贝", "粘贴", "设置", "安排", "预约", "预订",
+            "查看", "查询", "查一查", "查一下", "查查", "查下", "查詢", "檢視",
+            "搜索", "搜一下", "搜一搜", "搜搜", "查找", "找一下", "找找", "搜尋", "尋找",
+            "新建", "创建", "添加", "加入", "加上", "新增", "建立",
+            "删除", "删掉", "删了", "移除", "清空", "刪除", "刪掉", "刪了",
+            "修改", "更改", "改成", "改为", "改一下", "改為",
+            "记录", "记下", "记住", "记一下", "記錄", "記下", "記住", "記一下",
+            "保存", "存下", "存下来", "存一下", "储存", "儲存", "存下來",
+            "写入", "写一", "写个", "写封", "写段", "写篇", "寫入", "寫個", "寫封", "寫段", "寫篇",
+            "发送", "发一", "发个", "发条", "傳送", "發送", "發個", "發條",
+            "翻译", "译成", "翻成", "译为", "中译英", "英译中", "翻譯", "譯成", "翻成", "譯為",
+            "总结", "摘要", "概括", "归纳", "提炼", "總結", "歸納", "提煉",
+            "改写", "润色", "扩写", "缩写", "校对", "改寫", "潤飾", "擴寫", "縮寫", "校對",
+            "打开", "打开一下", "开启", "关闭", "调暗", "调亮",
+            "打開", "開啟", "關閉", "調暗", "調亮",
+            "复制", "拷贝", "粘贴", "设置", "安排", "预约", "预订",
+            "複製", "拷貝", "貼上", "設定", "預約", "預訂",
             "取消", "导出", "分享", "播放", "拨打", "呼叫", "整理", "抓取", "检索", "联网", "上网", "联系",
-            "translate", "translation", "summarize", "summary", "search", "lookup",
-            "find", "check", "open", "copy", "paste", "create", "add", "delete",
-            "remove", "edit", "save", "send", "call", "remind", "book"
+            "匯出", "撥打", "檢索", "聯網", "聯繫",
+            // 日文动作词与常见口语词形（避免纳入纯续聊常用的 "教えて"）
+            "確認", "調べ", "検索", "翻訳", "訳して", "訳す", "訳せる", "訳せ", "リマインド", "要約", "まとめ", "記録", "追加", "作成", "削除", "編集", "変更", "送信", "開く", "開い", "コピー", "ペースト", "設定", "予約", "キャンセル", "再生", "発信",
+            // 英文动作、控制短语与进行时/常见分词变形
+            "translate", "translating", "translated", "translates", "translation",
+            "summarize", "summarizing", "summarized", "summarizes", "summarising", "summary",
+            "search", "searching", "lookup", "looking up",
+            "find", "finding", "check", "checking", "open", "opening", "close", "closing",
+            "copy", "copying", "paste", "pasting", "create", "creating", "add", "adding",
+            "delete", "deleting", "remove", "removing", "edit", "editing", "save", "saving",
+            "send", "sending", "call", "calling", "remind", "reminding", "book", "booking",
+            "schedule", "scheduling",
+            "turn on", "turning on", "turn off", "turning off", "switch on", "switch off",
+            "dim", "dimming", "brighten", "mute", "unmute", "adjust",
+            "show all", "check all", "list all"
         ]) {
             return true
         }
 
-        // 5. 时间词与正则时间表达（避免孤立的 "点" / "周" 误杀 "讲详细点" / "周期"）
+        // 7. 时间词与正则时间表达（避免孤立的 "点" / "周" 误杀 "讲详细点" / "周期"）
         if containsAny(normalized, [
             "今天", "明天", "后天", "大后天", "昨天", "前天",
-            "今晚", "明早", "今早", "上午", "下午", "中午", "晚上", "凌晨", "早上",
+            "後天", "大後天", "明早", "今早",
+            "今晚", "上午", "下午", "中午", "晚上", "凌晨", "早上",
             "几点", "几号", "几月", "周几", "星期几", "礼拜几",
+            "幾點", "幾號", "幾月", "週幾", "星期幾", "禮拜幾",
             "本周", "这周", "下周", "上周", "本月", "下个月", "上个月",
-            "待会", "一会儿", "稍后",
+            "本週", "這週", "下週", "上週", "下個月", "上個月",
+            "待会", "一会儿", "稍后", "待會", "一會兒", "稍後",
+            "今日", "明日", "明後日", "昨日", "一昨日", "今夜", "今朝", "午前", "午後", "今週", "来週", "先週", "今月", "来月", "先月", "何時",
             "today", "tomorrow", "yesterday", "tonight", "next week", "this week", "what time"
         ]) {
             return true
@@ -259,18 +307,20 @@ public enum GuardedSkillRouter {
         let timePatterns = [
             #"(?<!\d)([01]?\d|2[0-3])[:：][0-5]\d(?!\d)"#,
             #"(?<!\d)\d{1,2}\s*(am|pm)(?![a-z])"#,
-            #"(?:\d|[一二三四五六七八九十两几])\s*点(?:\s*(?:半|整|一刻|三刻|\d{1,2}\s*分))?"#,
-            #"周[一二三四五六日天末]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"#,
-            #"(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*(号|日)?"#,
-            #"\d+\s*(分钟|小时|天)后"#
+            #"(?:\d|[一二三四五六七八九十两几幾])\s*点(?:\s*(?:半|整|一刻|三刻|\d{1,2}\s*分))?"#,
+            #"(?:\d|[一二三四五六七八九十两几幾])\s*點(?:\s*(?:半|整|一刻|三刻|\d{1,2}\s*分))?"#,
+            #"[周週][一二三四五六日天末]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|禮拜[一二三四五六日天]"#,
+            #"(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*(号|號|日)?"#,
+            #"\d+\s*(分钟|分鐘|小时|小時|天)后"#,
+            #"\d+\s*(分鐘|小時|天)後"#
         ]
         if matchesAnyRegex(normalized, patterns: timePatterns) {
             return true
         }
 
-        // 6. 单字动作指令兜底（排除明确纯百科复词后，命中单字动作一律放行）
+        // 8. 单字动作指令兜底（排除明确纯百科复词及评价表达后，命中单字动作一律放行）
         let scrubbedForSingleChar = strippingBenignKnowledgeCompounds(from: normalized)
-        let singleCharActionVerbs = ["查", "看", "搜", "找", "建", "加", "删", "改", "记", "存", "写", "发"]
+        let singleCharActionVerbs = ["查", "看", "搜", "找", "建", "加", "删", "刪", "改", "记", "記", "存", "写", "寫", "发", "發"]
         if singleCharActionVerbs.contains(where: { scrubbedForSingleChar.contains($0) }) {
             return true
         }
@@ -278,19 +328,108 @@ public enum GuardedSkillRouter {
         return false
     }
 
-    private static func strippingBenignKnowledgeCompounds(from text: String) -> String {
-        let benignCompounds = [
-            "发展", "发现", "发生", "发明", "发达", "引发", "触发", "激发", "自发", "蒸发", "爆发",
-            "存在", "生存", "共存", "寄存",
-            "更加", "参加", "增加", "附加", "叠加", "施加",
-            "记忆", "忘记",
-            "看作", "看待", "看法", "看似", "来看", "看来",
-            "建筑", "封建", "建议",
-            "调查", "审查",
-            "改变", "改善", "改进", "改革", "改观",
-            "书写", "描写"
+    private static func isPureEncyclopedicDefinitionOrExplanationQuery(_ normalized: String) -> Bool {
+        let privateOrDirectiveExclusions = [
+            "我的", "我这", "我上", "我今", "我明", "我昨", "我刚", "我剛",
+            "帮我", "替我", "给我", "叫我", "喊我", "幫我", "替我", "給我",
+            "顺便", "顺带", "順便", "順帶",
+            // 容器内容与设备状态排障表达
+            "里的", "中的", "里面的", "上的", "裡的", "裡面的",
+            "没响", "沒響", "没反应", "沒反應", "打不开", "打不開", "连不上", "連不上",
+            "用不了", "失败", "失敗", "报错", "報錯",
+            "今天", "明天", "昨天", "后天", "後天", "现在", "現在", "当前", "當前", "最新", "实时", "即時",
+            "天气", "天氣", "新闻", "新聞", "热搜", "熱搜", "股价", "股價", "汇率", "匯率",
+            "今日", "明日", "昨日", "天気", "ニュース", "為替", "株価", "現在時刻",
+            "打开", "打開", "开启", "開啟", "关闭", "關閉", "删除", "刪除", "删掉", "刪掉",
+            "移除", "清空", "新建", "创建", "建立", "新增", "添加", "修改", "更改", "改成",
+            "发送", "發送", "传送", "傳送", "保存", "儲存", "记到", "記到", "存到", "复制", "複製",
+            "粘贴", "貼上", "播放", "拨打", "撥打", "设置", "設定", "安排", "预约", "預約",
+            "调暗", "調暗", "调亮", "調亮", "翻译", "翻譯", "怎么说", "怎麼說",
+            "my", "mine", "me", "today", "tomorrow", "yesterday", "weather", "news",
+            "exchange rate", "exchange rates", "stock price", "stock prices", "current time", "current date", "timezone", "time zone",
+            "what is in", "what's in", "what is on", "what's on", "what are in", "what are on",
+            "what is the", "what's the", "what are the", "in the", "on the",
+            "not working", "didn't", "won't",
+            "open", "close", "delete", "remove", "send", "create", "save", "turn on", "turn off",
+            "dim", "brighten", "translate", "translating", "how do you say", "how to say"
         ]
+        if containsAny(normalized, privateOrDirectiveExclusions) {
+            return false
+        }
+        let scrubbedSelf = normalized.replacingOccurrences(of: "自我", with: " ")
+        if scrubbedSelf.contains("我") {
+            return false
+        }
+
+        let stripped = strippingTrailingPunctuation(normalized)
+        let prefixMarkers = [
+            "什么是", "什麼是", "什么叫", "什麼叫", "啥是",
+            "为什么会", "為什麼會",
+            "what is a ", "what is an ", "why is ", "why do ", "why does ", "why are ",
+            "explain ", "define "
+        ]
+        if prefixMarkers.contains(where: { stripped.hasPrefix($0) }) {
+            return true
+        }
+
+        // 对于 "what is <概念>"（不含 the/in/on 且不含设备实体），例如 "what is TLS?"
+        if stripped.hasPrefix("what is ") || stripped.hasPrefix("what are ") {
+            let conceptTail = stripped
+                .replacingOccurrences(of: "what is ", with: "")
+                .replacingOccurrences(of: "what are ", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !conceptTail.hasPrefix("the ")
+                && !conceptTail.hasPrefix("in ")
+                && !conceptTail.hasPrefix("on ") {
+                let deviceEntities = [
+                    "calendar", "schedule", "event", "events", "meeting", "meetings", "appointment", "appointments",
+                    "reminder", "reminders", "todo", "todos", "alarm", "alarms", "timer", "timers",
+                    "contact", "contacts", "phone", "phones", "email", "emails", "mail", "message", "messages",
+                    "health", "steps", "heart rate", "sleep", "workout",
+                    "clipboard", "pasteboard", "note", "notes",
+                    "weather", "news", "exchange rate", "stock price", "current time", "file", "files", "photo", "photos"
+                ]
+                if !containsAny(conceptTail, deviceEntities) {
+                    return true
+                }
+            }
+        }
+
+        let suffixOrStructureMarkers = [
+            "是什么", "是什麼", "的原理", "的原理是什么", "的原理是什麼",
+            "的定义", "的定義", "的区别", "的區別", "是什么意思", "是什麼意思",
+            "とは何", "とはなん", "の仕組み", "の意味"
+        ]
+        if suffixOrStructureMarkers.contains(where: { stripped.hasSuffix($0) || stripped.contains($0) }) {
+            return true
+        }
+
+        return false
+    }
+
+    private static func strippingBenignKnowledgeCompounds(from text: String) -> String {
         var result = text
+        let evaluativePatterns = [
+            #"(写|寫|说|說|讲|講|做|看|找|查)得(?:很|挺|太|真|蛮|蠻|非常|特别|特別)?(?:好|棒|赞|讚|不错|不錯|清晰|清楚|详细|詳細|明白|生动|生動|有趣|全面|透彻|透徹|对|對)"#,
+            #"看(?:起来|起來|上去|得出|得懂|不见|不見|不出|不懂|不清)"#
+        ]
+        for pattern in evaluativePatterns {
+            result = result.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        }
+
+        let benignCompounds = [
+            "发展", "發展", "发现", "發現", "发生", "發生", "发明", "發明", "发达", "發達",
+            "引发", "引發", "触发", "觸發", "激发", "激發", "自发", "自發", "蒸发", "蒸發", "爆发", "爆發",
+            "发烧", "發燒", "发热", "發熱", "发光", "發光", "发电", "發電", "发酵", "發酵", "发芽", "發芽", "发病", "發病",
+            "存在", "生存", "共存", "寄存", "内存", "內存", "缓存", "緩存", "显存", "顯存", "闪存", "閃存", "寄存器",
+            "更加", "参加", "參加", "增加", "附加", "叠加", "疊加", "施加", "加速度", "加速", "加工", "加热", "加熱",
+            "记忆", "記憶", "忘记", "忘記",
+            "看作", "看待", "看法", "看似", "来看", "來看", "看来", "看來",
+            "建筑", "建築", "封建", "建议", "建議",
+            "调查", "調查", "审查", "審查",
+            "改变", "改變", "改善", "改进", "改進", "改革", "改观", "改觀",
+            "书写", "書寫", "描写", "描寫", "写得", "寫得"
+        ]
         for word in benignCompounds {
             result = result.replacingOccurrences(of: word, with: " ")
         }
@@ -299,14 +438,20 @@ public enum GuardedSkillRouter {
 
     private static func isMinimalChitchatOrAcknowledgment(_ normalized: String) -> Bool {
         let stripped = strippingTrailingPunctuation(normalized)
-        guard !stripped.isEmpty, stripped.count <= 16 else { return false }
+        guard !stripped.isEmpty, stripped.count <= 20 else { return false }
 
         let exactPhrases: Set<String> = [
             "继续", "继续说", "继续说下去", "继续讲", "往下说", "接着说",
+            "繼續", "繼續說", "繼續說下去", "繼續講", "往下說", "接著說",
             "展开", "展开说说", "展开讲讲", "详细说说", "举个例子", "举例", "为什么", "为啥",
+            "展開", "展開說說", "展開講講", "詳細說說", "舉個例子", "舉例", "為什麼", "為啥",
             "谢谢", "多谢", "感谢", "好的", "好", "好吧", "行", "可以",
+            "謝謝", "多謝", "感謝",
             "明白", "明白了", "懂了", "知道了", "收到", "了解", "嗯", "哦", "哈哈",
             "不错", "太棒了", "厉害", "还有吗", "然后呢",
+            "不錯", "太棒了", "厲害", "還有嗎", "然後呢",
+            "続きを教えて", "続けて", "続き", "もっと詳しく", "詳しく教えて", "例えば",
+            "なぜ", "どうして", "ありがとう", "ありがとうございます", "わかりました", "なるほど", "それで", "それから",
             "ok", "okay", "thanks", "thank you", "got it", "i see", "continue", "go on", "why", "more"
         ]
         return exactPhrases.contains(stripped)
@@ -314,7 +459,7 @@ public enum GuardedSkillRouter {
 
     private static func isLightweightFollowUpOrPoliteReply(_ normalized: String) -> Bool {
         let stripped = strippingTrailingPunctuation(normalized)
-        guard !stripped.isEmpty, stripped.count <= 28 else { return false }
+        guard !stripped.isEmpty, stripped.count <= 32 else { return false }
 
         if isMinimalChitchatOrAcknowledgment(normalized) {
             return true
@@ -322,13 +467,20 @@ public enum GuardedSkillRouter {
 
         let followUpPhrases = [
             "继续", "继续说", "继续讲", "往下说", "往下讲", "接着说", "接着讲",
+            "繼續", "繼續說", "繼續講", "往下說", "往下講", "接著說", "接著講",
             "展开", "展开说", "展开讲", "详细说", "详细讲", "细说", "多说一点", "多讲一点",
+            "展開", "展開說", "展開講", "詳細說", "詳細講", "細說", "多說一點", "多講一點",
             "再说说", "再讲讲", "换个说法", "通俗点", "通俗一点", "简单说",
             "还有吗", "还有呢", "然后呢", "后来呢", "接下来呢",
-            "举个例子", "举几个例子", "给个例子", "打个比方",
-            "什么意思", "啥意思", "没听懂", "没懂", "不太懂",
-            "再解释一下", "解释一下", "能解释下吗", "怎么理解", "为什么", "为啥",
-            "是吗", "真的吗", "对吗", "原来如此", "谢谢", "感谢", "多谢",
+            "還有嗎", "還有呢", "然後呢", "後來呢", "接下來呢",
+            "举个例子", "举几个例子", "给个例子", "打个比方", "舉個例子", "給個例子",
+            "什么意思", "啥意思", "没听懂", "没懂", "不太懂", "什麼意思", "沒聽懂", "沒懂",
+            "再解释一下", "解释一下", "能解释下吗", "怎么理解", "为什么", "为啥", "為什麼", "為啥",
+            "是吗", "真的吗", "对吗", "原来如此", "谢谢", "感谢", "多谢", "謝謝", "感謝", "多謝",
+            "写得很好", "写得好", "写得不错", "说得很好", "讲得很好", "做得很好",
+            "寫得很好", "寫得好", "寫得不錯", "說得很好", "講得很好", "做得很好",
+            "続きを教えて", "続けて", "続き", "もっと詳しく", "詳しく教えて", "例えば",
+            "どういう意味", "なぜ", "どうして", "ありがとう", "ありがとうございます", "わかりました", "なるほど",
             "go on", "continue", "elaborate", "tell me more", "for example",
             "what do you mean", "thank you", "thanks", "got it", "makes sense"
         ]
@@ -339,15 +491,22 @@ public enum GuardedSkillRouter {
 
     private static func isPureKnowledgeQuestion(_ normalized: String) -> Bool {
         // 避免包含第一人称私有状态隐式询问跳过路由
-        if containsAny(normalized, ["my", "我的", "我这周", "我上周", "我今天", "我明天", "我昨天"]) {
+        if containsAny(normalized, [
+            "my", "mine", "我的", "我这周", "我上周", "我今天", "我明天", "我昨天",
+            "我這週", "我上週", "我這周", "我上個月", "我下個月"
+        ]) {
             return false
         }
 
         let hasKnowledgeCue = containsAny(normalized, [
             "什么是", "是什么", "是谁", "为什么", "为何", "为啥",
+            "什麼是", "是什麼", "是誰", "為什麼", "為何", "為啥",
             "怎么", "如何", "原理", "定义", "区别", "优缺点", "意义", "作用",
+            "怎麼", "定義", "區別", "優缺點", "意義",
             "历史", "背景", "起源", "概念", "介绍一下", "解释一下", "讲讲", "科普",
+            "歷史", "介紹一下", "解釋一下", "講講",
             "意思", "属于", "有哪些", "有多少", "哪年", "哪国", "哪里",
+            "とは何", "とはなん", "の意味", "の仕組み", "なぜ", "どうして",
             "what is", "what are", "who is", "why is", "why do", "why does",
             "how does", "how do", "how is", "explain", "define", "difference between", "history of"
         ])
@@ -358,6 +517,7 @@ public enum GuardedSkillRouter {
         return normalized.hasSuffix("?")
             || normalized.hasSuffix("？")
             || normalized.hasSuffix("吗")
+            || normalized.hasSuffix("嗎")
             || normalized.hasSuffix("呢")
     }
 
@@ -464,8 +624,13 @@ public enum GuardedSkillRouter {
     private static func translateRequest(_ text: String) -> Bool {
         containsAny(text, [
             "翻译", "译成", "翻成", "译为", "中译英", "英译中",
-            "translate", "translation", "用英语", "用英文", "用日语", "用韩语",
-            "用法语", "用德语", "用西语", "英文怎么说", "英语怎么说", "日语怎么说"
+            "翻譯", "譯成", "翻成", "譯為", "翻訳",
+            "translate", "translation",
+            "用英语", "用英文", "用日语", "用日文", "用韩语", "用韩文",
+            "用法语", "用德语", "用西语", "用中文",
+            "英文怎么说", "英语怎么说", "日语怎么说", "日文怎么说", "韩语怎么说", "法语怎么说", "德语怎么说", "中文怎么说",
+            "英文怎麼說", "英語怎麼說", "日語怎麼說", "日文怎麼說", "怎麼說",
+            "how do you say", "how to say"
         ])
     }
 
@@ -516,20 +681,47 @@ public enum GuardedSkillRouter {
     }
 
     private static func containsAsWord(_ trigger: String, in text: String) -> Bool {
-        let isAsciiWord = !trigger.isEmpty && trigger.unicodeScalars.allSatisfy { scalar in
-            (scalar.value < 128) && (
-                CharacterSet.alphanumerics.contains(scalar) ||
-                scalar == "-" || scalar == "_"
-            )
+        guard !trigger.isEmpty,
+              let firstScalar = trigger.unicodeScalars.first,
+              let lastScalar = trigger.unicodeScalars.last else {
+            return false
         }
-        guard isAsciiWord else {
+
+        let checksLeadingBoundary = isAsciiAlphanumeric(firstScalar)
+        let checksTrailingBoundary = isAsciiAlphanumeric(lastScalar)
+        guard checksLeadingBoundary || checksTrailingBoundary else {
             return text.contains(trigger)
         }
-        let pattern = "\\b\(NSRegularExpression.escapedPattern(for: trigger))\\b"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return text.contains(trigger)
+
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let matchRange = text.range(of: trigger, range: searchStart..<text.endIndex) {
+            let leadingValid: Bool = {
+                guard checksLeadingBoundary, matchRange.lowerBound > text.startIndex else {
+                    return true
+                }
+                let prevIndex = text.unicodeScalars.index(before: matchRange.lowerBound)
+                return !isAsciiAlphanumeric(text.unicodeScalars[prevIndex])
+            }()
+
+            let trailingValid: Bool = {
+                guard checksTrailingBoundary, matchRange.upperBound < text.endIndex else {
+                    return true
+                }
+                return !isAsciiAlphanumeric(text.unicodeScalars[matchRange.upperBound])
+            }()
+
+            if leadingValid && trailingValid {
+                return true
+            }
+            searchStart = text.index(after: matchRange.lowerBound)
         }
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
+        return false
+    }
+
+    private static func isAsciiAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
+        (scalar.value >= 0x30 && scalar.value <= 0x39)
+            || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+            || (scalar.value >= 0x61 && scalar.value <= 0x7A)
     }
 }

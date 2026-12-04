@@ -31,8 +31,12 @@ for arg in "$@"; do
     case "$arg" in
         --staged-only) STAGED_ONLY=1 ;;
         -h|--help)
-            grep '^#' "$0" | sed 's/^# \?//'
+            grep '^#' "$0" | sed -E 's/^# ?//'
             exit 0
+            ;;
+        -*)
+            echo "❌ [check-skill-sync] 未知选项: $arg" >&2
+            exit 1
             ;;
         *) SKILL_FILTER="$arg" ;;
     esac
@@ -46,20 +50,25 @@ done
 translation_locales=(en ja)
 zh_files=()
 if [[ "$STAGED_ONLY" == "1" ]]; then
-    skill_ids_seen=""
+    skill_ids_seen=()
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
         # 解析出 skill id (Skills/Library/<id>/SKILL.md 或 SKILL.<locale>.md)
-        skill_id=$(echo "$f" | sed -E 's|^Skills/Library/([^/]+)/SKILL(\.(en|ja))?\.md$|\1|')
+        skill_id=$(printf '%s\n' "$f" | sed -E 's#^Skills/Library/([^/]+)/SKILL(\.(en|ja))?\.md$#\1#')
         [[ "$skill_id" == "$f" ]] && continue  # 没匹配上, 跳过
-        # 去重 (zh 和 en 都改时只检查一次)
-        case " $skill_ids_seen " in
-            *" $skill_id "*) continue ;;
-        esac
-        skill_ids_seen="$skill_ids_seen $skill_id"
+        # 去重 (数组精确匹配，避免空格拼接导致的子串与含空格目录名误判)
+        already_seen=0
+        for seen in "${skill_ids_seen[@]+"${skill_ids_seen[@]}"}"; do
+            if [[ "$seen" == "$skill_id" ]]; then
+                already_seen=1
+                break
+            fi
+        done
+        [[ "$already_seen" == "1" ]] && continue
+        skill_ids_seen+=("$skill_id")
         zh_files+=( "Skills/Library/$skill_id/SKILL.md" )
-    done < <(git diff --cached --name-only --diff-filter=ACMRD \
-             | grep -E '^Skills/Library/[^/]+/SKILL(\.(en|ja))?\.md$')
+    done < <(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRD \
+             | grep -E '^Skills/Library/[^/]+/SKILL(\.(en|ja))?\.md$' || true)
 else
     for f in Skills/Library/*/SKILL.md; do
         [[ -f "$f" ]] && zh_files+=("$f")
@@ -67,7 +76,27 @@ else
 fi
 
 if [[ -n "$SKILL_FILTER" ]]; then
-    zh_files=( "Skills/Library/$SKILL_FILTER/SKILL.md" )
+    target_zh_file="Skills/Library/$SKILL_FILTER/SKILL.md"
+    if [[ "$STAGED_ONLY" == "1" ]]; then
+        has_staged_target=0
+        for candidate in "${zh_files[@]+"${zh_files[@]}"}"; do
+            if [[ "$candidate" == "$target_zh_file" ]]; then
+                has_staged_target=1
+                break
+            fi
+        done
+        if [[ "$has_staged_target" == "0" ]] && ! git cat-file -e ":$target_zh_file" 2>/dev/null; then
+            echo "❌ [check-skill-sync] 指定的技能不存在或缺少源文件: $target_zh_file" >&2
+            exit 1
+        fi
+        zh_files=( "$target_zh_file" )
+    else
+        if [[ ! -f "$target_zh_file" ]]; then
+            echo "❌ [check-skill-sync] 指定的技能不存在或缺少源文件: $target_zh_file" >&2
+            exit 1
+        fi
+        zh_files=( "$target_zh_file" )
+    fi
 fi
 
 if [[ ${#zh_files[@]} -eq 0 ]]; then
@@ -78,39 +107,66 @@ fi
 ERRORS=0
 
 for zh_file in "${zh_files[@]}"; do
-    [[ -f "$zh_file" ]] || continue
     skill_dir="$(dirname "$zh_file")"
     skill_id="$(basename "$skill_dir")"
 
     # 当前 zh 的 SHA256 匹配吗?
-    # --staged-only 时读 git index (即将 commit 的内容), 不读工作区 —
-    # 防止 "staged 是改后 zh, 工作区被 revert 回旧内容" 这类漏网.
+    # --staged-only 时强制读 git index 暂存区对象 (即将 commit 的快照), 不读工作区 —
+    # 防止 "暂存区损坏但工作区已恢复合法" 的绕过漏洞.
     # 非 staged-only 时读工作区 (开发中手工检查).
     if [[ "$STAGED_ONLY" == "1" ]]; then
-        # 可能 en.md 改了但 zh.md 没改 (只拦 en 变更). 此时 index 没 zh 的 staged
-        # 版本, 退回到 HEAD 里的 zh 版本 (= 即将 commit 的 zh 仍是 HEAD 里的)。
-        if git diff --cached --quiet -- "$zh_file" 2>/dev/null; then
-            current_sha256=$(git show "HEAD:$zh_file" 2>/dev/null | shasum -a 256 | awk '{print $1}')
-        else
-            current_sha256=$(git show ":$zh_file" 2>/dev/null | shasum -a 256 | awk '{print $1}')
+        if ! git cat-file -e ":$zh_file" 2>/dev/null; then
+            # 暂存区已删除 SKILL.md（例如 git rm），核查是否仍残留孤立本地化文件
+            orphan_found=0
+            for locale in "${translation_locales[@]}"; do
+                localized_file="$skill_dir/SKILL.$locale.md"
+                if git cat-file -e ":$localized_file" 2>/dev/null; then
+                    echo "❌ $skill_id: $zh_file 已从暂存区移除，但 $localized_file 仍存在于暂存区"
+                    ERRORS=$((ERRORS+1))
+                    orphan_found=1
+                fi
+            done
+            if [[ "$orphan_found" == "0" ]]; then
+                echo "ℹ️  $skill_id: SKILL.md 与本地化文件已从暂存区移除，跳过同步校验"
+            fi
+            continue
         fi
+        current_sha256=$(git show ":$zh_file" 2>/dev/null | shasum -a 256 | awk '{print $1}')
     else
+        if [[ ! -f "$zh_file" ]]; then
+            echo "❌ $skill_id: $zh_file 不存在" >&2
+            ERRORS=$((ERRORS+1))
+            continue
+        fi
         current_sha256=$(shasum -a 256 "$zh_file" | awk '{print $1}')
     fi
 
     for locale in "${translation_locales[@]}"; do
         localized_file="$skill_dir/SKILL.$locale.md"
 
-        # 1. SKILL.<locale>.md 存在吗?
-        if [[ ! -f "$localized_file" ]]; then
-            echo "❌ $skill_id: $localized_file 缺失 (新 skill 加 zh 后, 需要补齐本地化文件)"
-            ERRORS=$((ERRORS+1))
-            continue
-        fi
+        if [[ "$STAGED_ONLY" == "1" ]]; then
+            # 1. 暂存区中 SKILL.<locale>.md 存在吗?
+            if ! git cat-file -e ":$localized_file" 2>/dev/null; then
+                echo "❌ $skill_id: $localized_file 在暂存区缺失 (新 skill 加 zh 后, 需要补齐本地化文件)"
+                ERRORS=$((ERRORS+1))
+                continue
+            fi
 
-        # 2. 读 frontmatter 里的 anchor
-        src_commit=$(awk -F': ' '/^translation-source-commit:/ {print $2; exit}' "$localized_file" | tr -d ' ')
-        src_sha256=$(awk -F': ' '/^translation-source-sha256:/ {print $2; exit}' "$localized_file" | tr -d ' ')
+            # 2. 从暂存区索引对象读取 frontmatter 里的 anchor
+            src_commit=$(git show ":$localized_file" 2>/dev/null | awk -F': ' '/^translation-source-commit:/ {print $2; exit}' | tr -d ' \r')
+            src_sha256=$(git show ":$localized_file" 2>/dev/null | awk -F': ' '/^translation-source-sha256:/ {print $2; exit}' | tr -d ' \r')
+        else
+            # 1. 工作区中 SKILL.<locale>.md 存在吗?
+            if [[ ! -f "$localized_file" ]]; then
+                echo "❌ $skill_id: $localized_file 缺失 (新 skill 加 zh 后, 需要补齐本地化文件)"
+                ERRORS=$((ERRORS+1))
+                continue
+            fi
+
+            # 2. 从工作区文件读取 frontmatter 里的 anchor
+            src_commit=$(awk -F': ' '/^translation-source-commit:/ {print $2; exit}' "$localized_file" | tr -d ' \r')
+            src_sha256=$(awk -F': ' '/^translation-source-sha256:/ {print $2; exit}' "$localized_file" | tr -d ' \r')
+        fi
 
         if [[ -z "$src_commit" || -z "$src_sha256" ]]; then
             echo "❌ $skill_id: $localized_file 缺 translation-source-commit / translation-source-sha256"

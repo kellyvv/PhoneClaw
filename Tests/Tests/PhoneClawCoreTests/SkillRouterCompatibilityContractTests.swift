@@ -302,12 +302,38 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
                 parameters: "metric: 指标名",
                 phoneGroundContract: healthContract,
                 requiredParameters: ["metric"]
+            ),
+            ToolContractDescriptor(
+                name: "web-search",
+                description: "联网搜索",
+                parameters: "query: 搜索词",
+                requiredParameters: ["query"],
+                aliases: ["web_search", "search-web", "search_web"]
+            ),
+            ToolContractDescriptor(
+                name: "web-fetch",
+                description: "读取网页",
+                parameters: "url: 网址",
+                requiredParameters: ["url"],
+                aliases: ["web_fetch", "fetch-web", "fetch_web", "read-url"]
+            ),
+            ToolContractDescriptor(
+                name: "contacts-delete",
+                description: "删除联系人",
+                parameters: "name: 姓名",
+                requiredParameters: ["name"],
+                aliases: ["contacts_delete", "contacts-delete-contact"]
             )
         ])
 
         XCTAssertEqual(registry.phoneGroundContract(for: "clipboard-read"), clipboardContract)
         XCTAssertEqual(registry.phoneGroundContract(for: "read_clipboard"), clipboardContract)
         XCTAssertEqual(registry.phoneGroundContract(for: "health-query"), healthContract)
+        XCTAssertEqual(registry.canonicalName(for: "search_web"), "web-search")
+        XCTAssertEqual(registry.canonicalName(for: "  SEARCH_WEB  "), "web-search")
+        XCTAssertEqual(registry.canonicalName(for: "fetch_web"), "web-fetch")
+        XCTAssertEqual(registry.canonicalName(for: "read_url"), "web-fetch")
+        XCTAssertEqual(registry.canonicalName(for: "contacts_delete"), "contacts-delete")
         XCTAssertTrue(registry.validatesArguments([:], for: "clipboard-read"))
         XCTAssertFalse(registry.validatesArguments(["metric": "   "], for: "health-query"))
         XCTAssertTrue(registry.validatesArguments(["metric": "steps"], for: "health-query"))

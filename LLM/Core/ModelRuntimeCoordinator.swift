@@ -32,6 +32,35 @@ import AVFAudio
 //   - 生成事务管理
 //   AgentEngine 保留: 路由、Prompt 构建、工具调用、UI 消息管理
 
+@MainActor
+private final class InferenceGenerationBackendAdapter: GenerationBackendControlling {
+    private let inference: InferenceService
+
+    init(inference: InferenceService) {
+        self.inference = inference
+    }
+
+    var isGenerating: Bool {
+        inference.isGenerating
+    }
+
+    func cancel() {
+        inference.cancel()
+    }
+
+    func resetKVSession() async {
+        await inference.resetKVSession()
+    }
+
+    func abandonActiveRuntime(reason: String) async {
+        await inference.abandonActiveRuntime(reason: reason)
+    }
+
+    func unloadAsync() async {
+        await inference.unloadAsync()
+    }
+}
+
 @Observable
 @MainActor
 public final class ModelRuntimeCoordinator {
@@ -43,7 +72,7 @@ public final class ModelRuntimeCoordinator {
     // UI 也直接读 `installer.installStates`。Coordinator 这里不重复持有,避免
     // 双源数据漂移。如果 v2 引入 SHA256 校验/verifying 中间态,会从这里收回。
 
-    /// Active session 运行时状态
+    /// Active session 运行时状态（由共享包 `GenerationRecoveryCoordinator` 统一驱动）
     public private(set) var sessionState: RuntimeSessionState = .idle
 
     /// 当前生成事务 (nil = 无活跃生成)
@@ -60,9 +89,9 @@ public final class ModelRuntimeCoordinator {
     /// 指定模型是否必须先有本地资产才能 load。远程端点和系统模型不需要。
     private let requiresLocalArtifact: (String) -> Bool
 
-    /// 最后一次成功 load/switch 使用的 backend。
-    /// 用于 generating → ready 和 cancel → ready 回退时恢复 backend 信息。
-    private var lastKnownBackend: String = "cpu"
+    /// 共享包中的跨平台生成事务与卡死恢复状态机
+    @ObservationIgnored
+    private let recoveryCoordinator: GenerationRecoveryCoordinator
 
     private let generationTerminationTimeout: TimeInterval = 8
 
@@ -81,40 +110,8 @@ public final class ModelRuntimeCoordinator {
 
     private let log = Logger(subsystem: "PhoneClaw", category: "Coordinator")
 
-    public enum CancelGenerationResult: Equatable, Sendable {
-        case noActiveTransaction
-        case completed
-        case deferred
-        case isolated
-
-        public var canStartNewRuntime: Bool {
-            switch self {
-            case .noActiveTransaction, .completed:
-                return true
-            case .deferred, .isolated:
-                return false
-            }
-        }
-    }
-
-    public enum UnloadResult: Equatable, Sendable {
-        case noActiveRuntime
-        case unloaded
-        case deferred(CancelGenerationResult)
-
-        public var canStartNewRuntime: Bool {
-            switch self {
-            case .noActiveRuntime, .unloaded:
-                return true
-            case .deferred(let result):
-                return result.canStartNewRuntime
-            }
-        }
-
-        public var canRemoveRuntimeFiles: Bool {
-            canStartNewRuntime
-        }
-    }
+    public typealias CancelGenerationResult = GenerationCancelResult
+    public typealias UnloadResult = GenerationUnloadResult
 
     // MARK: - Init
 
@@ -126,6 +123,12 @@ public final class ModelRuntimeCoordinator {
         self.inference = inference
         self.installer = installer
         self.requiresLocalArtifact = requiresLocalArtifact
+        let adapter = InferenceGenerationBackendAdapter(inference: inference)
+        self.recoveryCoordinator = GenerationRecoveryCoordinator(
+            backend: adapter,
+            terminationTimeout: generationTerminationTimeout
+        )
+        configureRecoveryCoordinatorCallbacks()
         configureLifecycleObservers()
     }
 
@@ -193,8 +196,7 @@ public final class ModelRuntimeCoordinator {
             try await inference.load(modelID: modelID)
 
             // Transition: loading → ready
-            lastKnownBackend = backend
-            transition(to: .ready(modelID: modelID, backend: backend))
+            transition(to: .ready(modelID: modelID, backend: backend), lastKnownBackend: backend)
             log.info("load(\(modelID, privacy: .public)) → ready")
         } catch {
             // Transition: loading → failed
@@ -236,8 +238,7 @@ public final class ModelRuntimeCoordinator {
         do {
             inference.setPreferredBackend(newBackend)
             try await inference.load(modelID: modelID)
-            lastKnownBackend = newBackend
-            transition(to: .ready(modelID: modelID, backend: newBackend))
+            transition(to: .ready(modelID: modelID, backend: newBackend), lastKnownBackend: newBackend)
             log.info("switchBackend → ready on \(newBackend, privacy: .public)")
         } catch {
             // Switch failed — offer recovery to original backend
@@ -272,9 +273,7 @@ public final class ModelRuntimeCoordinator {
             "Previous transaction \(currentTransaction?.id.uuidString ?? "?") still active"
         )
 
-        let txn = GenerationTransaction(modelID: modelID)
-        currentTransaction = txn
-        transition(to: .generating(modelID: modelID, txnID: txn.id))
+        let txn = recoveryCoordinator.beginGeneration(modelID: modelID)
         log.info("beginGeneration txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
         return txn
     }
@@ -285,22 +284,18 @@ public final class ModelRuntimeCoordinator {
     /// while the coordinator is no longer `.ready`. In TestFlight/release that
     /// must be a rejected turn, not a process abort.
     public func beginGenerationIfPossible() -> GenerationTransaction? {
-        guard case .ready(let modelID, _) = sessionState else {
-            log.warning("beginGeneration rejected: sessionState=\(String(describing: self.sessionState), privacy: .public)")
+        guard let txn = recoveryCoordinator.beginGenerationIfPossible() else {
+            if case .ready = sessionState {
+                if let currentTransaction, !currentTransaction.isTerminal {
+                    log.warning("beginGeneration rejected: transaction \(currentTransaction.id.uuidString.prefix(8), privacy: .public) still active")
+                } else if isAppInBackground, !shouldAllowBackgroundGPUExecution() {
+                    log.warning("beginGeneration rejected: background Metal GPU execution is not exempt")
+                }
+            } else {
+                log.warning("beginGeneration rejected: sessionState=\(String(describing: self.sessionState), privacy: .public)")
+            }
             return nil
         }
-        if let currentTransaction, !currentTransaction.isTerminal {
-            log.warning("beginGeneration rejected: transaction \(currentTransaction.id.uuidString.prefix(8), privacy: .public) still active")
-            return nil
-        }
-        if isAppInBackground, !shouldAllowBackgroundGPUExecution() {
-            log.warning("beginGeneration rejected: background Metal GPU execution is not exempt")
-            return nil
-        }
-
-        let txn = GenerationTransaction(modelID: modelID)
-        currentTransaction = txn
-        transition(to: .generating(modelID: modelID, txnID: txn.id))
         log.info("beginGeneration txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
         return txn
     }
@@ -317,67 +312,20 @@ public final class ModelRuntimeCoordinator {
         minimumAge: TimeInterval,
         reason: String
     ) async -> GenerationTransaction? {
-        guard let txn = currentTransaction,
-              !txn.isTerminal,
-              txn.elapsed >= minimumAge else {
+        guard let txn = await recoveryCoordinator.recoverStuckGenerationIfBackendIdle(
+            minimumAge: minimumAge,
+            reason: reason
+        ) else {
             return nil
         }
 
-        if inference.isGenerating {
-            inference.cancel()
-            let terminationResult = await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
-            switch terminationResult {
-            case .terminated:
-                break
-            case .timedOut:
-                if !inference.isGenerating {
-                    txn.markTerminated(reason: .error(reason))
-                    break
-                }
-                let timeoutResult = await waitOneMoreWindowIfStillPrefilling(
-                    txn,
-                    operation: "recoverStuckGenerationIfBackendIdle"
-                )
-                if timeoutResult == .terminated {
-                    break
-                }
-                if timeoutResult == .cancelled {
-                    if !inference.isGenerating {
-                        txn.markTerminated(reason: .error(reason))
-                        break
-                    }
-                    log.warning("recoverStuckGenerationIfBackendIdle cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
-                    return txn
-                }
-                if !inference.isGenerating {
-                    txn.markTerminated(reason: .error(reason))
-                    break
-                }
-                await abandonTimedOutGeneration(
-                    txn,
-                    message: "Generation timed out and the runtime was isolated. Restart the app before retrying.",
-                    logDetail: "recoverStuckGenerationIfBackendIdle reason=\(reason)"
-                )
-                return txn
-            case .cancelled:
-                if !inference.isGenerating {
-                    txn.markTerminated(reason: .error(reason))
-                    break
-                }
-                log.warning("recoverStuckGenerationIfBackendIdle cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
-                return txn
-            }
+        if case .ready = sessionState {
+            log.warning("recovered stuck transaction \(txn.id.uuidString.prefix(8), privacy: .public), reason=\(reason, privacy: .public)")
+        } else if case .failed = sessionState {
+            log.error("recoverStuckGenerationIfBackendIdle reason=\(reason, privacy: .public) timed out for txn=\(txn.id.uuidString.prefix(8), privacy: .public); runtime isolated")
         } else {
-            txn.markTerminated(reason: .error(reason))
+            log.warning("recoverStuckGenerationIfBackendIdle cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
         }
-
-        if txn.didBeginStreaming {
-            await inference.resetKVSession()
-        }
-        if case .generating(let modelID, _) = sessionState {
-            transition(to: .ready(modelID: modelID, backend: lastKnownBackend))
-        }
-        log.warning("recovered stuck transaction \(txn.id.uuidString.prefix(8), privacy: .public), reason=\(reason, privacy: .public)")
         return txn
     }
 
@@ -385,16 +333,14 @@ public final class ModelRuntimeCoordinator {
     ///
     /// 调用方在 stream 结束后调用此方法。内部会检查 transaction 是否已 terminal。
     public func completeGeneration() {
-        guard let txn = currentTransaction, txn.isTerminal else {
-            log.warning("completeGeneration() called but transaction not terminal")
+        guard recoveryCoordinator.completeGeneration() else {
+            if let txn = currentTransaction, !txn.isTerminal {
+                log.warning("completeGeneration() called but transaction not terminal")
+            } else {
+                log.warning("completeGeneration() called in wrong state: \(String(describing: self.sessionState), privacy: .public)")
+            }
             return
         }
-        guard case .generating(let modelID, _) = sessionState else {
-            log.warning("completeGeneration() called in wrong state: \(String(describing: self.sessionState), privacy: .public)")
-            return
-        }
-
-        transition(to: .ready(modelID: modelID, backend: lastKnownBackend))
         log.info("completeGeneration → ready")
     }
 
@@ -411,94 +357,18 @@ public final class ModelRuntimeCoordinator {
     ///   - txn 已经是 terminal (onComplete 中 finishTurn() 先于本方法执行)
     @discardableResult
     public func cancelCurrentGeneration() async -> CancelGenerationResult {
-        guard let txn = currentTransaction else { return .noActiveTransaction }
-
-        if txn.isTerminal {
-            // onComplete → finishTurn() 已经 terminated 了 txn.
-            // 仍然 reset KV 以确保安全 — stream 此时必定已停止.
-            await inference.resetKVSession()
-        } else {
-            // 判断是否有活跃 stream 需要等待。
-            //
-            // 关键：不能用 txn.state 判断，因为 AgentEngine 的 split-cancel 模式
-            // 会在此方法执行前同步调 txn.cancel()，把 .created/.streaming 都变成
-            // .cancelling。用 didBeginStreaming 区分：
-            //   - true:  begin() 曾被调用 → inference.generate() 已跑 → onComplete
-            //            最终会触发 finishTurn() → markTerminated() → 解除 await
-            //   - false: begin() 从未调用 → stream 从未开始 → 不会有 onComplete →
-            //            必须直接 markTerminated()，否则 await txn.termination 永远挂起
-            let didBeginStreaming = txn.didBeginStreaming
-            let needsStreamWait = didBeginStreaming && inference.isGenerating
-
-            if txn.state != .cancelling {
-                txn.cancel()
-            }
-
-            if needsStreamWait {
-                inference.cancel()
-
-                // 关键：等待 stream 真正终止。若底层不回调, 不能无限挂起。
-                // onComplete → finishTurn() 会 markTerminated(), 解除此 await。
-                let terminationResult = await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
-                switch terminationResult {
-                case .terminated:
-                    break
-                case .timedOut:
-                    if !inference.isGenerating {
-                        txn.markTerminated(reason: .userCancelled)
-                        break
-                    }
-                    let timeoutResult = await waitOneMoreWindowIfStillPrefilling(
-                        txn,
-                        operation: "cancelCurrentGeneration"
-                    )
-                    if timeoutResult == .terminated {
-                        break
-                    }
-                    if timeoutResult == .cancelled {
-                        if !inference.isGenerating {
-                            txn.markTerminated(reason: .userCancelled)
-                            break
-                        }
-                        log.warning("cancelCurrentGeneration wait cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
-                        return .deferred
-                    }
-                    if !inference.isGenerating {
-                        txn.markTerminated(reason: .userCancelled)
-                        break
-                    }
-                    await abandonTimedOutGeneration(
-                        txn,
-                        message: "Generation cancellation timed out and the runtime was isolated. Restart the app before retrying.",
-                        logDetail: "cancelCurrentGeneration"
-                    )
-                    return .isolated
-                case .cancelled:
-                    if !inference.isGenerating {
-                        txn.markTerminated(reason: .userCancelled)
-                        break
-                    }
-                    log.warning("cancelCurrentGeneration wait cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
-                    return .deferred
-                }
-
-                // stream 已终止，reset KV
-                await inference.resetKVSession()
-            } else {
-                // Stream never started, or the backend already stopped before the
-                // coordinator observed completion — mark terminated directly.
-                txn.markTerminated(reason: .userCancelled)
-                if didBeginStreaming {
-                    await inference.resetKVSession()
-                }
-            }
+        let result = await recoveryCoordinator.cancelCurrentGeneration()
+        switch result {
+        case .noActiveTransaction:
+            break
+        case .completed:
+            log.info("cancelCurrentGeneration complete")
+        case .deferred:
+            log.warning("cancelCurrentGeneration wait cancelled while backend is still generating")
+        case .isolated:
+            log.error("cancelCurrentGeneration timed out; runtime isolated")
         }
-
-        if case .generating(let modelID, _) = sessionState {
-            transition(to: .ready(modelID: modelID, backend: lastKnownBackend))
-        }
-        log.info("cancelCurrentGeneration complete")
-        return .completed
+        return result
     }
 
     // MARK: - Unload
@@ -508,27 +378,16 @@ public final class ModelRuntimeCoordinator {
     /// 状态流: ready → unloading → idle
     @discardableResult
     public func unload() async -> UnloadResult {
-        switch sessionState {
-        case .idle:
-            return .noActiveRuntime
-        case .generating:
-            let cancelResult = await cancelCurrentGeneration()
-            guard cancelResult.canStartNewRuntime else {
-                log.warning("unload deferred: active generation cancellation result=\(String(describing: cancelResult), privacy: .public)")
-                return .deferred(cancelResult)
-            }
-        default:
+        let result = await recoveryCoordinator.unload()
+        switch result {
+        case .noActiveRuntime:
             break
+        case .unloaded:
+            log.info("unload → idle")
+        case .deferred(let cancelResult):
+            log.warning("unload deferred: active generation cancellation result=\(String(describing: cancelResult), privacy: .public)")
         }
-
-        if let modelID = sessionState.activeModelID {
-            transition(to: .unloading(modelID: modelID))
-        }
-
-        await inference.unloadAsync()
-        transition(to: .idle)
-        log.info("unload → idle")
-        return .unloaded
+        return result
     }
 
     // MARK: - Recovery
@@ -563,47 +422,28 @@ public final class ModelRuntimeCoordinator {
 
     // MARK: - Private
 
-    private func transition(to newState: RuntimeSessionState) {
-        if let error = RuntimeSessionTransition.validate(from: sessionState, to: newState) {
-            log.fault("Invalid state transition: \(String(describing: self.sessionState), privacy: .public) → \(String(describing: newState), privacy: .public): \(error, privacy: .public)")
-            assertionFailure(error)
-            // In release, force the transition anyway to avoid deadlocking
+    private func configureRecoveryCoordinatorCallbacks() {
+        recoveryCoordinator.canBeginGeneration = { [weak self] in
+            guard let self else { return false }
+            return !self.isAppInBackground || self.shouldAllowBackgroundGPUExecution()
         }
-        sessionState = newState
+        recoveryCoordinator.onStateWillTransition = { [weak self] oldState, newState in
+            guard let self else { return }
+            if let error = RuntimeSessionTransition.validate(from: oldState, to: newState) {
+                self.log.fault("Invalid state transition: \(String(describing: oldState), privacy: .public) → \(String(describing: newState), privacy: .public): \(error, privacy: .public)")
+                assertionFailure(error)
+                // In release, force the transition anyway to avoid deadlocking
+            }
+        }
+        recoveryCoordinator.onStateDidChange = { [weak self] newState, txn in
+            guard let self else { return }
+            self.sessionState = newState
+            self.currentTransaction = txn
+        }
     }
 
-    private func abandonTimedOutGeneration(
-        _ txn: GenerationTransaction,
-        message: String,
-        logDetail: String
-    ) async {
-        let runtimeError = RuntimeError(
-            message: message,
-            category: .other,
-            recoveryOptions: []
-        )
-
-        if currentTransaction?.id == txn.id {
-            currentTransaction = nil
-        }
-        if case .generating = sessionState {
-            transition(to: .failed(runtimeError))
-        }
-
-        await inference.abandonActiveRuntime(reason: message)
-        log.error("\(logDetail, privacy: .public) timed out for txn=\(txn.id.uuidString.prefix(8), privacy: .public); runtime isolated")
-    }
-
-    private func waitOneMoreWindowIfStillPrefilling(
-        _ txn: GenerationTransaction,
-        operation: String
-    ) async -> GenerationTransaction.WaitForTerminationResult {
-        guard !txn.didReceiveFirstToken else {
-            return .timedOut
-        }
-
-        log.warning("\(operation, privacy: .public) timed out before first token for txn=\(txn.id.uuidString.prefix(8), privacy: .public); waiting one more bounded window")
-        return await txn.waitForTerminationResult(timeout: generationTerminationTimeout)
+    private func transition(to newState: RuntimeSessionState, lastKnownBackend: String? = nil) {
+        recoveryCoordinator.transitionSessionState(to: newState, lastKnownBackend: lastKnownBackend)
     }
 
     // MARK: - Background GPU Guard (Live & LiveLand Exempt)

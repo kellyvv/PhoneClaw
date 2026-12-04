@@ -254,11 +254,12 @@ public final class ToolContractRegistry {
 
     public func register(_ descriptor: ToolContractDescriptor) {
         tools[descriptor.name] = descriptor
+        let normalizedCanonical = Self.normalizeLookupKey(descriptor.name)
+        if !normalizedCanonical.isEmpty && normalizedCanonical != descriptor.name {
+            aliasIndex[normalizedCanonical] = descriptor.name
+        }
         for alias in descriptor.aliases {
-            let normalizedAlias = alias
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "_", with: "-")
-                .lowercased()
+            let normalizedAlias = Self.normalizeLookupKey(alias)
             guard !normalizedAlias.isEmpty else { continue }
             aliasIndex[normalizedAlias] = descriptor.name
         }
@@ -275,10 +276,8 @@ public final class ToolContractRegistry {
     }
 
     public func canonicalName(for rawName: String) -> String? {
-        let normalized = rawName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "_", with: "-")
-            .lowercased()
+        let normalized = Self.normalizeLookupKey(rawName)
+        guard !normalized.isEmpty else { return nil }
         if tools[normalized] != nil { return normalized }
         if let mapped = aliasIndex[normalized] { return mapped }
         return nil
@@ -290,6 +289,13 @@ public final class ToolContractRegistry {
 
     public func phoneGroundContract(for toolName: String) -> PhoneGroundToolContract? {
         find(name: toolName)?.phoneGroundContract
+    }
+
+    private static func normalizeLookupKey(_ rawName: String) -> String {
+        rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
     }
 }
 
