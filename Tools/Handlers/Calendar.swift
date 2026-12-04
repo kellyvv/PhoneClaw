@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import PhoneClawCore
 
 enum CalendarTools {
     private static let calendarContract = PhoneGroundToolContract(

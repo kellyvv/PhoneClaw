@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - Skill Registry (有状态: 注册/查询/启用/保存)
 //
@@ -6,24 +7,41 @@ import Foundation
 // 解析和 bundle 读取由无状态的 SkillLoader (SkillLoader.swift) 提供。
 
 class SkillRegistry {
+    static let disabledSkillIDsDefaultsKey = DisabledSkillDefaultsStore.defaultDisabledSkillIDsKey
+
     private static var didLogSuccessfulValidation = false
 
-    private static let skillAliases: [String: String] = [
-        "contacts_delete": "contacts",
-        "contacts-delete": "contacts"
-    ]
+    private static let skillAliases: [String: String] = DisabledSkillDefaultsStore.defaultSkillAliases
 
     /// 用户编辑的 override 目录 (runtime 可写)
     let overridesDirectory: URL
 
-    /// Registry: skill id -> SkillDefinition
+    private var disabledSkillStore: DisabledSkillDefaultsStore
+
+    /// Registry: skill id -> SkillDefinition (唯一事实源)
     private var skills: [String: SkillDefinition] = [:]
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        self.overridesDirectory = appSupport.appendingPathComponent("PhoneClaw/skills", isDirectory: true)
-        try? FileManager.default.createDirectory(at: overridesDirectory, withIntermediateDirectories: true)
-        registerBuiltInSkills()
+    init(
+        userDefaults: UserDefaults = .standard,
+        overridesDirectory: URL? = nil,
+        registerBuiltIns: Bool = true
+    ) {
+        self.disabledSkillStore = DisabledSkillDefaultsStore(
+            userDefaults: userDefaults,
+            defaultsKey: Self.disabledSkillIDsDefaultsKey,
+            aliases: Self.skillAliases
+        )
+
+        if let overridesDirectory {
+            self.overridesDirectory = overridesDirectory
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            self.overridesDirectory = appSupport.appendingPathComponent("PhoneClaw/skills", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: self.overridesDirectory, withIntermediateDirectories: true)
+        if registerBuiltIns {
+            registerBuiltInSkills()
+        }
     }
 
     // MARK: - 公开 API
@@ -34,29 +52,38 @@ class SkillRegistry {
         Array(skills.values).sorted { $0.id < $1.id }
     }
 
+    /// 返回当前已启用的技能定义列表。
+    func enabledDefinitions() -> [SkillDefinition] {
+        discoverSkills().filter { isSkillEnabled($0.id) }
+    }
+
+    /// 唯一权威的技能启用态查询入口。
+    func isSkillEnabled(_ skillId: String) -> Bool {
+        let id = canonicalSkillId(for: skillId)
+        guard let def = skills[id] else { return false }
+        return disabledSkillStore.isSkillEnabled(skillID: id, metadataDisabled: def.metadata.disabled)
+    }
+
     /// 返回 skill body (register 时已解析, 直接从 cache 返回)
     func loadBody(skillId: String) -> String? {
         let id = canonicalSkillId(for: skillId)
         return skills[id]?.body
     }
 
-    /// 用户保存 SKILL.md。写到 override 目录, 重新 parse 并更新 registry。
+    /// 用户保存 SKILL.md。写到 override 目录, 重新 parse 并通过 register(_:) 按唯一事实源规则更新。
     func saveSkill(skillId: String, content: String) throws {
-        let dir = overridesDirectory.appendingPathComponent(skillId, isDirectory: true)
+        let canonicalID = canonicalSkillId(for: skillId)
+        let dir = overridesDirectory.appendingPathComponent(canonicalID, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("SKILL.md")
         try content.write(to: file, atomically: true, encoding: .utf8)
 
-        // 重新 parse 并更新 registry (保持原 isEnabled)
-        if var def = SkillLoader.parseDefinition(id: skillId, content: content, filePath: file) {
-            if let existing = skills[skillId] {
-                def.isEnabled = existing.isEnabled
-            }
-            skills[skillId] = def
+        if let def = SkillLoader.parseDefinition(id: canonicalID, content: content, filePath: file) {
+            register(def)
         }
     }
 
-    /// 重载所有 (清空 registry 并重新注册)
+    /// 重载所有 (清空 registry 并重新注册，启用态自动沿用唯一事实源计算)
     func reloadAll() -> [SkillDefinition] {
         skills.removeAll()
         registerBuiltInSkills()
@@ -76,24 +103,37 @@ class SkillRegistry {
         skills[canonicalSkillId(for: skillId)]
     }
 
-    /// 更新启用状态
+    /// 更新启用状态并立即原子持久化至 UserDefaults
     func setEnabled(_ skillId: String, enabled: Bool) {
-        skills[canonicalSkillId(for: skillId)]?.isEnabled = enabled
+        let canonicalID = disabledSkillStore.setEnabled(skillId, enabled: enabled)
+        if var def = skills[canonicalID] {
+            def.isEnabled = disabledSkillStore.isSkillEnabled(
+                skillID: canonicalID,
+                metadataDisabled: def.metadata.disabled
+            )
+            skills[canonicalID] = def
+        }
     }
 
     /// 别名归一化 (例如 "contacts_delete" -> "contacts")
     func canonicalSkillId(for skillId: String) -> String {
-        Self.skillAliases[skillId] ?? skillId
+        disabledSkillStore.canonicalSkillID(for: skillId)
     }
 
     // MARK: - 注册 API (core)
 
     /// 核心注册 API。传入一个 SkillDefinition 就注册进 registry。
     ///
-    /// 来源无感知: bundle / 下载 / import / in-app 创建 都走同一个入口。
-    /// 未来支持运行时动态添加 skill 时, caller 构造 SkillDefinition 后直接调用。
+    /// 来源无感知: bundle / 下载 / import / in-app 创建 都走同一个入口，
+    /// 并统一按 `!definition.metadata.disabled && !disabledSkillIDs.contains(canonicalID)` 计算启用态。
     func register(_ definition: SkillDefinition) {
-        skills[definition.id] = definition
+        let canonicalID = canonicalSkillId(for: definition.id)
+        var resolvedDefinition = definition
+        resolvedDefinition.isEnabled = disabledSkillStore.isSkillEnabled(
+            skillID: canonicalID,
+            metadataDisabled: definition.metadata.disabled
+        )
+        skills[canonicalID] = resolvedDefinition
     }
 
     // MARK: - Built-in 注册 (从 bundle)

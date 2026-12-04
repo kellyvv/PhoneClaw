@@ -20,14 +20,8 @@ extension AgentEngine {
     }
 
     func reloadSkills() {
-        let enabledState = Dictionary(uniqueKeysWithValues: skillEntries.map { ($0.id, $0.isEnabled) })
+        _ = skillRegistry.reloadAll()
         loadSkillEntries()
-        for i in skillEntries.indices {
-            if let wasEnabled = enabledState[skillEntries[i].id] {
-                skillEntries[i].isEnabled = wasEnabled
-                skillRegistry.setEnabled(skillEntries[i].id, enabled: wasEnabled)
-            }
-        }
     }
 
     // MARK: - Skill 查找（文件驱动）
@@ -68,8 +62,7 @@ extension AgentEngine {
 
     func handleLoadSkill(skillName: String) -> String? {
         let resolvedSkillName = skillRegistry.canonicalSkillId(for: skillName)
-        guard let entry = skillEntries.first(where: { $0.id == resolvedSkillName }),
-              entry.isEnabled else {
+        guard skillRegistry.isSkillEnabled(resolvedSkillName) else {
             return nil
         }
         return skillRegistry.loadBody(skillId: resolvedSkillName)
@@ -609,15 +602,22 @@ extension AgentEngine {
     }
 
     func setAllSkills(enabled: Bool) {
-        let ids = skillEntries.map(\.id)
-        ids.forEach { setSkill(id: $0, enabled: enabled) }
+        let ids = skillRegistry.discoverSkills().map(\.id)
+        for id in ids {
+            skillRegistry.setEnabled(id, enabled: enabled)
+        }
+        loadSkillEntries()
     }
 
     func setSkill(id: String, enabled: Bool) {
-        if let index = skillEntries.firstIndex(where: { $0.id == id }) {
-            skillEntries[index].isEnabled = enabled
+        let canonicalID = skillRegistry.canonicalSkillId(for: id)
+        skillRegistry.setEnabled(canonicalID, enabled: enabled)
+        let resolvedEnabled = skillRegistry.isSkillEnabled(canonicalID)
+        if let index = skillEntries.firstIndex(where: { $0.id == canonicalID }) {
+            skillEntries[index].isEnabled = resolvedEnabled
+        } else {
+            loadSkillEntries()
         }
-        skillRegistry.setEnabled(id, enabled: enabled)
     }
 
     // MARK: - 重试

@@ -3,32 +3,25 @@ import AVFoundation
 import CoreML
 import FluidAudio
 
-// MARK: - VAD Service
-//
-// 封装 FluidAudio 的 Silero VAD, 实时检测语音活动。
-// 通过 LiveAudioIO.audioInputHandler 接收 16kHz 采样 (不自建 engine, 不装 tap)。
-// startListening: 设置 handler → VAD 开始处理
-// stopListening:  清除 handler → VAD 停止处理 (engine 和 tap 不受影响)
-//
-// Chunk processing is strictly serialized via AsyncStream to guarantee:
-// 1. streamState is never read/written concurrently
-// 2. Callback ordering (prob → event) is deterministic per-chunk
-// 3. Probability values arrive in audio-temporal order
+// MARK: - 音频输入流协议
 
-// MARK: - LiveVADConfig
+protocol AudioInputStreaming: AnyObject {
+    var audioInputHandler: (([Float]) -> Void)? { get set }
+}
 
-/// Parameterized VAD configuration for Live Mode.
-/// Only exposes parameters that are actually passed to VadSegmentationConfig
-/// in the streaming path. Note:
-/// - `threshold`: set at VadManager init time, not changeable per-chunk.
-/// - `minSpeechDuration`: only used by offline segmentation, not streaming.
+// MARK: - VAD 配置
+
+/// 实时语音活动检测配置，仅暴露流式处理路径实际使用的参数。
 struct LiveVADConfig {
-    // Updated from 0.75 → 0.2 to match VAD_STOP_SECS (vad_analyzer.py).
-    // This change is valid only after VADAnalyzerProtocol/VADController boundary
-    // is established (Stage C). stopSecs is now owned at the protocol level.
     var minSilenceDuration: TimeInterval = 0.2
     var speechPadding: TimeInterval = 0.1
 }
+
+// MARK: - VAD 服务
+//
+// 封装 FluidAudio 的 Silero VAD，实时检测语音活动。
+// 通过 AudioInputStreaming.audioInputHandler 接收 16kHz 采样（不自建引擎、不挂载 tap）。
+// 所有分片通过 AsyncStream 串行处理，确保状态读写与回调时序确定。
 
 @Observable
 class VADService {
@@ -42,49 +35,53 @@ class VADService {
     private(set) var state: State = .idle
     private(set) var isAvailable = false
 
-    // MARK: - Callbacks
+    // MARK: - 回调
 
     var onSpeechStart: (() -> Void)?
     var onSpeechEnd: (([Float]) -> Void)?
 
-    /// Per-chunk probability callback. Fires for every processed chunk.
-    /// Used by LiveModeEngine for barge-in confirmation.
+    /// 每帧概率回调，保证早于语音起止事件触发，供打断逻辑使用。
     var onProbabilityUpdate: ((Float) -> Void)?
 
-    /// Delivers every speech chunk in order, including the trigger chunk.
-    /// Used by LiveModeEngine to feed streaming ASR while deciding whether
-    /// a new user turn has enough semantic content to interrupt the bot.
+    /// 按时间顺序输出语音分片，在 speechStart 事件之后触发，供流式识别使用。
     var onSpeechChunk: (([Float]) -> Void)?
 
-    // MARK: - Configuration
+    // MARK: - 配置
 
     var liveConfig = LiveVADConfig()
 
-    // MARK: - Dependencies
+    // MARK: - 依赖与内部状态
 
+    private let logTag: String
     private var vadManager: VadManager?
     private var streamState: VadStreamState?
-    private weak var audioIO: LiveAudioIO?
+    private weak var audioIO: (any AudioInputStreaming)?
     private var recordedSamples: [Float] = []
     private var pendingSamples: [Float] = []
 
     private let sampleRate = VadManager.sampleRate
     private let chunkSize = VadManager.chunkSize
 
-    /// 串行队列保护 pendingSamples, 避免 audio tap 并发竞争
+    /// 串行队列保护 pendingSamples，避免音频回调线程竞争
     private let processingQueue = DispatchQueue(label: "com.phoneclaw.vad.processing")
 
-    /// Serial chunk pipeline — replaces per-chunk Task spawning
+    /// 串行分片管线
     private var chunkContinuation: AsyncStream<[Float]>.Continuation?
     private var chunkProcessingTask: Task<Void, Never>?
 
-    // MARK: - Lifecycle
+    // MARK: - 初始化
+
+    init(logTag: String = "[VAD]") {
+        self.logTag = logTag
+    }
+
+    // MARK: - 生命周期
 
     func initialize() async {
+        // 幂等防重入守卫：模型就绪时直接跳过重复加载
+        if isAvailable, vadManager != nil { return }
+
         do {
-            // Use pre-downloaded VAD model from unified LIVE download path.
-            // Model: silero-vad-unified-256ms-v6.0.0.mlmodelc (CoreML, Silero VAD v6)
-            // Downloaded via settings page alongside ASR + TTS.
             let manager: VadManager
             if let vadDir = LiveModelDefinition.resolve(for: LiveModelDefinition.vad) {
                 let modelPath = vadDir.appendingPathComponent("silero-vad-unified-256ms-v6.0.0.mlmodelc")
@@ -92,27 +89,25 @@ class VADService {
                 config.computeUnits = .cpuAndNeuralEngine
                 let mlModel = try MLModel(contentsOf: modelPath, configuration: config)
                 manager = VadManager(vadModel: mlModel)
-                print("[VAD] Using pre-downloaded model at \(vadDir.path)")
+                print("\(logTag) Using pre-downloaded model at \(vadDir.path)")
             } else {
-                // Fallback: let FluidAudio auto-download (legacy path)
-                print("[VAD] ⚠️ Pre-downloaded model not found, falling back to FluidAudio auto-download")
+                print("\(logTag) ⚠️ Pre-downloaded model not found, falling back to FluidAudio auto-download")
                 manager = try await VadManager()
             }
             vadManager = manager
             streamState = await manager.makeStreamState()
             isAvailable = await manager.isAvailable
-            print("[VAD] Initialized, available: \(isAvailable)")
+            print("\(logTag) Initialized, available: \(isAvailable)")
         } catch {
-            print("[VAD] ❌ Init failed: \(error)")
+            print("\(logTag) ❌ Init failed: \(error)")
             isAvailable = false
         }
     }
 
-    /// Start listening by setting the audioInputHandler on the shared engine.
-    /// The engine's permanent tap delivers 16kHz samples; we just start processing them.
-    func startListening(audioIO: LiveAudioIO) async {
+    /// 绑定音频输入源并启动语音活动检测。
+    func startListening(audioIO: any AudioInputStreaming) async {
         guard isAvailable, let vadManager else {
-            print("[VAD] Not available")
+            print("\(logTag) Not available")
             return
         }
 
@@ -122,7 +117,6 @@ class VADService {
         processingQueue.sync { pendingSamples = [] }
         state = .listening
 
-        // Create serial chunk processing pipeline
         let (stream, continuation) = AsyncStream<[Float]>.makeStream()
         chunkContinuation = continuation
         chunkProcessingTask = Task { [weak self] in
@@ -132,15 +126,14 @@ class VADService {
             }
         }
 
-        // Set the handler — audio starts flowing to VAD immediately
         audioIO.audioInputHandler = { [weak self] samples in
             guard let self else { return }
             self.handleAudioInput(samples)
         }
-        print("[VAD] Listening...")
+        print("\(logTag) Listening...")
     }
 
-    /// Stop listening by clearing the handler. Engine and tap keep running.
+    /// 清除输入回调并停止处理，不干扰底层音频引擎运行。
     func stopListening() {
         audioIO?.audioInputHandler = nil
         chunkContinuation?.finish()
@@ -148,22 +141,19 @@ class VADService {
         chunkContinuation = nil
         chunkProcessingTask = nil
         state = .idle
-        print("[VAD] Stopped")
+        print("\(logTag) Stopped")
     }
 
-    // MARK: - Test Seam
+    // MARK: - 测试注入接缝
 
-    /// Inject dependencies for testing. Allows calling processChunk directly
-    /// with both vadManager and streamState initialized.
     internal func injectForTesting(vadManager: VadManager, initialStreamState: VadStreamState) {
         self.vadManager = vadManager
         self.streamState = initialStreamState
     }
 
-    // MARK: - Audio Input (called from LiveAudioIO tap, on audio thread)
+    // MARK: - 音频输入处理
 
     private func handleAudioInput(_ samples: [Float]) {
-        // Extract complete chunks on serial queue
         let chunks: [[Float]] = processingQueue.sync {
             pendingSamples.append(contentsOf: samples)
             var result: [[Float]] = []
@@ -174,22 +164,15 @@ class VADService {
             return result
         }
 
-        // Enqueue to serial pipeline, don't spawn separate Tasks
         for chunk in chunks {
             chunkContinuation?.yield(chunk)
         }
     }
 
-    // MARK: - VAD Processing
+    // MARK: - VAD 推理处理
 
-    /// CALLBACK ORDER CONTRACT:
-    /// For each chunk, onProbabilityUpdate fires BEFORE onSpeechStart/onSpeechEnd.
-    /// If the chunk belongs to speech, onSpeechChunk fires AFTER the speech event.
-    /// This ordering is required by the barge-in logic in LiveModeEngine,
-    /// which depends on turn-start setup happening before the trigger chunk
-    /// is fed into streaming ASR. DO NOT reorder these callbacks without
-    /// updating the corresponding tests.
-    /// See testCallbackOrdering in VADServiceTests.
+    /// 回调顺序契约：
+    /// 每个分片先触发 onProbabilityUpdate，再触发 speechStart / speechEnd，最后如有语音则触发 onSpeechChunk。
     internal func processChunk(_ chunk: [Float]) async {
         guard let vadManager, let currentState = streamState else { return }
 
@@ -203,26 +186,24 @@ class VADService {
             )
             handleStreamingResult(result, chunk: chunk)
         } catch {
-            print("[VAD] ❌ Process error: \(error)")
+            print("\(logTag) ❌ Process error: \(error)")
         }
     }
 
-    /// Shared result handler used by runtime processing and unit tests.
-    /// Keeps callback ordering and sample accumulation semantics in one place.
     internal func handleStreamingResult(_ result: VadStreamResult, chunk: [Float]) {
         streamState = result.state
 
-        // ① Probability FIRST — barge-in contract requires this ordering
+        // ① 概率回调优先触发
         onProbabilityUpdate?(result.probability)
 
-        // ② Event SECOND
+        // ② 状态事件随后触发
         if let event = result.event {
             switch event.kind {
             case .speechStart:
                 state = .speaking
                 recordedSamples = []
                 recordedSamples.append(contentsOf: chunk)
-                print("[VAD] 🎤 Speech start")
+                print("\(logTag) 🎤 Speech start")
                 onSpeechStart?()
                 onSpeechChunk?(chunk)
 
@@ -231,7 +212,7 @@ class VADService {
                 let recorded = recordedSamples
                 recordedSamples = []
                 let duration = Double(recorded.count) / Double(sampleRate)
-                print("[VAD] 🔇 Speech end (\(String(format: "%.1f", duration))s)")
+                print("\(logTag) 🔇 Speech end (\(String(format: "%.1f", duration))s)")
                 onSpeechEnd?(recorded)
             }
         } else if state == .speaking {

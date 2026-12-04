@@ -1,3 +1,4 @@
+import Foundation
 import PhoneClawActivityContract
 import PhoneClawCore
 import PhoneClawRemoteProtocol
@@ -12,47 +13,21 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
             .deletingLastPathComponent() // repo root
     }
 
-    private func source(_ relativePath: String) throws -> String {
-        try String(contentsOf: repoRoot.appendingPathComponent(relativePath), encoding: .utf8)
-    }
-
-    private func coordinatorRecoverySource() throws -> String {
-        let coordinator = try source("LLM/Core/ModelRuntimeCoordinator.swift")
-        guard let start = coordinator.range(of: "public func recoverStuckGenerationIfBackendIdle("),
-              let end = coordinator.range(of: "\n    /// 当前 transaction", range: start.upperBound..<coordinator.endIndex) else {
-            XCTFail("recoverStuckGenerationIfBackendIdle source boundary not found")
-            return ""
-        }
-        return String(coordinator[start.lowerBound..<end.lowerBound])
-    }
-
     private func fileExists(_ relativePath: String) -> Bool {
         FileManager.default.fileExists(atPath: repoRoot.appendingPathComponent(relativePath).path)
     }
 
-    private func liveModeEngineSource() throws -> String {
-        try source("Live/Core/LiveModeEngine.swift")
+    private func loadSkillMarkdown(id: String) throws -> ParsedSkillDefinition {
+        let url = repoRoot
+            .appendingPathComponent("Skills")
+            .appendingPathComponent("Library")
+            .appendingPathComponent(id)
+            .appendingPathComponent("SKILL.md")
+        let content = try String(contentsOf: url, encoding: .utf8)
+        return try XCTUnwrap(SkillMarkdownParser.parse(id: id, content: content))
     }
 
-    private func liveLandWidgetSource() throws -> String {
-        try [
-            source("LiveLand/Widget/PhoneClawLiveActivityWidget.swift"),
-            source("LiveLand/Widget/LiveLandLauncherWidgets.swift")
-        ].joined(separator: "\n")
-    }
-
-    private func liveModeCoverSource(in contentView: String) -> String {
-        guard let afterLiveModeCover = contentView
-            .components(separatedBy: ".fullScreenCover(isPresented: $showLiveMode)")
-            .dropFirst()
-            .first
-        else {
-            return ""
-        }
-        return afterLiveModeCover
-            .components(separatedBy: ".fullScreenCover(isPresented: $showConfigurations")
-            .first ?? afterLiveModeCover
-    }
+    // MARK: - 保留静态红线：零裸导入 iOS 27 专属框架
 
     func testProductionSourcesDoNotImportIOS27OnlyFrameworksWithoutGuards() throws {
         let productionDirectories = [
@@ -85,1421 +60,690 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         }
     }
 
-    func testGuardedDirectAnswerBlocksModelIntentFallback() throws {
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-
-        XCTAssertTrue(processInput.contains("guardedRouteBlocksModelIntent"))
-        XCTAssertTrue(processInput.contains("!guardedRouteBlocksModelIntent"))
-        XCTAssertTrue(processInput.contains("guardedRouteDecision?.action == .answerDirectly"))
-    }
-
-    func testRemoteGatewaySecretsStayOutOfUserDefaultsAndPairingChecksOrigin() throws {
-        // 1. 真实行为校验：Keychain 服务名常量、PairedDevice 编解码不含 token、PairOriginPolicy 规则
-        XCTAssertEqual(KeychainServiceNames.remoteBindings, "ai.phoneclaw.remote.bindings")
-        XCTAssertEqual(KeychainServiceNames.gatewayPairedDevices, "ai.phoneclaw.gateway.pairedDevices")
-        XCTAssertEqual(KeychainServiceNames.gatewayProviders, "ai.phoneclaw.gateway.providers")
-        XCTAssertEqual(BindingStore.defaultsKey, "PhoneClaw.remote.bindings")
-
-        let device = PairedDevice(
-            id: "device-test-1",
-            name: "Test iPhone",
-            pairedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            lastSeenAt: Date(timeIntervalSince1970: 1_700_000_120),
-            token: "super-secret-token"
-        )
-        let encodedDevice = try JSONEncoder().encode(device)
-        let deviceObject = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedDevice) as? [String: Any])
-        XCTAssertNil(deviceObject["token"])
-        XCTAssertEqual(deviceObject["id"] as? String, "device-test-1")
-        let decodedDevice = try JSONDecoder().decode(PairedDevice.self, from: encodedDevice)
-        XCTAssertEqual(decodedDevice.token, "")
-
-        // 使用独立 UserDefaults 测试替身验证空/待握手密钥绝不触发或保留明文秘密
-        let suiteName = "ai.phoneclaw.tests.remote.\(UUID().uuidString)"
-        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
-
-        let legacyBinding = MacBinding(
-            macID: "mac-test-1",
-            name: "Studio Mac",
-            secret: "(pending-handshake)",
-            boundAt: Date(timeIntervalSince1970: 1_700_000_000),
-            endpoint: "http://127.0.0.1:18080"
-        )
-        isolatedDefaults.set(try JSONEncoder().encode([legacyBinding]), forKey: BindingStore.defaultsKey)
-        let store = BindingStore(defaults: isolatedDefaults)
-        let loaded = store.all()
-        XCTAssertEqual(loaded.count, 1)
-        XCTAssertEqual(loaded.first?.secret, "(pending-handshake)")
-        if let persistedData = isolatedDefaults.data(forKey: BindingStore.defaultsKey),
-           let persistedJSON = String(data: persistedData, encoding: .utf8) {
-            XCTAssertFalse(persistedJSON.contains("(pending-handshake)"))
-        }
-
-        // PairOriginPolicy 来源校验规则
-        XCTAssertTrue(PairOriginPolicy.allows(origin: nil, referer: nil))
-        XCTAssertTrue(PairOriginPolicy.allows(origin: "", referer: ""))
-        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://localhost:5173", referer: nil))
-        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://127.0.0.1:8080", referer: "http://[::1]:8080/pair"))
-        XCTAssertFalse(PairOriginPolicy.allows(origin: "https://evil.example", referer: nil))
-        XCTAssertFalse(PairOriginPolicy.allows(origin: nil, referer: "https://evil.example/pair"))
-        XCTAssertFalse(PairOriginPolicy.allows(origin: "not a url", referer: nil))
-
-        // 2. 源码契约检查（指向迁入共享包与网关后的真实路径）
-        let binding = try source("LLM/Backends/Remote/LANBinding.swift")
-        let remoteBindingStore = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawRemoteProtocol/RemoteBindingStore.swift")
-        let keychainStore = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawRemoteProtocol/KeychainCredentialStore.swift")
-        let gatewayProtocol = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawRemoteProtocol/GatewayProtocol.swift")
-        let gateway = try source("MacGateway/Sources/PhoneClawGateway/MacGateway.swift")
-
-        XCTAssertFalse(binding.contains("RemoteBindingCredentialStore"))
-        XCTAssertTrue(remoteBindingStore.contains("KeychainCredentialStore.save"))
-        XCTAssertTrue(remoteBindingStore.contains("KeychainCredentialStore.load"))
-        XCTAssertTrue(remoteBindingStore.contains("copy.secret = \"\""))
-        XCTAssertTrue(remoteBindingStore.contains("KeychainCredentialStore.delete"))
-
-        XCTAssertTrue(keychainStore.contains("import Security"))
-        XCTAssertTrue(keychainStore.contains("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"))
-        XCTAssertTrue(gateway.contains("GatewayCredentialStore.savePairedDeviceToken"))
-        XCTAssertTrue(gateway.contains("GatewayCredentialStore.loadPairedDeviceToken"))
-        XCTAssertTrue(gateway.contains("GatewayCredentialStore.randomToken()"))
-        XCTAssertTrue(gateway.contains("Failed to persist pairing token"))
-        XCTAssertTrue(gatewayProtocol.contains("case id, name, pairedAt, lastSeenAt"))
-        XCTAssertFalse(gatewayProtocol.contains("case id, name, pairedAt, lastSeenAt, token"))
-
-        XCTAssertTrue(gateway.contains("isAllowedPairOrigin(req)"))
-        XCTAssertTrue(gateway.contains("Pairing origin denied"))
-        XCTAssertTrue(gatewayProtocol.contains("host == \"localhost\" || host == \"127.0.0.1\" || host == \"::1\""))
-    }
-
-    func testStuckGenerationRecoveryCancelsActiveBackendBeforeRecovering() throws {
-        let recovery = try coordinatorRecoverySource()
-
-        XCTAssertTrue(recovery.contains("!txn.isTerminal"))
-        XCTAssertTrue(recovery.contains("txn.elapsed >= minimumAge"))
-        XCTAssertTrue(recovery.contains("if inference.isGenerating {"))
-        XCTAssertTrue(recovery.contains("inference.cancel()"))
-        XCTAssertTrue(recovery.contains("waitForTerminationResult(timeout: generationTerminationTimeout)"))
-        XCTAssertTrue(recovery.contains("case .timedOut:"))
-        XCTAssertTrue(recovery.contains("waitOneMoreWindowIfStillPrefilling("))
-        XCTAssertTrue(recovery.contains("if !inference.isGenerating {"))
-        XCTAssertTrue(recovery.contains("await abandonTimedOutGeneration("))
-        XCTAssertTrue(recovery.contains("case .cancelled:"))
-        XCTAssertTrue(recovery.contains("return nil"))
-    }
-
-    func testStuckGenerationRecoveryOnlyTerminatesTxnAfterBackendStopsAndPreservesKVOrdering() throws {
-        let recovery = try coordinatorRecoverySource()
-
-        XCTAssertTrue(recovery.contains("txn.markTerminated(reason: .error(reason))"))
-        XCTAssertTrue(recovery.contains("if txn.didBeginStreaming {"))
-        XCTAssertTrue(recovery.contains("await inference.resetKVSession()"))
-        XCTAssertTrue(recovery.contains("if case .generating(let modelID, _) = sessionState {"))
-        XCTAssertTrue(recovery.contains("transition(to: .ready(modelID: modelID, backend: lastKnownBackend))"))
-        XCTAssertTrue(recovery.contains("let terminationResult = await txn.waitForTerminationResult(timeout: generationTerminationTimeout)"))
-        XCTAssertTrue(recovery.contains("case .timedOut:"))
-
-        let terminateRange = try XCTUnwrap(recovery.range(of: "txn.markTerminated(reason: .error(reason))"))
-        let resetRange = try XCTUnwrap(recovery.range(of: "await inference.resetKVSession()"))
-        let readyRange = try XCTUnwrap(recovery.range(of: "transition(to: .ready(modelID: modelID, backend: lastKnownBackend))"))
-        XCTAssertLessThan(terminateRange.lowerBound, resetRange.lowerBound)
-        XCTAssertLessThan(resetRange.lowerBound, readyRange.lowerBound)
-
-        let timeoutStart = try XCTUnwrap(recovery.range(of: "case .timedOut:"))
-        let timeoutEnd = try XCTUnwrap(recovery.range(of: "case .cancelled:", range: timeoutStart.upperBound..<recovery.endIndex))
-        let timeoutBranch = String(recovery[timeoutStart.lowerBound..<timeoutEnd.lowerBound])
-        XCTAssertTrue(timeoutBranch.contains("let timeoutResult = await waitOneMoreWindowIfStillPrefilling("))
-        XCTAssertTrue(timeoutBranch.contains("if timeoutResult == .terminated {"))
-        XCTAssertTrue(timeoutBranch.contains("if timeoutResult == .cancelled {"))
-        XCTAssertTrue(timeoutBranch.contains("if !inference.isGenerating {"))
-        XCTAssertTrue(timeoutBranch.contains("txn.markTerminated(reason: .error(reason))"))
-        XCTAssertTrue(timeoutBranch.contains("await abandonTimedOutGeneration("))
-    }
-
-    func testTimedOutGenerationAbandonsRuntimeInsteadOfQueueingUnload() throws {
-        let coordinator = try source("LLM/Core/ModelRuntimeCoordinator.swift")
-        let inferenceService = try source("LLM/Core/InferenceService.swift")
-        let dispatcher = try source("LLM/Backends/BackendDispatcher.swift")
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-        let liteRT = try source("LLM/Backends/LiteRT/LiteRTBackend.swift")
-        let engine = try source("LocalPackages/PhoneClawEngine/Sources/PhoneClawEngine/PhoneClawEngine.swift")
-
-        XCTAssertTrue(coordinator.contains("private let generationTerminationTimeout: TimeInterval = 8"))
-        XCTAssertTrue(coordinator.contains("public enum CancelGenerationResult"))
-        XCTAssertTrue(coordinator.contains("public func cancelCurrentGeneration() async -> CancelGenerationResult"))
-        XCTAssertTrue(coordinator.contains("public enum UnloadResult"))
-        XCTAssertTrue(coordinator.contains("public func unload() async -> UnloadResult"))
-        XCTAssertTrue(coordinator.contains("case deferred"))
-        XCTAssertTrue(coordinator.contains("case isolated"))
-        XCTAssertTrue(coordinator.contains("guard cancelResult.canStartNewRuntime else"))
-        XCTAssertTrue(coordinator.contains("guard unloadResult.canStartNewRuntime else"))
-        XCTAssertTrue(coordinator.contains("return .deferred"))
-        XCTAssertTrue(coordinator.contains("return .isolated"))
-        XCTAssertTrue(coordinator.contains("!txn.didReceiveFirstToken"))
-        XCTAssertTrue(coordinator.contains("await inference.abandonActiveRuntime(reason: message)"))
-        XCTAssertTrue(coordinator.contains("recoveryOptions: []"))
-        XCTAssertFalse(coordinator.contains("Task {\n            await inference.unloadAsync()"))
-
-        XCTAssertTrue(inferenceService.contains("func abandonActiveRuntime(reason: String) async"))
-        XCTAssertTrue(inferenceService.contains("func abandonActiveRuntime(reason: String) async { cancel() }"))
-        XCTAssertTrue(dispatcher.contains("await active.abandonActiveRuntime(reason: reason)"))
-        XCTAssertTrue(processInput.contains("recoveryAction = \"runtime_isolated\""))
-        XCTAssertTrue(processInput.contains("recoveryAction = \"recovery_deferred\""))
-        XCTAssertFalse(processInput.contains("action: recovered == nil ? \"observed\" : \"recovered_backend_idle\""))
-
-        XCTAssertTrue(liteRT.contains("private var runtimePoisonedReason: String?"))
-        XCTAssertTrue(liteRT.contains("func abandonActiveRuntime(reason: String) async"))
-        XCTAssertTrue(liteRT.contains("engine?.abandonAfterStuckGeneration(reason: reason)"))
-        XCTAssertTrue(liteRT.contains("if runtimePoisonedReason != nil {"))
-        XCTAssertTrue(liteRT.contains("throw error"))
-        XCTAssertFalse(liteRT.contains("Task {\n            await inference.unloadAsync()"))
-
-        XCTAssertTrue(engine.contains("private var abandonedAfterStuckGeneration = false"))
-        XCTAssertTrue(engine.contains("public func abandonAfterStuckGeneration(reason: String)"))
-        XCTAssertTrue(engine.contains("guard !isAbandonedAfterStuckGeneration else { return }"))
-        XCTAssertTrue(engine.contains("cancelSessionGeneration()"))
-        XCTAssertTrue(engine.contains("cancelConversation()"))
-    }
-
-    func testStreamLLMMarksEachGenerateAttemptForSlowPrefillRecovery() throws {
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-        let router = try source("Agent/Engine/Router.swift")
-
-        XCTAssertTrue(processInput.contains("func beginStreamAttempt(turnContext: GenerationTurnContext?)"))
-        XCTAssertTrue(processInput.contains("markStreamingStarted(context: turnContext)"))
-        XCTAssertTrue(processInput.contains("coordinator.currentTransaction?.beginStreamAttempt()"))
-        XCTAssertTrue(processInput.contains("""
-        logPromptDiagnostics(label: "streamLLM.headless", prompt: prompt)
-        beginStreamAttempt(turnContext: turnContext)
-        return await withCheckedContinuation
-"""))
-        XCTAssertTrue(processInput.contains("""
-        logPromptDiagnostics(label: "streamLLM.ui", prompt: prompt)
-        beginStreamAttempt(turnContext: turnContext)
-        var buffer = ""
-"""))
-        XCTAssertFalse(router.contains("coordinator.currentTransaction?.begin()"))
-    }
-
-    func testBackgroundDownloadsCanRehydrateColdCompletedTasks() throws {
-        let downloader = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawCore/Download/ResumableAssetDownloader.swift")
-
-        XCTAssertTrue(downloader.contains("BackgroundDownloadTaskContext"))
-        XCTAssertTrue(downloader.contains("task.taskDescription = context.taskDescription"))
-        XCTAssertTrue(downloader.contains("storeColdDownloadedFile(from: location, for: downloadTask)"))
-        XCTAssertTrue(downloader.contains("handleColdTaskCompletion(task: task, error: error)"))
-        XCTAssertTrue(downloader.contains("preserving rehydratable background task"))
-        XCTAssertTrue(downloader.contains("partialBytes == context.rangeOffset"))
-        XCTAssertTrue(downloader.contains("Missing HTTP status for cold range rehydration"))
-        XCTAssertTrue(downloader.contains("statusCode != 206"))
-        XCTAssertFalse(downloader.contains("guard let transfer else { return }"))
-    }
-
-    func testStreamingSessionSaveHasBoundedDebounceAndCleansCursor() throws {
-        let store = try source("Agent/Engine/ChatSessionStore.swift")
-        let engine = try source("Agent/AgentEngine.swift")
-        let lifecycle = try source("Agent/Engine/EngineLifecycle.swift")
-
-        XCTAssertTrue(store.contains("maxPendingSaveInterval: TimeInterval = 3.0"))
-        XCTAssertTrue(store.contains("maxPendingSaveInterval - elapsed"))
-        XCTAssertTrue(store.contains("self.pendingSaveStartedAt = nil"))
-        XCTAssertTrue(engine.contains("messagesForPersistence()"))
-        XCTAssertTrue(engine.contains("message.content.hasSuffix(\"▍\")"))
-        XCTAssertTrue(lifecycle.contains("flushPendingSave(messages: messagesForPersistence())"))
-    }
-
-    func testIOS27FoundationRouterIsAutoEnabledAndFallbackOnly() throws {
-        let flags = try source("Agent/HotfixFeatureFlags.swift")
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-        let router = try source("Agent/Engine/Router.swift")
-        let ios27Router = try source("Agent/Engine/IOS27FoundationSkillRouter.swift")
-
-        XCTAssertTrue(flags.contains("ENABLE_IOS27_FOUNDATION_ROUTER"))
-        XCTAssertTrue(flags.contains("value(for: .enableIOS27FoundationRouter, defaultValue: true)"))
-        XCTAssertTrue(processInput.contains("ios27FoundationSkillRouteDecision"))
-        XCTAssertTrue(processInput.contains("!guardedRouteBlocksModelIntent"))
-        XCTAssertTrue(processInput.contains("!ios27RouteBlocksModelIntent"))
-        XCTAssertTrue(router.contains("shouldAttemptIOS27FoundationSkillRoute"))
-        XCTAssertTrue(router.contains("ios27FoundationSkillCandidates()"))
-        XCTAssertTrue(router.contains("containsRegistryRouteSignal"))
-        XCTAssertTrue(ios27Router.contains("#if canImport(FoundationModels)"))
-        XCTAssertTrue(ios27Router.contains("if #available(iOS 27.0, macOS 27.0, *)"))
-    }
-
-    func testIOS27FoundationRouterIsRegistryDriven() throws {
-        let router = try source("Agent/Engine/Router.swift")
-        let ios27Router = try source("Agent/Engine/IOS27FoundationSkillRouter.swift")
-
-        XCTAssertTrue(ios27Router.contains("struct IOS27FoundationSkillCandidate"))
-        XCTAssertTrue(ios27Router.contains("candidates: [IOS27FoundationSkillCandidate]"))
-        XCTAssertTrue(ios27Router.contains("Available Skills (use the id exactly):"))
-        XCTAssertTrue(ios27Router.contains("isSupportedRoute(candidate:"))
-        XCTAssertTrue(ios27Router.contains("DynamicGenerationSchema("))
-        XCTAssertTrue(ios27Router.contains("GenerationSchema(root: root, dependencies: [])"))
-        XCTAssertTrue(ios27Router.contains("schema: routeSchema"))
-        XCTAssertTrue(ios27Router.contains("anyOf: skillIDChoices"))
-        XCTAssertTrue(ios27Router.contains("normalized != \"none\""))
-        XCTAssertTrue(router.contains("registeredTools(for: entry.id).map"))
-        XCTAssertTrue(router.contains("definition.metadata.triggers"))
-        XCTAssertTrue(router.contains("definition.metadata.examples.map(\\.query)"))
-
-        XCTAssertFalse(router.contains("containsAnyRouteSignal"))
-        XCTAssertFalse(router.contains("\"help me\""))
-        XCTAssertFalse(router.contains("\"创建\", \"添加\", \"新建\""))
-        XCTAssertFalse(ios27Router.contains("- calendar: creates calendar events"))
-        XCTAssertFalse(ios27Router.contains("- reminders: creates reminders"))
-        XCTAssertFalse(ios27Router.contains("- translate: translates text"))
-        XCTAssertFalse(ios27Router.contains(".anyOf([\"calendar\""))
-        XCTAssertFalse(ios27Router.contains("case \"calendar\":"))
-        XCTAssertFalse(ios27Router.contains("case \"reminders\":"))
-        XCTAssertFalse(ios27Router.contains("case \"translate\":"))
-        XCTAssertFalse(ios27Router.contains("dropLast()"))
-        XCTAssertFalse(ios27Router.contains("hasSuffix(\"s\")"))
-        XCTAssertFalse(ios27Router.contains("@Generable(description: \"A PhoneClaw skill routing decision.\")"))
-        XCTAssertFalse(ios27Router.contains("generating: IOS27GeneratedSkillRoute.self"))
-    }
-
-    func testFoundationModelsInferenceServiceStaysBehindRuntimeCompatibilityBoundary() throws {
-        let flags = try source("Agent/HotfixFeatureFlags.swift")
-        let llmTypes = try source("LLM/Core/LLMTypes.swift")
-        let catalog = try source("LLM/Backends/FoundationModels/IOS27FoundationModelsCatalog.swift")
-        let service = try source("LLM/Backends/FoundationModels/IOS27FoundationModelsInferenceService.swift")
-        let dispatcher = try source("LLM/Backends/BackendDispatcher.swift")
-        let liteRTCatalog = try source("LLM/Backends/LiteRT/LiteRTCatalog.swift")
-        let coordinator = try source("LLM/Core/ModelRuntimeCoordinator.swift")
-        let agentEngine = try source("Agent/AgentEngine.swift")
-        let engineLifecycle = try source("Agent/Engine/EngineLifecycle.swift")
-        let settings = try source("UI/ConfigurationsView.swift")
-        let switcher = try source("UI/ContentView.swift")
-
-        XCTAssertTrue(flags.contains("ENABLE_FOUNDATION_MODELS_INFERENCE_SERVICE"))
-        XCTAssertTrue(flags.contains("value(for: .enableFoundationModelsInferenceService, defaultValue: false)"))
-        XCTAssertTrue(flags.contains("ENABLE_FOUNDATION_MODELS_NATIVE_TOOLS"))
-        XCTAssertTrue(flags.contains("value(for: .enableFoundationModelsNativeTools, defaultValue: false)"))
-        XCTAssertTrue(llmTypes.contains("case foundationModels"))
-        XCTAssertTrue(llmTypes.contains("public var requiresLocalArtifact: Bool"))
-        XCTAssertTrue(llmTypes.contains("case .remoteEndpoint, .foundationModels:"))
-        XCTAssertTrue(llmTypes.contains("struct RuntimeToolScope"))
-        XCTAssertTrue(llmTypes.contains("public let toolNames: [String]"))
-
-        XCTAssertTrue(catalog.contains("#if canImport(FoundationModels)"))
-        XCTAssertTrue(catalog.contains("if #available(iOS 27.0, macOS 27.0, *)"))
-        XCTAssertTrue(catalog.contains("SystemLanguageModel.default.availability"))
-        XCTAssertTrue(catalog.contains("id: FoundationModelsCatalog.systemModelID"))
-        XCTAssertTrue(catalog.contains("artifactKind: .foundationModels"))
-
-        XCTAssertTrue(service.contains("final class FoundationModelsInferenceService: InferenceService"))
-        XCTAssertTrue(service.contains("#if canImport(FoundationModels)"))
-        XCTAssertTrue(service.contains("@available(iOS 27.0, macOS 27.0, *)"))
-        XCTAssertTrue(service.contains("LanguageModelSession("))
-        XCTAssertTrue(service.contains("streamResponse("))
-        XCTAssertTrue(service.contains("toolCallingMode: .disallowed"))
-        XCTAssertTrue(service.contains("func generate(prompt: String, runtimeToolScope: RuntimeToolScope)"))
-        XCTAssertTrue(service.contains("runtimeToolScope: runtimeToolScope"))
-        XCTAssertTrue(service.contains("runtimeProfile(fromGemmaPrompt:"))
-        XCTAssertTrue(service.contains("PromptRuntimeProfile.fromGemmaPrompt("))
-        XCTAssertTrue(service.contains("applyingTokenBudget("))
-        XCTAssertTrue(service.contains("maxInputTokens("))
-        XCTAssertTrue(service.contains("profileSessionCache"))
-        XCTAssertTrue(service.contains("profileSession(for: profile"))
-        XCTAssertTrue(service.contains("requestSession("))
-        XCTAssertTrue(service.contains("nativeToolSession(for: profile, runtimeToolScope: runtimeToolScope)"))
-        XCTAssertTrue(service.contains("HotfixFeatureFlags.enableFoundationModelsNativeTools"))
-        XCTAssertTrue(service.contains("ToolRegistry.shared.toolsFor(names: runtimeToolScope.toolNames)"))
-        XCTAssertTrue(service.contains("session: nativeRequest.session"))
-        XCTAssertTrue(service.contains("toolCallingMode: .allowed"))
-        XCTAssertTrue(service.contains("nativeToolBridge: nativeRequest.bridge"))
-        XCTAssertTrue(service.contains("session: profileSession(for: profile, fallback: fallback)"))
-        XCTAssertTrue(service.contains("toolCallingMode: .disallowed"))
-        XCTAssertTrue(service.contains("nativeToolBridge: nil"))
-        XCTAssertTrue(service.contains("nativeToolBridge:"))
-        XCTAssertTrue(service.contains("FoundationModelsNativeToolBridge"))
-        XCTAssertTrue(service.contains("nativeTools"))
-        XCTAssertTrue(service.contains("Instructions(Self.effectiveInstructions(profile.instructions))"))
-        XCTAssertTrue(service.contains("makeSession(instructions:"))
-        XCTAssertTrue(service.contains("LanguageModelSession.Profile"))
-        XCTAssertTrue(service.contains(".model(SystemLanguageModel.default)"))
-        XCTAssertTrue(service.contains(".toolCallingMode(.disallowed)"))
-        XCTAssertTrue(service.contains(".toolCallingMode(.allowed)"))
-        XCTAssertTrue(service.contains(".historyTransform { entries in"))
-        XCTAssertTrue(service.contains("trimTranscriptHistory"))
-        XCTAssertTrue(service.contains("maxTranscriptHistoryEntries"))
-        XCTAssertTrue(service.contains("LanguageModelSession(profile: profile)"))
-        XCTAssertTrue(service.contains("struct PhoneClawFoundationModelsTool: Tool, @unchecked Sendable"))
-        XCTAssertTrue(service.contains("typealias Arguments = GeneratedContent"))
-        XCTAssertTrue(service.contains("let registeredTool: RegisteredTool"))
-        XCTAssertTrue(service.contains("let bridge: FoundationModelsNativeToolBridge"))
-        XCTAssertTrue(service.contains("RuntimeToolCall("))
-        XCTAssertTrue(service.contains("source: .nativeToolCall"))
-        XCTAssertTrue(service.contains("call.textProtocolEnvelope"))
-        XCTAssertTrue(service.contains("phoneclaw_external_execution"))
-        XCTAssertTrue(service.contains("GeneratedContent.generationSchema"))
-        XCTAssertTrue(service.contains("Self.schemaProperties(for: registeredTool)"))
-        XCTAssertTrue(service.contains("jsonParameterProperties(for tool: RegisteredTool)"))
-        XCTAssertTrue(service.contains("colonParameterProperties(for tool: RegisteredTool)"))
-        XCTAssertTrue(service.contains("dynamicSchema(for typeName: String, propertyName: String)"))
-        XCTAssertTrue(service.contains("tool.requiredParameters.contains(name)"))
-        XCTAssertTrue(service.contains("private static func anyValue(from content: GeneratedContent) -> Any?"))
-        XCTAssertTrue(service.contains("@unknown default:"))
-        XCTAssertFalse(service.contains("continuation.yield(next)"))
-        XCTAssertFalse(service.contains("LanguageModelSession(tools:"))
-        XCTAssertFalse(service.contains("normalizedPrompt(fromGemmaPrompt:"))
-        XCTAssertFalse(service.contains("parseGemmaTurns"))
-        XCTAssertFalse(service.contains("allToolNames"))
-        XCTAssertFalse(service.contains(".toolCallingMode(.required)"))
-        XCTAssertFalse(service.contains(".toolCallingMode(.automatic)"))
-        XCTAssertFalse(service.contains("try await executeCanonical(args)"))
-        XCTAssertFalse(service.contains("try await registeredTool.execute(args)"))
-        XCTAssertFalse(service.contains("canonicalToolResult(toolName: registeredTool.name"))
-
-        XCTAssertTrue(dispatcher.contains("foundationModels: (any InferenceService)?"))
-        XCTAssertTrue(dispatcher.contains("func generate(prompt: String, runtimeToolScope: RuntimeToolScope)"))
-        XCTAssertTrue(dispatcher.contains("active.generate(prompt: prompt, runtimeToolScope: runtimeToolScope)"))
-        XCTAssertTrue(dispatcher.contains("case .foundationModels:"))
-        XCTAssertTrue(dispatcher.contains("target = foundationModels"))
-        XCTAssertTrue(liteRTCatalog.contains("FoundationModelsCatalog.availableModels"))
-        XCTAssertTrue(coordinator.contains("requiresLocalArtifact: @escaping (String) -> Bool"))
-        XCTAssertTrue(coordinator.contains("if requiresLocalArtifact(modelID)"))
-        XCTAssertTrue(agentEngine.contains("FoundationModelsInferenceService()"))
-        XCTAssertTrue(engineLifecycle.contains("modelCanBeAutoSelected"))
-        XCTAssertTrue(engineLifecycle.contains("model.artifactKind != .foundationModels"))
-        XCTAssertTrue(settings.contains("model.requiresLocalArtifact"))
-        XCTAssertTrue(settings.contains("model.artifactKind != .foundationModels"))
-        XCTAssertTrue(switcher.contains("systemModels: [ModelDescriptor]"))
-    }
-
-    func testSkillContractV2MetadataFeedsRuntimePolicies() throws {
-        let loader = try source("Skills/SkillLoader.swift")
-        let skills = try source("Skills/Skills.swift")
-        let promptBuilder = try source("LLM/PromptBuilder.swift")
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-        let router = try source("Agent/Engine/Router.swift")
-        let memoryPolicy = try source("Agent/Engine/ConversationMemoryPolicy.swift")
-        let lifecycle = try source("Agent/Engine/EngineLifecycle.swift")
-        let toolChain = try source("Agent/Engine/ToolChain.swift")
-
-        XCTAssertTrue(loader.contains("enum SkillActivationMode"))
-        XCTAssertTrue(loader.contains("struct SkillHistoryPolicy"))
-        XCTAssertTrue(loader.contains("parseActivationMode(frontmatter[\"activation\"])"))
-        XCTAssertTrue(loader.contains("parseHistoryPolicy(frontmatter[\"history\"], defaultFor: type)"))
-        XCTAssertTrue(skills.contains("var activationMode: SkillActivationMode"))
-        XCTAssertTrue(skills.contains("var history: SkillHistoryPolicy"))
-
-        XCTAssertTrue(promptBuilder.contains("let activationMode: SkillActivationMode"))
-        XCTAssertTrue(promptBuilder.contains("guard sk.activationMode.injectsPromptMaterial else { continue }"))
-        XCTAssertTrue(processInput.contains("activationMode: def.metadata.activationMode"))
-        XCTAssertTrue(processInput.contains("def.metadata.history.keepActiveSkill"))
-        XCTAssertTrue(processInput.contains("runtimeToolScope("))
-        XCTAssertTrue(processInput.contains("preloadedSkills.flatMap(\\.allowedTools)"))
-        XCTAssertTrue(processInput.contains("runtimeToolScope: runtimeToolScope"))
-        XCTAssertTrue(processInput.contains("var forcedToolNameForTurn: String?"))
-        XCTAssertTrue(processInput.contains("let refreshablePreviousToolArtifact = latestRefreshablePriorToolArtifact()"))
-        XCTAssertTrue(processInput.contains("refreshablePreviousToolArtifact?.toolName"))
-        XCTAssertTrue(processInput.contains("previousSupportsRefresh"))
-        XCTAssertTrue(processInput.contains("decision.act == .correctParameters || decision.act == .refreshResult"))
-        XCTAssertTrue(processInput.contains("stickySkillId == previousSkillId"))
-        XCTAssertTrue(processInput.contains("allowPreloadedSkillFallbackForTurn = true"))
-        XCTAssertTrue(processInput.contains("canonicalToolName("))
-        XCTAssertTrue(processInput.contains("allowedTools: scopedAllowedTools"))
-        XCTAssertTrue(processInput.contains("scopedAllowedTools != defaultAllowedTools"))
-        XCTAssertTrue(router.contains("def.metadata.history.keepActiveSkill"))
-        XCTAssertTrue(router.contains("func latestRefreshablePriorToolArtifact(maxMessages: Int = 32)"))
-        XCTAssertTrue(router.contains("message.skillResultKind == .toolExecution"))
-        XCTAssertTrue(router.contains("skillRegistry.findSkillId(forTool: toolName)"))
-        XCTAssertTrue(lifecycle.contains("historyPolicy(forSkillOrToolName"))
-        XCTAssertTrue(memoryPolicy.contains("historyPolicyForSkillOrTool"))
-        XCTAssertTrue(memoryPolicy.contains("policy?.summarizeOldEvidence != false"))
-        XCTAssertTrue(memoryPolicy.contains("policy?.dropCompletedToolCalls != false"))
-        XCTAssertTrue(memoryPolicy.contains("pendingClarificationProtectedIndices"))
-        XCTAssertTrue(memoryPolicy.contains("looksLikeExplicitQuestion"))
-        XCTAssertFalse(memoryPolicy.contains("let markers = ["))
-        XCTAssertFalse(memoryPolicy.contains("\"请提供\""))
-        XCTAssertFalse(memoryPolicy.contains("\"please provide\""))
-        XCTAssertTrue(memoryPolicy.contains("policy?.preservePendingClarification == true"))
-        XCTAssertTrue(memoryPolicy.contains("guard !protectedIndices.contains(skillResultIndex) else { continue }"))
-        XCTAssertTrue(toolChain.contains("activationMode.injectsPromptMaterial"))
-        XCTAssertTrue(toolChain.contains("func registeredTools(for skillId: String, allowedToolNames: [String]? = nil)"))
-        XCTAssertTrue(toolChain.contains("func scopedToolNames("))
-        XCTAssertTrue(toolChain.contains("func inferredPriorToolScopeForCorrection("))
-        XCTAssertTrue(toolChain.contains("scopedToolNames(for: skillIds, preloadedSkills: preloadedSkills)?.count == 1"))
-        XCTAssertTrue(toolChain.contains("correctableIntegerArgumentKey(in: request.arguments)"))
-        XCTAssertTrue(toolChain.contains("canFallbackToPreloadedSkillTool(\n        skillIds: [String],\n        preloadedSkills: [PromptBuilder.PreloadedSkill]"))
-        XCTAssertTrue(toolChain.contains("registeredTools(for: skillId, allowedToolNames: scopedToolNames)"))
-        XCTAssertTrue(toolChain.contains("allowedToolNames: preloadedById[skillId]?.allowedTools"))
-        XCTAssertTrue(toolChain.contains("extractToolCallForLoadedSkills("))
-        XCTAssertTrue(toolChain.contains("allowedToolNames: scopedToolNames"))
-        XCTAssertTrue(toolChain.contains("func scopedPriorToolContextInstructions("))
-        XCTAssertTrue(toolChain.contains("latestRefreshablePriorToolArtifact()"))
-        XCTAssertTrue(toolChain.contains("Preserve the prior metric/entity/query unless the user explicitly changes it."))
-        XCTAssertTrue(toolChain.contains("phoneclaw_tool_request"))
-        XCTAssertTrue(toolChain.contains("func correctedPriorToolCall("))
-        XCTAssertTrue(toolChain.contains("func correctableIntegerArgumentKey(in arguments: [String: Any]) -> String?"))
-        XCTAssertTrue(toolChain.contains("func lastIntegerMention(in text: String) -> Int?"))
-        XCTAssertTrue(toolChain.contains("preloaded skill fallback corrected previous tool"))
-        XCTAssertTrue(toolChain.contains("?? scopedToolNames(for: skillIds, preloadedSkills: preloadedSkills)"))
-        XCTAssertTrue(toolChain.contains("annotateToolResultDetailWithRequest("))
-    }
-
-    func testStructuredTranscriptBudgetingFeedsRuntimeObservability() throws {
-        let estimator = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawCore/PromptTokenEstimator.swift")
-        let llmTypes = try source("LLM/Core/LLMTypes.swift")
-        let memoryPolicy = try source("Agent/Engine/ConversationMemoryPolicy.swift")
-        let observation = try source("Agent/Engine/PromptObservation.swift")
-        let helpers = try source("Agent/Engine/PromptPipelineHelpers.swift")
-        let remote = try source("LLM/Backends/Remote/RemoteInferenceService.swift")
-
-        XCTAssertTrue(estimator.contains("struct PromptTranscript"))
-        XCTAssertTrue(estimator.contains("enum PromptTranscriptRole"))
-        XCTAssertTrue(estimator.contains("struct PromptRuntimeProfile"))
-        XCTAssertTrue(estimator.contains("struct PromptChatMessage"))
-        XCTAssertTrue(estimator.contains("fromGemmaPrompt("))
-        XCTAssertTrue(estimator.contains("includeSystemTurnsInPrompt"))
-        XCTAssertTrue(estimator.contains("trimmingToTokenBudget("))
-        XCTAssertTrue(estimator.contains("applyingTokenBudget(maxInputTokens:"))
-        XCTAssertTrue(estimator.contains("truncatePlainPrompt("))
-        XCTAssertTrue(estimator.contains("chatCompletionMessages()"))
-        XCTAssertTrue(estimator.contains("struct PromptTokenBreakdown"))
-        XCTAssertTrue(estimator.contains("estimateBreakdown(_ prompt: String)"))
-        XCTAssertTrue(estimator.contains("estimateTranscript("))
-        XCTAssertTrue(estimator.contains("totalTokens: rawTotal"))
-
-        XCTAssertTrue(llmTypes.contains("let promptTokenBreakdown: PromptTokenBreakdown"))
-        XCTAssertTrue(llmTypes.contains("promptTokenBreakdown: PromptTokenBreakdown? = nil"))
-        XCTAssertTrue(memoryPolicy.contains("PromptTokenEstimator.estimateBreakdown(prompt)"))
-        XCTAssertTrue(memoryPolicy.contains("estimatedPromptTokens = promptTokenBreakdown.totalTokens"))
-
-        XCTAssertTrue(observation.contains("let prompt_turn_count: Int"))
-        XCTAssertTrue(observation.contains("let prompt_system_tokens: Int"))
-        XCTAssertTrue(observation.contains("let prompt_user_tokens: Int"))
-        XCTAssertTrue(observation.contains("let prompt_assistant_tokens: Int"))
-        XCTAssertTrue(observation.contains("let prompt_tool_tokens: Int"))
-        XCTAssertTrue(observation.contains("let prompt_format_overhead_tokens: Int"))
-
-        XCTAssertTrue(helpers.contains("let promptTokenBreakdown = plan.budgetDecision.promptTokenBreakdown"))
-        XCTAssertTrue(helpers.contains("prompt_turn_count: promptTokenBreakdown.turnCount"))
-        XCTAssertTrue(helpers.contains("prompt_system_tokens: promptTokenBreakdown.systemTokens"))
-
-        XCTAssertTrue(remote.contains("PromptRuntimeProfile"))
-        XCTAssertTrue(remote.contains("defaultRemoteContextBudgetTokens"))
-        XCTAssertTrue(remote.contains("maxInputTokensForCurrentRequest()"))
-        XCTAssertTrue(remote.contains("chatCompletionMessages(\n        from prompt: String,\n        maxInputTokens: Int? = nil"))
-        XCTAssertTrue(remote.contains("profile.applyingTokenBudget(maxInputTokens: $0)"))
-        XCTAssertTrue(remote.contains("PromptRuntimeProfile.fromGemmaPrompt("))
-        XCTAssertTrue(remote.contains("includeSystemTurnsInPrompt: false"))
-        XCTAssertTrue(remote.contains(".chatCompletionMessages()"))
-        XCTAssertTrue(remote.contains("struct ChatCompletionsLanguageModel: LanguageModel"))
-        XCTAssertTrue(remote.contains("struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor"))
-        XCTAssertTrue(remote.contains("LanguageModelCapabilities(capabilities: [])"))
-        XCTAssertTrue(remote.contains("streamingInto channel: LanguageModelExecutorGenerationChannel"))
-        XCTAssertTrue(remote.contains("chatCompletionMessages(from: request.transcript)"))
-        XCTAssertTrue(remote.contains("GatewayStreamOptions(includeUsage: true)"))
-        let chatReq = GatewayChatCompletionRequest(
-            model: "test-model",
-            messages: [GatewayChatMessage(role: "user", content: "hello")],
-            stream: true,
-            streamOptions: GatewayStreamOptions(includeUsage: true)
-        )
-        let chatReqData = try JSONEncoder().encode(chatReq)
-        let chatReqDict = try XCTUnwrap(JSONSerialization.jsonObject(with: chatReqData) as? [String: Any])
-        let streamOptions = try XCTUnwrap(chatReqDict["stream_options"] as? [String: Any])
-        XCTAssertEqual(streamOptions["include_usage"] as? Bool, true)
-        XCTAssertTrue(remote.contains("RuntimeToolCall("))
-        XCTAssertTrue(remote.contains(".textProtocolEnvelope"))
-        XCTAssertFalse(remote.contains(".toolCallingMode(.allowed)"))
-        XCTAssertFalse(remote.contains(".toolCallingMode(.automatic)"))
-        XCTAssertFalse(remote.contains("NSRegularExpression(pattern:"))
-        XCTAssertFalse(remote.contains("gemmaPromptToMessages"))
-    }
-
-    func testRuntimeToolCallEnvelopePreservesTextProtocolCompatibility() throws {
-        let llmTypes = try source("LLM/Core/LLMTypes.swift")
-        let parser = try source("Agent/Engine/ToolCallParser.swift")
-
-        XCTAssertTrue(llmTypes.contains("enum RuntimeToolCallSource"))
-        XCTAssertTrue(llmTypes.contains("case textProtocol"))
-        XCTAssertTrue(llmTypes.contains("case nativeToolCall"))
-        XCTAssertTrue(llmTypes.contains("struct RuntimeToolCall"))
-        XCTAssertTrue(llmTypes.contains("let source: RuntimeToolCallSource"))
-        XCTAssertTrue(llmTypes.contains("let callID: String?"))
-        XCTAssertTrue(llmTypes.contains("let rawPayload: String?"))
-        XCTAssertTrue(llmTypes.contains("public var textProtocolEnvelope: String"))
-        XCTAssertTrue(llmTypes.contains("public static func textProtocolEnvelope(name: String, arguments: [String: Any]) -> String"))
-
-        XCTAssertTrue(parser.contains("func parseToolCall(_ text: String) -> (name: String, arguments: [String: Any])?"))
-        XCTAssertTrue(parser.contains("func parseAllToolCalls(_ text: String) -> [(name: String, arguments: [String: Any])]"))
-        XCTAssertTrue(parser.contains("func parseRuntimeToolCalls(_ text: String) -> [RuntimeToolCall]"))
-        XCTAssertTrue(parser.contains("parseRuntimeToolCalls(text).map { ($0.name, $0.arguments) }"))
-        XCTAssertTrue(parser.contains("source: .textProtocol"))
-        XCTAssertTrue(parser.contains("rawPayload: json"))
-        XCTAssertTrue(parser.contains("source: call.source"))
-        XCTAssertTrue(parser.contains("callID: call.callID"))
-        XCTAssertTrue(parser.contains("rawPayload: call.rawPayload"))
-    }
-
-    func testIOS27FoundationRouterUsesIOS27ModelAPIsWithDiagnostics() throws {
-        let router = try source("Agent/Engine/Router.swift")
-        let ios27Router = try source("Agent/Engine/IOS27FoundationSkillRouter.swift")
-
-        XCTAssertTrue(ios27Router.contains("session.prewarm()"))
-        XCTAssertTrue(ios27Router.contains("GenerationOptions("))
-        XCTAssertTrue(ios27Router.contains("toolCallingMode: .disallowed"))
-        XCTAssertTrue(ios27Router.contains("ContextOptions(includeSchemaInPrompt: true)"))
-        XCTAssertTrue(ios27Router.contains("metadata: ["))
-        XCTAssertTrue(ios27Router.contains("response.usage.input.totalTokenCount"))
-        XCTAssertTrue(ios27Router.contains("response.usage.output.reasoningTokenCount"))
-        XCTAssertTrue(router.contains("source=foundation_probe"))
-        XCTAssertTrue(router.contains("prewarm_ms="))
-        XCTAssertTrue(router.contains("route_ms="))
-        XCTAssertTrue(router.contains("total_tokens="))
-    }
-
-    func testRouteSourceLogsAreStandardized() throws {
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-        let router = try source("Agent/Engine/Router.swift")
-
-        XCTAssertTrue(processInput.contains("source=trigger"))
-        XCTAssertTrue(router.contains("source=guarded"))
-        XCTAssertTrue(router.contains("source=foundation"))
-        XCTAssertTrue(router.contains("source=model"))
-    }
-
-    func testHealthSkillExposesOnlyHighLevelToolsWhileReusingCanonicalImplementations() throws {
-        let healthSkill = try source("Skills/Library/health/SKILL.md")
-        let healthFrontmatter = healthSkill
-            .components(separatedBy: "---")
-            .dropFirst()
-            .first ?? ""
-        let healthTools = try source("Tools/Handlers/Health.swift")
-
-        XCTAssertTrue(healthFrontmatter.contains("  - health-activity-summary"))
-        XCTAssertTrue(healthFrontmatter.contains("  - health-query"))
-        XCTAssertTrue(healthFrontmatter.contains("  - health-report"))
-        XCTAssertFalse(healthFrontmatter.contains("health-steps-today"))
-        XCTAssertFalse(healthFrontmatter.contains("health-report-range"))
-        XCTAssertFalse(healthFrontmatter.contains("health-sleep-week"))
-
-        XCTAssertTrue(healthTools.contains("name: \"health-activity-summary\""))
-        XCTAssertTrue(healthTools.contains("name: \"health-query\""))
-        XCTAssertTrue(healthTools.contains("name: \"health-report\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-steps-today\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-steps-yesterday\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-steps-range\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-distance-today\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-active-energy-today\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-sleep-last-night\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-sleep-week\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-workout-recent\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-report-week\""))
-        XCTAssertFalse(healthTools.contains("name: \"health-report-range\""))
-        XCTAssertTrue(healthTools.contains("private enum HealthMetric"))
-        XCTAssertTrue(healthTools.contains("private enum HealthRange"))
-        XCTAssertTrue(healthTools.contains("private struct HealthQueryRequest"))
-        XCTAssertTrue(healthTools.contains("switch request.metric"))
-        XCTAssertTrue(healthTools.contains("stepsTodayCanonical"))
-        XCTAssertTrue(healthTools.contains("sleepWeekCanonical"))
-        XCTAssertTrue(healthTools.contains("healthReportRangeCanonical"))
-    }
-
-    func testDeviceToolsDeclarePhoneGroundContractsForLiveLandProgress() throws {
-        let calendarTools = try source("Tools/Handlers/Calendar.swift")
-        let contactsTools = try source("Tools/Handlers/Contacts.swift")
-        let remindersTools = try source("Tools/Handlers/Reminders.swift")
-        let clipboardTools = try source("Tools/Handlers/Clipboard.swift")
-
-        XCTAssertTrue(calendarTools.contains("evidenceTypes: [.calendar]"))
-        XCTAssertEqual(calendarTools.components(separatedBy: "phoneGroundContract: calendarContract").count - 1, 2)
-
-        XCTAssertTrue(contactsTools.contains("evidenceTypes: [.contacts]"))
-        XCTAssertEqual(contactsTools.components(separatedBy: "phoneGroundContract: contactsContract").count - 1, 3)
-
-        XCTAssertTrue(remindersTools.contains("evidenceTypes: [.reminders]"))
-        XCTAssertEqual(remindersTools.components(separatedBy: "phoneGroundContract: remindersContract").count - 1, 1)
-
-        XCTAssertTrue(clipboardTools.contains("evidenceTypes: [.clipboard]"))
-        XCTAssertEqual(clipboardTools.components(separatedBy: "phoneGroundContract: clipboardContract").count - 1, 4)
-    }
-
-    func testLiveOutputEventMatchesMainLiveTurnContract() throws {
-        let liveOutputEvent = try source("Live/Turn/Types/LiveOutputEvent.swift")
-
-        XCTAssertTrue(liveOutputEvent.contains("case marker(LiveMarker)"))
-        XCTAssertTrue(liveOutputEvent.contains("case speechToken(String)"))
-        XCTAssertTrue(liveOutputEvent.contains("case skillCall(LiveSkillCall)"))
-        XCTAssertTrue(liveOutputEvent.contains("case skillResult(String)"))
-        XCTAssertTrue(liveOutputEvent.contains("case done"))
-        XCTAssertFalse(liveOutputEvent.contains("LiveSkillInfoOutput"))
-        XCTAssertFalse(liveOutputEvent.contains("jsonPayload(from: detail)"))
-        XCTAssertFalse(liveOutputEvent.contains("looksMachineReadable"))
-    }
-
-    func testLiveModeKeepsMainRuntimeChain() throws {
-        let contentView = try source("UI/ContentView.swift")
-        let liveModeUI = try source("Live/UI/LiveModeUI.swift")
-        let liveModeEngine = try liveModeEngineSource()
-        let processor = try source("Live/Turn/LiveTurnProcessor.swift")
-        let infoPlist = try source("Info.plist")
-        let app = try source("App/PhoneClawApp.swift")
-        let liveModeCover = liveModeCoverSource(in: contentView)
-
-        XCTAssertFalse(fileExists("Live/Core/LiveBackgroundContinuation.swift"))
-        XCTAssertFalse(fileExists("Live/Core/LiveWarmPool.swift"))
-        XCTAssertFalse(fileExists("Live/Core/LiveModeEngine+AgentBridge.swift"))
-        XCTAssertFalse(fileExists("Live/Core/LiveModeEngine+Playback.swift"))
-        XCTAssertFalse(fileExists("Live/Turn/LiveSkillRuntime.swift"))
-        XCTAssertFalse(fileExists("Live/Turn/LiveTurnTokenSource.swift"))
-        XCTAssertFalse(fileExists("Live/Turn/IOS27LiveFoundationTokenSource.swift"))
-        XCTAssertFalse(fileExists("Live/Activity/LiveActivityBridge.swift"))
-        XCTAssertFalse(fileExists("Live/Activity/PhoneClawLiveActivityAttributes.swift"))
-
-        XCTAssertTrue(liveModeCover.contains("LiveModeView("))
-        XCTAssertTrue(liveModeCover.contains("isPresented: $showLiveMode"))
-        XCTAssertTrue(liveModeCover.contains("inference: engine.inference"))
-        XCTAssertTrue(liveModeCover.contains("catalog: engine.catalog"))
-        XCTAssertTrue(liveModeCover.contains("userSystemPrompt: engine.config.systemPrompt"))
-        XCTAssertFalse(liveModeCover.contains("agentEngine:"))
-        XCTAssertTrue(contentView.contains("await liveLandRuntime.start(agentEngine: engine)"))
-        XCTAssertFalse(contentView.contains("coordinator: engine.coordinator"))
-        XCTAssertFalse(contentView.contains("LiveWarmPool.shared"))
-
-        XCTAssertTrue(liveModeUI.contains("liveEngine.setup(inference: inference)"))
-        XCTAssertFalse(liveModeUI.contains("let agentEngine: AgentEngine"))
-        XCTAssertFalse(liveModeUI.contains("agentEngine: agentEngine"))
-        XCTAssertFalse(liveModeUI.contains("agentEngine:"))
-
-        XCTAssertTrue(liveModeEngine.contains("func setup(inference: InferenceService)"))
-        XCTAssertTrue(liveModeEngine.contains("try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)"))
-        XCTAssertTrue(liveModeEngine.contains("inference.generateLive(prompt: greetingPrompt"))
-        XCTAssertTrue(liveModeEngine.contains("let processor = LiveTurnProcessor(inference: inference)"))
-        XCTAssertFalse(liveModeEngine.contains("var agentEngine: AgentEngine?"))
-        XCTAssertFalse(liveModeEngine.contains("processMainAgentTextTurn("))
-        XCTAssertFalse(liveModeEngine.contains("await agentEngine.processInput"))
-        XCTAssertFalse(liveModeEngine.contains("LiveActivityBridge"))
-        XCTAssertFalse(liveModeEngine.contains("LiveBackgroundContinuation"))
-
-        XCTAssertTrue(processor.contains("InferenceService.generateLive(...)"))
-        XCTAssertTrue(processor.contains("let tokenStream = inference.generateLive(prompt: turnPrompt, images: images, audios: [])"))
-        XCTAssertFalse(processor.contains("AgentEngine"))
-        XCTAssertFalse(processor.contains("LiveSkillRuntime"))
-
-        XCTAssertFalse(app.contains("LiveBackgroundContinuation.shared.register()"))
-        XCTAssertFalse(infoPlist.contains("com.kellyvv.phoneclaw.live-continuation"))
-    }
-
-    func testLiveModeHasNoLiveActivityDismissalCoupling() throws {
-        let liveModeEngine = try liveModeEngineSource()
-        let liveModeUI = try source("Live/UI/LiveModeUI.swift")
-        let widget = try liveLandWidgetSource()
-
-        XCTAssertFalse(liveModeEngine.contains("endedByLiveActivityDismissal"))
-        XCTAssertFalse(liveModeEngine.contains("liveActivityDismissalTask"))
-        XCTAssertFalse(liveModeEngine.contains("observeLiveActivityDismissal()"))
-        XCTAssertFalse(liveModeEngine.contains("waitForDismissal()"))
-        XCTAssertFalse(liveModeEngine.contains("stopFromLiveActivityDismissal()"))
-        XCTAssertFalse(liveModeUI.contains("endedByLiveActivityDismissal"))
-        XCTAssertFalse(widget.contains("ActivityConfiguration(for: PhoneClawLiveActivityAttributes.self)"))
-        XCTAssertFalse(widget.contains("PhoneClawLiveActivityAttributes"))
-        XCTAssertTrue(widget.contains("ActivityConfiguration(for: LiveLandActivityAttributes.self)"))
-    }
-
-    func testLiveLandEntryStartsDedicatedMicrophoneSession() throws {
-        let shortcuts = try source("LiveLand/App/LiveLandShortcuts.swift")
-        let liveLandRuntime = try source("LiveLand/Runtime/LiveLandVoiceRuntime.swift")
-        let liveLandHaptics = try source("LiveLand/Runtime/LiveLandSkillPromptHaptics.swift")
-        let liveLandSource = [shortcuts, liveLandRuntime, liveLandHaptics].joined(separator: "\n")
-        let agentEngine = try source("Agent/AgentEngine.swift")
-        let toolChain = try source("Agent/Engine/ToolChain.swift")
-        let planner = try source("Agent/Engine/Planner.swift")
-        let contentView = try source("UI/ContentView.swift")
-        let liveModeUI = try source("Live/UI/LiveModeUI.swift")
-        let liveModeEngine = try liveModeEngineSource()
-        let attributes = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawActivityContract/LiveLandActivityAttributes.swift")
-        let bridge = try source("LiveLand/Activity/LiveLandActivityBridge.swift")
-        let audioIO = try source("LiveLand/Audio/LiveLandAudioIO.swift")
-        let asrService = try source("Shared/Audio/ASRService.swift")
-        let appShortcuts = shortcuts.components(separatedBy: "static var appShortcuts").last ?? shortcuts
-
-        XCTAssertTrue(liveLandSource.contains("struct OpenLiveLandIntent: AppIntent"))
-        XCTAssertTrue(liveLandSource.contains("import UIKit"))
-        XCTAssertTrue(liveLandSource.contains("Open PhoneClaw and start LiveLand microphone listening in Dynamic Island."))
-        XCTAssertTrue(liveLandSource.contains("static var openAppWhenRun: Bool = true"))
-        XCTAssertTrue(liveLandSource.contains("LiveLaunchRequestStore.requestLiveLandLaunch()"))
-        XCTAssertTrue(liveLandSource.contains("final class LiveLandVoiceRuntime"))
-        XCTAssertTrue(liveLandSource.contains("final class LiveLandSkillPromptHaptics"))
-        XCTAssertTrue(liveLandSource.contains("UIImpactFeedbackGenerator(style: .rigid)"))
-        XCTAssertFalse(liveLandSource.contains("UINotificationFeedbackGenerator()"))
-        XCTAssertFalse(liveLandSource.contains("import CoreHaptics"))
-        XCTAssertFalse(liveLandSource.contains("CHHapticEngine"))
-        XCTAssertFalse(liveLandSource.contains("eventType: .hapticTransient"))
-        XCTAssertTrue(liveLandSource.contains("impactFeedback.impactOccurred(intensity: 1.0)"))
-        XCTAssertTrue(liveLandSource.contains("private let skillPromptHaptics = LiveLandSkillPromptHaptics()"))
-        XCTAssertTrue(liveLandSource.contains("skillPromptHaptics.prepare()"))
-        XCTAssertTrue(liveLandSource.contains("playSkillPromptHaptic(for: prompt.detail)"))
-        XCTAssertTrue(audioIO.contains("setAllowHapticsAndSystemSoundsDuringRecording(true)"))
-        XCTAssertTrue(audioIO.contains("mode: .measurement"))
-        XCTAssertFalse(audioIO.contains("mode: .voiceChat"))
-        XCTAssertFalse(audioIO.contains("setVoiceProcessingEnabled(true)"))
-        XCTAssertFalse(audioIO.contains("isVoiceProcessingAGCEnabled = true"))
-        XCTAssertFalse(liveLandSource.contains("struct LiveLandSessionView: View"))
-        XCTAssertTrue(liveLandSource.contains("let io = LiveLandAudioIO()"))
-        XCTAssertTrue(liveLandSource.contains("try await io.startForLiveLand()"))
-        XCTAssertTrue(liveLandSource.contains("try await io.startForLiveLand()\n            skillPromptHaptics.prepare()"))
-        XCTAssertTrue(liveLandSource.contains("await vad.startListening(audioIO: io)"))
-        XCTAssertTrue(liveLandSource.contains("vad.onSpeechChunk = { [weak self] chunk in"))
-        XCTAssertTrue(liveLandSource.contains("beginStreamingASRTurn()"))
-        XCTAssertTrue(liveLandSource.contains("asr.beginStreaming()"))
-        XCTAssertTrue(liveLandSource.contains("asr.appendStreaming(samples: chunk)"))
-        XCTAssertTrue(liveLandSource.contains("asr.endStreaming()"))
-        XCTAssertTrue(liveLandSource.contains("asr.cancelStreaming()"))
-        XCTAssertTrue(liveLandSource.contains("setTranscript(text)"))
-        XCTAssertTrue(liveLandSource.contains("print(\"[LiveLand] ASR streaming start\")"))
-        XCTAssertTrue(liveLandSource.contains("print(\"[LiveLand] ASR partial:"))
-        XCTAssertTrue(liveLandSource.contains("print(\"[LiveLand] ASR partial correction:"))
-        XCTAssertTrue(liveLandSource.contains("print(\"[LiveLand] ASR full-turn correction:"))
-        XCTAssertTrue(liveLandSource.contains("print(\"[LiveLand] ASR full-turn start:"))
-        XCTAssertTrue(liveLandSource.contains("print(\"[LiveLand] ASR full-turn done:"))
-        XCTAssertTrue(liveLandSource.contains("await asr.transcribe(samples: samples)"))
-        XCTAssertTrue(liveLandSource.contains("let liveLandMessages = await agentEngine.processLiveLandCommand(transcript)"))
-        XCTAssertFalse(liveLandSource.contains("await agentEngine.processInput(transcript)"))
-        XCTAssertTrue(liveLandSource.contains("private let backgroundContinuation = LiveLandBackgroundContinuation.shared"))
-        XCTAssertFalse(liveLandSource.contains("backgroundContinuation.begin(title: \"LiveLand\""))
-        XCTAssertFalse(liveLandSource.contains("backgroundContinuation.update(phase: \"listening\""))
-        XCTAssertFalse(liveLandSource.contains("正在监听"))
-        XCTAssertTrue(liveLandSource.contains("backgroundContinuation.end(success: true)\n        await liveActivity.startSession(headline: \"LiveLand\", entryPoint: \"liveLand\")"))
-        XCTAssertTrue(liveLandSource.contains("detail: \"\""))
-        XCTAssertTrue(liveLandSource.contains("private static let startupConfirmationDwell: Duration = .milliseconds(900)"))
-        XCTAssertTrue(liveLandSource.contains("LiveLand 已启动"))
-        XCTAssertTrue(liveLandSource.contains("prepareRuntimeForBackgroundLiveLand(agentEngine: agentEngine)"))
-        XCTAssertTrue(liveLandSource.contains("startBackgroundRuntimePreparation(agentEngine: agentEngine)"))
-        XCTAssertTrue(liveLandSource.contains("ensureRuntimeReadyForLiveLandAgent(agentEngine: agentEngine)"))
-        XCTAssertTrue(liveLandSource.contains("backgroundContinuation.supportsBackgroundGPU"))
-        XCTAssertTrue(liveLandSource.contains("switchBackend(to: \"cpu\")"))
-        XCTAssertTrue(liveLandSource.contains("restoreRuntimeAfterLiveLand(agentEngine: engine)"))
-        XCTAssertTrue(liveLandSource.contains("cancelActiveAgentWork(agentEngine: engine)"))
-        XCTAssertTrue(liveLandSource.contains("await liveActivity.startSession(headline: \"LiveLand\", entryPoint: \"liveLand\")"))
-        XCTAssertTrue(liveLandSource.contains("await liveActivity.endSession(headline: \"LiveLand\", entryPoint: \"liveLand\")"))
-        XCTAssertTrue(liveLandSource.contains("let previousActivityEventSink = agentEngine.activityEventSink"))
-        XCTAssertTrue(liveLandSource.contains("agentEngine.activityEventSink = { [weak self] event in"))
-        XCTAssertTrue(liveLandSource.contains("await self?.scheduleSkillPrompt(for: event, generation: generation)"))
-        XCTAssertTrue(liveLandSource.contains("headline: \"LiveLand\""))
-        XCTAssertTrue(liveLandSource.contains("agentEngine.activityEventSink = previousActivityEventSink"))
-        XCTAssertFalse(liveLandSource.contains("private static let skillPromptDelay"))
-        XCTAssertTrue(liveLandSource.contains("private static let skillPromptMinimumDwellSeconds: TimeInterval = 0.8"))
-        XCTAssertTrue(liveLandSource.contains("private var liveActivitySkillSignalSeen = false"))
-        XCTAssertTrue(liveLandSource.contains("private var hasVisibleSkillPresentation = false"))
-        XCTAssertTrue(liveLandSource.contains("private var pendingSkillPrompt: SkillPrompt?"))
-        XCTAssertTrue(liveLandSource.contains("private var skillPromptTask: Task<Void, Never>?"))
-        XCTAssertTrue(liveLandSource.contains("private var visibleSkillPromptStartedAt: Date?"))
-        XCTAssertTrue(liveLandSource.contains("private func scheduleSkillPrompt(for event: AgentActivityEvent, generation: UInt64) async"))
-        XCTAssertTrue(liveLandSource.contains("if event.phase == .accepted {\n            scheduleAcceptedPrompt(prompt, generation: generation)\n            return\n        }"))
-        XCTAssertTrue(liveLandSource.contains("private func scheduleAcceptedPrompt(_ prompt: SkillPrompt, generation: UInt64)"))
-        XCTAssertTrue(liveLandSource.contains("private func presentSkillPrompt("))
-        XCTAssertTrue(liveLandSource.contains("if event.phase == .summarizing {\n            guard await waitForVisibleSkillPromptMinimumDwell(generation: generation) else { return }\n        }"))
-        XCTAssertTrue(liveLandSource.contains("await liveActivity.update(\n            phase: prompt.phase"))
-        XCTAssertFalse(liveLandSource.contains("try? await Task.sleep(for: Self.skillPromptDelay)"))
-        XCTAssertTrue(liveLandSource.contains("private func waitForVisibleSkillPromptMinimumDwell(generation: UInt64) async -> Bool"))
-        XCTAssertTrue(liveLandSource.contains("Self.skillPromptMinimumDwellSeconds"))
-        XCTAssertTrue(liveLandSource.contains("liveActivitySkillSignalSeen = true"))
-        XCTAssertTrue(liveLandSource.contains("hasVisibleSkillPresentation = true"))
-        XCTAssertTrue(liveLandSource.contains("visibleSkillPromptStartedAt = Date()"))
-        XCTAssertTrue(liveLandSource.contains("private enum IslandStatus: String, Sendable"))
-        XCTAssertTrue(liveLandSource.contains("case understanding = \"已收到，正在理解\""))
-        XCTAssertTrue(liveLandSource.contains("case querying = \"正在查询\""))
-        XCTAssertTrue(liveLandSource.contains("case executing = \"正在执行\""))
-        XCTAssertTrue(liveLandSource.contains("case processing = \"正在处理\""))
-        XCTAssertTrue(liveLandSource.contains("case summarizing = \"正在整理\""))
-        XCTAssertTrue(liveLandSource.contains("case result = \"结果展示\""))
-        XCTAssertTrue(liveLandSource.contains("case .understanding:\n                return \"understanding\""))
-        XCTAssertTrue(liveLandSource.contains("case .querying:\n                return \"searching\""))
-        XCTAssertTrue(liveLandSource.contains("case .executing, .processing:\n                return \"executing\""))
-        XCTAssertTrue(liveLandSource.contains("case .summarizing:\n                return \"summarizing\""))
-        XCTAssertTrue(liveLandSource.contains("case .result:\n                return \"result\""))
-        XCTAssertTrue(liveLandSource.contains("let detail = event.detail.trimmingCharacters(in: .whitespacesAndNewlines)"))
-        XCTAssertTrue(liveLandSource.contains("detail: detail.isEmpty ? status.rawValue : detail"))
-        XCTAssertTrue(liveLandSource.contains("private func islandStatus(for event: AgentActivityEvent) -> IslandStatus"))
-        XCTAssertTrue(liveLandSource.contains("case .accepted:\n            return .understanding"))
-        XCTAssertTrue(liveLandSource.contains("case .processing:\n            return .processing"))
-        XCTAssertTrue(liveLandSource.contains("case .executing:\n            return .executing"))
-        XCTAssertFalse(liveLandSource.contains("private func isQuerySkillKey"))
-        XCTAssertFalse(liveLandSource.contains("private func isActionSkillKey"))
-        XCTAssertTrue(liveLandSource.contains("private func showFinalResult("))
-        XCTAssertTrue(liveLandSource.contains("await showFinalResult(message, success: false, status: message)"))
-        XCTAssertTrue(liveLandSource.contains("_ = await liveActivity.presentTransientResult("))
-        XCTAssertTrue(liveLandSource.contains("entryPoint: \"liveLand\""))
-        XCTAssertTrue(liveLandSource.contains("allowTransientRequest: true"))
-        XCTAssertFalse(liveLandSource.contains("allowTransientRequest: !isAppInBackground"))
-        XCTAssertTrue(liveLandSource.contains("await liveActivity.startSession(headline: \"LiveLand\", detail: \"\", entryPoint: \"liveLand\")"))
-        XCTAssertTrue(liveLandSource.contains("playSkillPromptHaptic(for: IslandStatus.result.rawValue)"))
-        XCTAssertTrue(liveLandSource.contains("private func islandResultDialog(for result: LiveLandAgentResult) -> String"))
-        XCTAssertTrue(liveLandSource.contains("return \"未完成\\n\\(dialog)\""))
-        XCTAssertTrue(bridge.contains("phase: \"result\""))
-        XCTAssertTrue(bridge.contains("allowTransientRequest: Bool = true"))
-        XCTAssertFalse(bridge.contains("publishStandardResultFallback"))
-        XCTAssertFalse(bridge.contains("standard result publish"))
-        XCTAssertFalse(bridge.contains("transient result skipped: target not foreground"))
-        XCTAssertTrue(bridge.contains("publishExpandedResultAlert(content: content)"))
-        XCTAssertTrue(bridge.contains("private func publishExpandedResultAlert("))
-        XCTAssertTrue(bridge.contains("result expanded alert update id="))
-        XCTAssertTrue(bridge.contains("transient result blocked by caller"))
-        XCTAssertTrue(bridge.contains("alertConfiguration: alertConfiguration"))
-        XCTAssertFalse(bridge.contains("endStandardActivitiesBeforeTransientResult(content: content)"))
-        XCTAssertFalse(liveLandSource.contains("alertTitle: result.success ? nil : \"LiveLand\""))
-        XCTAssertFalse(liveLandSource.contains("alertBody: result.success ? nil : clipped(resultDialog, limit: 86)"))
-        XCTAssertTrue(liveLandSource.contains("if hasVisibleSkillPresentation"))
-        XCTAssertFalse(liveLandSource.contains("let shouldShowSkillResult = liveActivitySkillSignalSeen"))
-        XCTAssertFalse(liveLandSource.contains("guard shouldShowSkillResult else"))
-        XCTAssertTrue(liveLandSource.contains("let result = summarize(messages: liveLandMessages)\n        cancelPendingSkillPrompt()"))
-        XCTAssertFalse(liveLandSource.contains("private func hasSkillActivityResult(in messages: [ChatMessage], result: LiveLandAgentResult) -> Bool"))
-        XCTAssertFalse(liveLandSource.contains("phase: \"recording\""))
-        XCTAssertTrue(liveLandSource.contains("return \"understanding\""))
-        XCTAssertFalse(liveLandSource.contains("phase: \"processing\""))
-        XCTAssertTrue(liveLandSource.contains("phase: \"listening\""))
-        XCTAssertTrue(bridge.contains("phase: \"result\""))
-        XCTAssertTrue(liveLandSource.contains("success: false"))
-        XCTAssertTrue(liveLandSource.contains("dialog: dialog"))
-        XCTAssertTrue(liveLandSource.contains("private static let shortPromptDwell: Duration = .milliseconds(2500)"))
-        XCTAssertTrue(liveLandSource.contains("private static let resultDwell: Duration = .seconds(12)"))
-        XCTAssertTrue(liveLandSource.contains("private static let acceptedPromptDelay: Duration = .milliseconds(500)"))
-        XCTAssertTrue(liveLandSource.contains("delay: Duration? = nil"))
-        XCTAssertTrue(liveLandSource.contains("let refreshDelay = delay ?? Self.shortPromptDwell"))
-        XCTAssertTrue(liveLandSource.contains("try? await Task.sleep(for: refreshDelay)"))
-        XCTAssertTrue(liveLandSource.contains("scheduleListeningRefresh(after: generation, delay: Self.resultDwell)"))
-        XCTAssertTrue(liveLandSource.contains("$0.skillName == nil"))
-        XCTAssertTrue(liveLandSource.contains("AppShortcut("))
-        XCTAssertTrue(liveLandSource.contains("OpenLiveLandIntent()"))
-        XCTAssertTrue(liveLandSource.contains("shortTitle: \"LiveLand\""))
-        XCTAssertTrue(liveLandSource.contains("\"Open \\(.applicationName) LiveLand\""))
-        XCTAssertTrue(liveLandSource.contains("\"Launch \\(.applicationName) LiveLand\""))
-        XCTAssertTrue(liveLandSource.contains("\"打开 \\(.applicationName) LiveLand\""))
-        XCTAssertTrue(liveLandSource.contains("StartPhoneClawLiveModeIntent()"))
-        XCTAssertTrue(liveLandSource.contains("shortTitle: \"LIVE Mode\""))
-        XCTAssertFalse(liveLandSource.contains("systemImageName: \"sparkles\""))
-        XCTAssertFalse(appShortcuts.contains("AskLiveLandIntent()"))
-        XCTAssertFalse(liveLandSource.contains("struct AskLiveLandIntent"))
-        XCTAssertFalse(liveLandSource.contains("final class LiveLandAgentRuntime"))
-        XCTAssertFalse(liveLandSource.contains("LiveLandAgentRuntime.shared.run"))
-        XCTAssertFalse(liveLandSource.contains("\\(\\.$request)"))
-
-        XCTAssertTrue(agentEngine.contains("@ObservationIgnored private var isSessionPersistenceEnabled = true"))
-        XCTAssertTrue(agentEngine.contains("@ObservationIgnored var isLiveLandTurnActive = false"))
-        XCTAssertTrue(agentEngine.contains("struct AgentActivityEvent"))
-        XCTAssertTrue(agentEngine.contains("@ObservationIgnored var activityEventSink"))
-        XCTAssertTrue(agentEngine.contains("func processLiveLandCommand(_ text: String) async -> [ChatMessage]"))
-        XCTAssertTrue(agentEngine.contains("return liveLandSystemMessages(\"LiveLand 正在处理上一条指令，请稍后再试。\")"))
-        XCTAssertTrue(agentEngine.contains("private func ensureLiveLandModelReady() async -> String?"))
-        XCTAssertTrue(agentEngine.contains("请先在设置里下载模型，LiveLand 需要模型才能调用技能。"))
-        XCTAssertTrue(agentEngine.contains("try await coordinator.load("))
-        XCTAssertTrue(agentEngine.contains("let startIndex = messages.count"))
-        XCTAssertTrue(agentEngine.contains("await processInput(text)"))
-        XCTAssertTrue(agentEngine.contains("await waitForLiveLandCommandCompletion()"))
-        XCTAssertTrue(agentEngine.contains("let safeStart = min(startIndex, messages.count)"))
-        XCTAssertTrue(agentEngine.contains("return Array(messages.dropFirst(safeStart))"))
-        XCTAssertTrue(agentEngine.contains("guard isProcessing || isModelGenerating || inference.isGenerating else"))
-        XCTAssertTrue(agentEngine.contains("cancelActiveGeneration()"))
-        XCTAssertTrue(agentEngine.contains("isLiveLandTurnActive = true"))
-        XCTAssertTrue(agentEngine.contains("isLiveLandTurnActive = false"))
-        XCTAssertFalse(agentEngine.contains("messages = []"))
-        XCTAssertFalse(agentEngine.contains("messages = savedMessages"))
-        XCTAssertTrue(agentEngine.contains("func publishSkillActivityEvent"))
-        XCTAssertTrue(agentEngine.contains("case accepted"))
-        XCTAssertTrue(agentEngine.contains("case processing"))
-        XCTAssertTrue(agentEngine.contains("case summarizing"))
-        XCTAssertTrue(agentEngine.contains("phase: AgentActivityEvent.Phase"))
-        XCTAssertFalse(agentEngine.contains("phase: AgentActivityEvent.Phase? = nil"))
-        XCTAssertFalse(agentEngine.contains("let resolvedPhase = phase ??"))
-        XCTAssertFalse(agentEngine.contains("let isSearch ="))
-        XCTAssertFalse(agentEngine.contains("toolKey.contains"))
-        XCTAssertTrue(agentEngine.contains("private func skillActivityDetail("))
-        XCTAssertTrue(agentEngine.contains("private func executingSkillActivityDetail("))
-        XCTAssertTrue(agentEngine.contains("let contract = toolRegistry.phoneGroundContract(for: toolName)"))
-        XCTAssertTrue(agentEngine.contains("case .accepted:\n            return \"已收到，正在理解\""))
-        XCTAssertTrue(agentEngine.contains("case .processing:\n            return \"正在处理\""))
-        XCTAssertTrue(agentEngine.contains("case .summarizing:\n            return \"正在整理结果\""))
-        XCTAssertTrue(agentEngine.contains("case .health:\n                return \"正在读取健康数据\""))
-        XCTAssertTrue(agentEngine.contains("case .calendar:\n                return \"正在处理日历\""))
-        XCTAssertTrue(agentEngine.contains("case .contacts:\n                return \"正在处理联系人\""))
-        XCTAssertTrue(agentEngine.contains("case .reminders:\n                return \"正在处理提醒事项\""))
-        XCTAssertTrue(agentEngine.contains("case .clipboard:\n                return \"正在处理剪贴板\""))
-        XCTAssertFalse(agentEngine.contains("toolName == \"health"))
-        XCTAssertTrue(agentEngine.contains("func setSessionPersistenceEnabled(_ enabled: Bool)"))
-        XCTAssertTrue(agentEngine.contains("if isSessionPersistenceEnabled"))
-        XCTAssertTrue(agentEngine.contains("sessionStore.cancelPendingSave()"))
-        XCTAssertTrue(toolChain.contains("toolName: call.name,\n            phase: .executing"))
-        XCTAssertTrue(toolChain.contains("if toolRegistry.shouldSkipFollowUp(for: followUpToolName) {\n                await publishSkillActivityEvent("))
-        XCTAssertTrue(toolChain.contains("phase: .summarizing"))
-        XCTAssertTrue(planner.contains("toolName: nil,\n                        phase: .executing"))
-        XCTAssertTrue(planner.contains("toolName: step.tool,\n                    phase: .executing"))
-        XCTAssertTrue(planner.contains("phase: .summarizing"))
-
-        XCTAssertTrue(contentView.contains("@State private var showLiveLand = false"))
-        XCTAssertTrue(contentView.contains("@State private var liveLandRuntime = LiveLandVoiceRuntime()"))
-        XCTAssertTrue(contentView.contains("private var visibleConversationIsEmpty: Bool"))
-        XCTAssertTrue(contentView.contains("engine.messages.isEmpty"))
-        XCTAssertFalse(contentView.contains("engine.isLiveLandTurnActive ? cachedDisplayItems.isEmpty : engine.messages.isEmpty"))
-        XCTAssertFalse(contentView.contains("guard !engine.isLiveLandTurnActive else { return }"))
-        XCTAssertFalse(contentView.contains(".fullScreenCover(isPresented: $showLiveLand)"))
-        XCTAssertFalse(contentView.contains("LiveLandSessionView("))
-        XCTAssertTrue(contentView.contains("private func enterLiveLand(showLoadingNotice: Bool = true)"))
-        XCTAssertTrue(contentView.contains("showLiveLand = true"))
-        XCTAssertFalse(contentView.contains("LiveWarmPool.shared.cancelPrewarm()"))
-        XCTAssertTrue(contentView.contains("await liveLandRuntime.start(agentEngine: engine)"))
-        XCTAssertTrue(contentView.contains("private func stopLiveLand(endLiveActivity: Bool = true)"))
-        XCTAssertTrue(contentView.contains("enterLiveLand()"))
-        XCTAssertTrue(contentView.contains("case .liveLand:"))
-        XCTAssertFalse(contentView.contains("enterLiveMode(activityHeadline: \"LiveLand\")"))
-        XCTAssertFalse(contentView.contains("liveModeActivityHeadline"))
-        XCTAssertFalse(liveModeUI.contains("liveActivityHeadline"))
-        XCTAssertFalse(liveModeEngine.contains("var liveActivityHeadline"))
-        XCTAssertTrue(liveModeEngine.contains("let io = LiveAudioIO()"))
-        XCTAssertTrue(liveModeEngine.contains("try io.start()"))
-        XCTAssertTrue(liveModeEngine.contains("await vad.startListening(audioIO: io)"))
-        XCTAssertTrue(liveModeEngine.contains("try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)"))
-        XCTAssertTrue(liveModeEngine.contains("let processor = LiveTurnProcessor(inference: inference)"))
-        XCTAssertFalse(liveModeEngine.contains("await liveActivity.startSession()"))
-        XCTAssertFalse(liveModeEngine.contains("headline: \"PhoneClaw LIVE\""))
-        XCTAssertFalse(liveModeEngine.contains("backgroundContinuation.update"))
-        XCTAssertTrue(attributes.contains("var entryPoint: String?"))
-        XCTAssertTrue(bridge.contains("entryPoint: String = \"liveLand\""))
-        XCTAssertTrue(bridge.contains("Activity<LiveLandActivityAttributes>.activities"))
-        XCTAssertFalse(bridge.contains("Activity<PhoneClawLiveActivityAttributes>.activities"))
-        XCTAssertTrue(bridge.contains("entryPoint: entryPoint ?? self.entryPoint"))
-        XCTAssertTrue(bridge.contains("func presentTransientResult("))
-        XCTAssertTrue(bridge.contains(") async -> Bool"))
-        XCTAssertFalse(bridge.contains("style: .transient"))
-        XCTAssertTrue(bridge.contains("transient result request disabled for iOS 17/18 compatibility"))
-        XCTAssertTrue(bridge.contains("publishExpandedResultAlert(content: content)"))
-        XCTAssertFalse(bridge.contains("standard result publish"))
-        XCTAssertFalse(bridge.contains("ended standard activity before transient result"))
-        XCTAssertTrue(asrService.contains("print(\"[ASR] Sherpa transcribe start:"))
-        XCTAssertTrue(asrService.contains("print(\"[ASR] Sherpa transcribe done:"))
-    }
-
-    func testLiveLandLaunchRoutingSeparatesLiveLandFromLiveMode() throws {
-        let route = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawActivityContract/LiveLaunchRouting.swift")
-        let contentView = try source("UI/ContentView.swift")
-
-        XCTAssertTrue(route.contains("case liveLand"))
-        XCTAssertTrue(route.contains("static var liveLandURL: URL"))
-        XCTAssertTrue(route.contains("URL(string: \"\\(scheme)://liveland\")!"))
-        XCTAssertTrue(route.contains("if host == \"liveland\" || path == \"liveland\""))
-        XCTAssertTrue(route.contains("private static let pendingLiveLandLaunchKey = \"phoneclaw.pendingLiveLandLaunch\""))
-        XCTAssertTrue(route.contains("requestLiveLandLaunch()"))
-        XCTAssertTrue(route.contains("consumeLiveLandLaunchRequest()"))
-        XCTAssertTrue(route.contains("requestVoiceLaunch()"))
-        XCTAssertTrue(contentView.contains("case .liveLand:"))
-        XCTAssertTrue(contentView.contains("LiveLaunchRequestStore.requestLiveLandLaunch()"))
-        XCTAssertTrue(contentView.contains("consumePendingLiveLandLaunchIfNeeded()"))
-        XCTAssertTrue(contentView.contains("enterLiveLand()"))
-        XCTAssertTrue(contentView.contains("showLiveLand = true"))
-        XCTAssertFalse(contentView.contains("LiveLandAgentRuntime.shared.openIsland()"))
-        XCTAssertTrue(contentView.contains("case .voice:"))
-        XCTAssertTrue(contentView.contains("consumePendingLiveLaunchIfNeeded()"))
-    }
-
-    func testLiveLandWidgetLaunchWaitsForInstalledModelColdStart() throws {
-        let contentView = try source("UI/ContentView.swift")
-
-        XCTAssertTrue(contentView.contains("@State private var pendingLiveLandEntryAfterModelLoad = false"))
-        XCTAssertTrue(contentView.contains("if engine.modelCanLoad(id) { return false }"))
-        XCTAssertTrue(contentView.contains("""
-        if engine.modelCanLoad(selectedModel.id) {
-                    return nil
-                }
-        """))
-        XCTAssertTrue(contentView.contains("""
-        if pendingLiveLandEntryAfterModelLoad {
-                        pendingLiveLandEntryAfterModelLoad = false
-                        dismissTransientTopNotice()
-                        enterLiveLand()
-        """))
-        XCTAssertTrue(contentView.contains("""
-        if selectedModelCanRun {
-                        pendingLiveLandEntryAfterModelLoad = true
-                    }
-                    if showLoadingNotice || hasNoUsableModel {
-                        showTransientTopNotice(modelUnavailableNoticeText)
-                    }
-        """))
-        XCTAssertTrue(contentView.contains("private func dismissTransientTopNotice()"))
-        XCTAssertTrue(contentView.contains("enterLiveLand(showLoadingNotice: false)"))
-        XCTAssertFalse(contentView.contains("""
-        guard engine.isModelLoaded else {
-                    showTransientTopNotice(tr("请先下载模型"
-        """))
-    }
-
-    func testLiveLandLauncherWidgetSupportsLockScreenAndHomeScreenEntryPoints() throws {
-        let widget = try liveLandWidgetSource()
-        let infoPlist = try source("LiveLand/Widget/Info.plist")
-
-        XCTAssertTrue(widget.contains("let phoneClawLiveLandLaunchURL = LiveLaunchRoute.liveLandURL"))
-        XCTAssertEqual(LiveLaunchRoute.liveLandURL.absoluteString, "phoneclaw://liveland")
-        XCTAssertFalse(widget.contains("phoneClawLiveModeLaunchURL"))
-        XCTAssertTrue(widget.contains("PhoneClawLiveLandLauncherWidget()"))
-        XCTAssertTrue(widget.contains("kind: \"PhoneClawLiveLandLauncherWidget\""))
-        XCTAssertTrue(widget.contains(".widgetURL(phoneClawLiveLandLaunchURL)"))
-        XCTAssertTrue(widget.contains(".configurationDisplayName(\"LiveLand\")"))
-        XCTAssertTrue(widget.contains(".description(\"Open PhoneClaw and start LiveLand microphone listening.\")"))
-        XCTAssertTrue(widget.contains(".supportedFamilies(["))
-        XCTAssertTrue(widget.contains(".systemSmall"))
-        XCTAssertTrue(widget.contains(".accessoryCircular"))
-        XCTAssertTrue(widget.contains(".accessoryRectangular"))
-        XCTAssertTrue(widget.contains(".accessoryInline"))
-        XCTAssertTrue(widget.contains("@Environment(\\.widgetFamily)"))
-        XCTAssertTrue(widget.contains("case .accessoryCircular"))
-        XCTAssertTrue(widget.contains("case .accessoryRectangular"))
-        XCTAssertTrue(widget.contains("case .accessoryInline"))
-        XCTAssertTrue(widget.contains("AccessoryWidgetBackground()"))
-        XCTAssertTrue(widget.contains("import UIKit"))
-        XCTAssertTrue(widget.contains("UIImage(named: \"liveland_launcher\", in: .main, compatibleWith: nil)"))
-        XCTAssertTrue(widget.contains("private var launcherFill: some View"))
-        XCTAssertTrue(widget.contains("Color.black"))
-        XCTAssertTrue(widget.contains("LiveLandLauncherMark(size: 96, style: .badge)"))
-        XCTAssertTrue(widget.contains("Image(uiImage: image)"))
-        XCTAssertTrue(widget.contains(".scaledToFill()"))
-        XCTAssertTrue(widget.contains(".renderingMode(.original)"))
-        XCTAssertTrue(widget.contains("private struct LiveLandLauncherMark: View"))
-        XCTAssertTrue(widget.contains("private struct LiveLandListeningBars: View"))
-        XCTAssertTrue(widget.contains("LiveLandLauncherMark(size: 26, style: .pill)"))
-        XCTAssertTrue(widget.contains("LiveLandLauncherMark(size: 20, style: .barsOnly)"))
-        XCTAssertTrue(widget.contains("Text(\"LiveLand\")"))
-        XCTAssertTrue(widget.contains("Text(\"PhoneClaw LiveLand\")"))
-        XCTAssertTrue(widget.contains("Label(\"LiveLand\", systemImage: \"waveform\")"))
-        XCTAssertFalse(widget.contains("systemImage: \"sparkles\""))
-        XCTAssertFalse(widget.contains("Text(\"LIVE\")"))
-        XCTAssertFalse(widget.contains("Label(\"PhoneClaw LIVE\", systemImage: \"waveform\")"))
-        XCTAssertTrue(infoPlist.contains("<string>LiveLand</string>"))
-    }
+    // MARK: - 保留结构化资源包核验：桌面/锁屏小组件资源与 Info.plist
 
     func testLiveLandLauncherAndAppIconAssetsArePackagedForSystemSurfaces() throws {
-        let widgetAsset = try source("LiveLand/Widget/Assets.xcassets/liveland_launcher.imageset/Contents.json")
-        let appIcon = try source("Assets.xcassets/AppIcon.appiconset/Contents.json")
-        let project = try source("PhoneClaw.xcodeproj/project.pbxproj")
-
-        XCTAssertTrue(widgetAsset.contains("\"filename\" : \"liveland_launcher.png\""))
-
         XCTAssertTrue(fileExists("LiveLand/Widget/Assets.xcassets/liveland_launcher.imageset/liveland_launcher.png"))
-
-        XCTAssertTrue(appIcon.contains("\"idiom\" : \"universal\""))
-        XCTAssertTrue(appIcon.contains("\"platform\" : \"ios\""))
-        XCTAssertTrue(appIcon.contains("\"size\" : \"1024x1024\""))
-        XCTAssertTrue(appIcon.contains("\"filename\" : \"AppIcon-1024.png\""))
-        XCTAssertTrue(appIcon.contains("\"filename\" : \"AppIcon-Dark.png\""))
-
         XCTAssertTrue(fileExists("Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"))
         XCTAssertTrue(fileExists("Assets.xcassets/AppIcon.appiconset/AppIcon-Dark.png"))
 
-        XCTAssertTrue(project.contains("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;"))
+        let widgetContentsURL = repoRoot.appendingPathComponent("LiveLand/Widget/Assets.xcassets/liveland_launcher.imageset/Contents.json")
+        let widgetJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: widgetContentsURL)) as? [String: Any]
+        let widgetImages = widgetJSON?["images"] as? [[String: Any]] ?? []
+        XCTAssertTrue(widgetImages.contains { ($0["filename"] as? String) == "liveland_launcher.png" })
+
+        let appIconContentsURL = repoRoot.appendingPathComponent("Assets.xcassets/AppIcon.appiconset/Contents.json")
+        let appIconJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: appIconContentsURL)) as? [String: Any]
+        let appIconImages = appIconJSON?["images"] as? [[String: Any]] ?? []
+        XCTAssertTrue(appIconImages.contains {
+            ($0["idiom"] as? String) == "universal"
+                && ($0["platform"] as? String) == "ios"
+                && ($0["size"] as? String) == "1024x1024"
+                && ($0["filename"] as? String) == "AppIcon-1024.png"
+        })
+        XCTAssertTrue(appIconImages.contains {
+            ($0["filename"] as? String) == "AppIcon-Dark.png"
+        })
+
+        let infoPlistURL = repoRoot.appendingPathComponent("LiveLand/Widget/Info.plist")
+        let plistObject = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: infoPlistURL),
+            format: nil
+        ) as? [String: Any]
+        XCTAssertEqual(plistObject?["CFBundleDisplayName"] as? String, "LiveLand")
     }
 
-    func testLiveLandControlWidgetSupportsControlCenterEntryPoint() throws {
-        let widget = try liveLandWidgetSource()
+    // MARK: - 主题 4：iOS 27 候选描述、决策映射与工具 Schema 行为
 
-        XCTAssertTrue(widget.contains("import AppIntents"))
-        XCTAssertTrue(widget.contains("if #available(iOS 18.0, *)"))
-        XCTAssertTrue(widget.contains("PhoneClawLiveLandControlWidget()"))
-        XCTAssertTrue(widget.contains("struct PhoneClawLiveLandControlWidget: ControlWidget"))
-        XCTAssertTrue(widget.contains("StaticControlConfiguration(kind: \"PhoneClawLiveLandControlWidget\")"))
-        XCTAssertTrue(widget.contains("ControlWidgetButton(action: OpenURLIntent(phoneClawLiveLandLaunchURL))"))
-        XCTAssertTrue(widget.contains("Label(\"LiveLand\", systemImage: \"waveform\")"))
-        XCTAssertFalse(widget.contains("systemImage: \"sparkles\""))
-        XCTAssertTrue(widget.contains(".displayName(\"LiveLand\")"))
-        XCTAssertTrue(widget.contains(".description(\"Open PhoneClaw and start LiveLand microphone listening.\")"))
+    func testIOS27FoundationRouterCandidatePromptAndDecisionMapping() {
+        let candidates = [
+            IOS27FoundationSkillCandidate(
+                id: "calendar",
+                displayName: "日历",
+                description: "查看和创建本地日程事件",
+                type: "device",
+                triggers: ["日程", "会议"],
+                exampleQueries: ["明天下午开会"],
+                tools: [
+                    IOS27FoundationSkillToolCandidate(
+                        name: "calendar-create-event",
+                        description: "创建日程事件",
+                        parameters: "title: 标题, start: 开始时间",
+                        isParameterless: false
+                    )
+                ]
+            ),
+            IOS27FoundationSkillCandidate(
+                id: "clipboard",
+                displayName: "剪贴板",
+                description: "读写剪贴板文本",
+                type: "device",
+                triggers: ["剪贴板"],
+                exampleQueries: ["读取剪贴板"],
+                tools: [
+                    IOS27FoundationSkillToolCandidate(
+                        name: "clipboard-read",
+                        description: "读取当前剪贴板内容",
+                        parameters: "",
+                        isParameterless: true
+                    )
+                ]
+            )
+        ]
+
+        let prompt = IOS27SkillRouteDecisionMapper.buildPrompt(for: "帮我建一个明天的会议", candidates: candidates)
+        XCTAssertTrue(prompt.contains("- id: calendar"))
+        XCTAssertTrue(prompt.contains("- id: clipboard"))
+        XCTAssertTrue(prompt.contains("clipboard-read (no arguments)"))
+        XCTAssertEqual(IOS27SkillRouteDecisionMapper.skillIDChoices(from: candidates), ["calendar", "clipboard", "none"])
+        XCTAssertEqual(IOS27SkillRouteDecisionMapper.toolChoices(from: candidates), ["calendar-create-event", "clipboard-read", "none"])
+
+        // 正常高置信使用技能
+        let useRoute = IOS27GeneratedSkillRoute(
+            action: "useSkill",
+            skillID: "CALENDAR",
+            toolName: "calendar-create-event",
+            confidence: 0.91,
+            reason: "schedule meeting"
+        )
+        let useDecision = IOS27SkillRouteDecisionMapper.decision(from: useRoute, candidates: candidates)
+        XCTAssertEqual(useDecision?.action, .useSkill)
+        XCTAssertEqual(useDecision?.skillID, "calendar")
+        XCTAssertEqual(useDecision?.reason, "foundation_schedule_meeting")
+
+        // 追问补参仍映射到对应技能
+        let clarifyRoute = IOS27GeneratedSkillRoute(
+            action: "askClarification",
+            skillID: "calendar",
+            toolName: "none",
+            confidence: 0.88,
+            reason: "missing time"
+        )
+        let clarifyDecision = IOS27SkillRouteDecisionMapper.decision(from: clarifyRoute, candidates: candidates)
+        XCTAssertEqual(clarifyDecision?.action, .useSkill)
+        XCTAssertEqual(clarifyDecision?.skillID, "calendar")
+        XCTAssertEqual(clarifyDecision?.reason, "foundation_clarification_missing_time")
+
+        // 普通问答映射到直接回答
+        let directRoute = IOS27GeneratedSkillRoute(
+            action: "answerDirectly",
+            skillID: "none",
+            toolName: "none",
+            confidence: 0.90,
+            reason: "general question"
+        )
+        let directDecision = IOS27SkillRouteDecisionMapper.decision(from: directRoute, candidates: candidates)
+        XCTAssertEqual(directDecision?.action, .answerDirectly)
+        XCTAssertNil(directDecision?.skillID)
+        XCTAssertEqual(directDecision?.reason, "foundation_direct_answer")
+
+        // 低置信度或跨技能幻觉工具名必须被拒绝并给出原因
+        let lowConfidenceRoute = IOS27GeneratedSkillRoute(
+            action: "useSkill",
+            skillID: "calendar",
+            toolName: "calendar-create-event",
+            confidence: 0.60,
+            reason: "unsure"
+        )
+        XCTAssertNil(IOS27SkillRouteDecisionMapper.decision(from: lowConfidenceRoute, candidates: candidates))
+        XCTAssertEqual(
+            IOS27SkillRouteDecisionMapper.noDecisionReason(for: lowConfidenceRoute, candidates: candidates),
+            "below_confidence"
+        )
+
+        let mismatchedToolRoute = IOS27GeneratedSkillRoute(
+            action: "useSkill",
+            skillID: "calendar",
+            toolName: "clipboard-read",
+            confidence: 0.95,
+            reason: "wrong tool"
+        )
+        XCTAssertNil(IOS27SkillRouteDecisionMapper.decision(from: mismatchedToolRoute, candidates: candidates))
+
+        // JSON 路由解码
+        let json = #"{"action":"useSkill","skillID":"clipboard","toolName":"clipboard-read","confidence":0.93,"reason":"read clipboard"}"#
+        let decoded = IOS27SkillRouteDecisionMapper.decodedRoute(fromJSONString: json)
+        XCTAssertEqual(decoded?.skillID, "clipboard")
+        XCTAssertEqual(decoded?.toolName, "clipboard-read")
     }
 
-    func testLiveDynamicIslandSeparatesVoiceAndThinkingGlyphs() throws {
-        let widget = try liveLandWidgetSource()
-        let liveLandAttributes = try source("LocalPackages/PhoneClawShared/Sources/PhoneClawActivityContract/LiveLandActivityAttributes.swift")
-        let liveLandBridge = try source("LiveLand/Activity/LiveLandActivityBridge.swift")
+    func testIOS27ToolSchemaBuilderAndRuntimeToolScope() {
+        let jsonTool = ToolContractDescriptor(
+            name: "health-query",
+            description: "查询单项健康指标",
+            parameters: #"{"metric":{"type":"string","description":"指标名称","required":true},"days":{"type":"integer","description":"天数","required":false},"include_raw":{"type":"boolean","description":"含明细"}}"#,
+            requiredParameters: ["metric"]
+        )
+        let descriptor = IOS27ToolSchemaBuilder.buildDescriptor(for: jsonTool)
+        XCTAssertEqual(descriptor.schemaName, "PhoneClawToolArguments_health_query")
+        XCTAssertEqual(descriptor.properties.count, 3)
+        XCTAssertEqual(descriptor.properties.first(where: { $0.name == "metric" })?.isOptional, false)
+        XCTAssertEqual(descriptor.properties.first(where: { $0.name == "days" })?.type, .integer)
+        XCTAssertEqual(descriptor.properties.first(where: { $0.name == "include_raw" })?.type, .boolean)
 
-        XCTAssertTrue(widget.contains("private enum LiveIslandStage"))
-        XCTAssertTrue(widget.contains("private enum LiveIslandVisualPhase"))
-        XCTAssertTrue(widget.contains("private struct LiveIslandPresentation"))
-        XCTAssertTrue(widget.contains("diameter: presentation.expandedGlyphDiameter"))
-        XCTAssertTrue(widget.contains("var expandedGlyphDiameter: CGFloat"))
-        XCTAssertTrue(widget.contains("diameter: presentation.visualPhase == .voice ? 22 : 24"))
-        XCTAssertTrue(widget.contains("LiveIslandCoreVisual(presentation: presentation, diameter: 18)"))
-        XCTAssertTrue(widget.contains("private enum LiveTheme"))
-        XCTAssertTrue(widget.contains("static let signal = Color"))
-        XCTAssertTrue(widget.contains("private struct LiveIslandCoreVisual: View"))
-        XCTAssertTrue(widget.contains("private struct LiveListeningBarsGlyph: View"))
-        XCTAssertTrue(widget.contains("private struct LiveSkillOrbitGlyph: View"))
-        XCTAssertTrue(widget.contains("private struct LiveResultGlyph: View"))
-        XCTAssertTrue(widget.contains("private struct LiveIslandSkillStatusLabel: View"))
-        XCTAssertTrue(widget.contains("private struct LiveIslandCompactTrailing: View"))
-        XCTAssertFalse(widget.contains("private struct LiveIslandResultCompactPreview: View"))
-        XCTAssertTrue(widget.contains("private struct LiveResultExpandedText: View"))
-        XCTAssertFalse(widget.contains("private struct LiveResultFooter: View"))
-        XCTAssertTrue(widget.contains("private struct LiveIdleMark: View"))
-        XCTAssertFalse(liveLandAttributes.contains("motionTick"))
-        XCTAssertTrue(liveLandAttributes.contains("var entryPoint: String?"))
-        XCTAssertTrue(widget.contains("PhoneClawLiveLandActivityWidget()"))
-        XCTAssertFalse(widget.contains("PhoneClawLiveActivityWidget()"))
-        XCTAssertFalse(widget.contains("ActivityConfiguration(for: PhoneClawLiveActivityAttributes.self)"))
-        XCTAssertTrue(widget.contains("ActivityConfiguration(for: LiveLandActivityAttributes.self)"))
-        XCTAssertTrue(widget.contains("private struct LiveIslandContentState"))
-        XCTAssertTrue(widget.contains("phoneClawLiveLandLaunchURL"))
-        XCTAssertFalse(widget.contains("phoneClawLiveModeLaunchURL"))
-        XCTAssertFalse(fileExists("Live/Activity/PhoneClawLiveActivityAttributes.swift"))
-        XCTAssertFalse(fileExists("Live/Activity/LiveActivityBridge.swift"))
-        XCTAssertTrue(liveLandBridge.contains("entryPoint: String = \"liveLand\""))
-        XCTAssertTrue(liveLandBridge.contains("Activity<LiveLandActivityAttributes>.activities"))
-        XCTAssertFalse(liveLandBridge.contains("Activity<PhoneClawLiveActivityAttributes>.activities"))
-        XCTAssertTrue(widget.contains("var primaryLine: String"))
-        XCTAssertTrue(widget.contains("var hasStartupConfirmation: Bool"))
-        XCTAssertTrue(widget.contains("var visualPhase: LiveIslandVisualPhase"))
-        XCTAssertTrue(widget.contains("private var hasSkillIdentity: Bool"))
-        XCTAssertTrue(widget.contains("private var isSkillExecutionPhase: Bool"))
-        XCTAssertTrue(widget.contains("if isSkillExecutionPhase"))
-        XCTAssertTrue(widget.contains("var moodText: String"))
-        XCTAssertTrue(widget.contains("var skillStatusText: String"))
-        XCTAssertTrue(widget.contains("var resultHeadline: String"))
-        XCTAssertTrue(widget.contains("var resultPlainText: String"))
-        XCTAssertFalse(widget.contains("var resultCompactLine: String"))
-        XCTAssertTrue(widget.contains("var resultSummary: String"))
-        XCTAssertFalse(widget.contains("var resultBulletLines: [String]"))
-        XCTAssertFalse(widget.contains("var resultShowsSources: Bool"))
-        XCTAssertFalse(widget.contains("var resultSourceMetadata: String?"))
-        XCTAssertFalse(widget.contains("private var resultDetectedSourceCount: Int"))
-        XCTAssertTrue(widget.contains("private var resultFallbackLine: String"))
-        XCTAssertTrue(widget.contains("private func isResultSectionHeading(_ line: String) -> Bool"))
-        XCTAssertTrue(widget.contains("private func isSourceMetadataLine(_ line: String) -> Bool"))
-        XCTAssertTrue(widget.contains("private func strippingListMarker(from line: String) -> String"))
-        XCTAssertTrue(widget.contains(#"^\[[^\]\n]{1,160}\]\(https?://[^)]+\)"#))
-        XCTAssertTrue(widget.contains("glyph\n                .id(presentation.visualPhase)"))
-        XCTAssertTrue(widget.contains("private var phaseTransition: AnyTransition"))
-        XCTAssertTrue(widget.contains(".spring(response: 0.46, dampingFraction: 0.84, blendDuration: 0.08)"))
-        XCTAssertTrue(widget.contains("HStack(alignment: .center, spacing: barSpacing)"))
-        XCTAssertTrue(widget.contains("RoundedRectangle(cornerRadius: width / 2, style: .continuous)"))
-        XCTAssertTrue(widget.contains("LinearGradient("))
-        XCTAssertTrue(widget.contains("RadialGradient("))
-        XCTAssertTrue(widget.contains("AngularGradient("))
-        XCTAssertTrue(widget.contains("ForEach(Self.ringSegments.indices, id: \\.self)"))
-        XCTAssertTrue(widget.contains(".trim(from: segment.start, to: segment.end)"))
-        XCTAssertTrue(widget.contains("private static let ringSegments: [(start: CGFloat, end: CGFloat)]"))
-        XCTAssertTrue(widget.contains("(0.06, 0.20)"))
-        XCTAssertTrue(widget.contains("(0.79, 0.91)"))
-        XCTAssertTrue(widget.contains("let lineWidth = max(diameter * 0.108, 2.7)"))
-        XCTAssertTrue(widget.contains(".frame(minWidth: 92, alignment: .trailing)"))
-        XCTAssertTrue(widget.contains(".frame(minWidth: 72, alignment: .trailing)"))
-        XCTAssertTrue(widget.contains("presentation.visualPhase == .skill || presentation.hasStartupConfirmation || presentation.hasUnderstandingAck"))
-        XCTAssertTrue(widget.contains("var hasUnderstandingAck: Bool"))
-        XCTAssertTrue(widget.contains("(presentation.hasStartupConfirmation || presentation.hasUnderstandingAck)"))
-        XCTAssertTrue(widget.contains("} else if presentation.hasUnderstandingAck {"))
-        XCTAssertTrue(widget.contains("} else if presentation.hasStartupConfirmation || presentation.hasUnderstandingAck {"))
-        XCTAssertTrue(widget.contains("LiveIslandCompactTrailing(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("LiveIslandResultCompactPreview(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("Color.clear"))
-        XCTAssertTrue(widget.contains("} else {\n                EmptyView()"))
-        XCTAssertFalse(widget.contains(".frame(width: 18, height: 18)"))
-        XCTAssertTrue(widget.contains("Text(presentation.moodText)"))
-        XCTAssertFalse(widget.contains("Text(\"Thinking\")"))
-        XCTAssertFalse(widget.contains("TimelineView("))
-        XCTAssertFalse(widget.contains("sin("))
-        XCTAssertFalse(widget.contains("cos("))
-        XCTAssertFalse(widget.contains("frame(seconds:"))
-        XCTAssertFalse(widget.contains("var showsContinuousMotion: Bool"))
-        XCTAssertFalse(widget.contains("LivePhaseGlyph"))
-        XCTAssertFalse(widget.contains("LivePhaseProgressBar"))
-        XCTAssertFalse(widget.contains("LiveResultInfo"))
-        XCTAssertFalse(widget.contains("ProgressView(timerInterval:"))
-        XCTAssertFalse(widget.contains(".symbolEffect("))
-        XCTAssertFalse(widget.contains("ProgressView()"))
-        XCTAssertFalse(widget.contains("private let liveIslandFrameInterval"))
-        // Result 是最大展开的信息面板; 动画只依靠状态切换, 不做自绘帧循环。
-        XCTAssertFalse(widget.contains("LiveResultMark"))
-        XCTAssertFalse(widget.contains("LiveAuroraCapsuleBackground"))
-        XCTAssertFalse(widget.contains(".transition(.blurReplace)"))
-        XCTAssertFalse(widget.contains("ForEach(0..<6, id: \\.self)"))
-        XCTAssertFalse(widget.contains("let envelope = 0.62 + 0.38"))
-        XCTAssertFalse(widget.contains(".rotationEffect(.degrees(t * 42.0))"))
-        XCTAssertTrue(widget.contains("if phase == \"result\" { return .result }"))
-        XCTAssertTrue(widget.contains("case \"skill\": return .executing"))
-        XCTAssertFalse(widget.contains("if phase == \"skill\" || phase == \"result\" { return .result }"))
-        XCTAssertTrue(widget.contains("case \"listening\", \"recording\": return .voice"))
-        XCTAssertTrue(widget.contains("case \"understanding\", \"processing\": return .thinking"))
-        XCTAssertTrue(widget.contains("case \"searching\": return .searching"))
-        XCTAssertTrue(widget.contains("case \"executing\": return .executing"))
-        XCTAssertTrue(widget.contains("case \"summarizing\", \"speaking\": return .responding"))
-        XCTAssertTrue(widget.contains("case .starting, .voice, .thinking, .searching, .executing, .responding:\n            return .voice"))
-        XCTAssertFalse(widget.contains("case .thinking, .searching, .executing, .responding:\n            return .skill"))
-        XCTAssertTrue(widget.contains("case .starting, .voice, .thinking, .searching, .executing, .responding:\n            return \"聆听\""))
-        XCTAssertFalse(widget.contains("case .thinking:\n            return \"理解\""))
-        XCTAssertFalse(widget.contains("case .searching, .executing, .responding:\n            return \"执行\""))
-        XCTAssertTrue(widget.contains("private static let skillStatusTexts: Set<String>"))
-        XCTAssertTrue(widget.contains("\"正在查询\""))
-        XCTAssertTrue(widget.contains("\"正在执行\""))
-        XCTAssertTrue(widget.contains("\"正在处理\""))
-        XCTAssertTrue(widget.contains("\"正在整理\""))
-        XCTAssertTrue(widget.contains("case \"searching\":\n            return \"正在查询\""))
-        XCTAssertTrue(widget.contains("case \"executing\":\n            return \"正在执行\""))
-        XCTAssertTrue(widget.contains("case \"summarizing\":\n            return \"正在整理\""))
-        XCTAssertTrue(widget.contains("return \"正在处理\""))
-        XCTAssertTrue(widget.contains("state.success == false ? \"未完成\" : \"结果\""))
-        XCTAssertFalse(widget.contains("\"已完成\""))
-        XCTAssertFalse(widget.contains("return \"执行\""))
-        XCTAssertTrue(widget.contains("case .voice, .thinking, .searching, .executing, .responding, .starting: return .amber"))
-        XCTAssertTrue(widget.contains("case .result: return 24"))
-        XCTAssertTrue(widget.contains("LiveSkillOrbitGlyph(presentation: presentation, diameter: diameter)"))
-        XCTAssertTrue(widget.contains("LiveResultGlyph(presentation: presentation, diameter: diameter)"))
-        XCTAssertFalse(widget.contains("var compactTitle: String"))
-        XCTAssertFalse(widget.contains("var compactStageText: String"))
-        XCTAssertFalse(widget.contains("var phaseStartedAt: Date?"))
-        XCTAssertFalse(widget.contains("var statusText: String"))
-        XCTAssertFalse(widget.contains("var iconName: String"))
-        XCTAssertFalse(widget.contains("LiveCompactLeadingSurface(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("LiveCompactTrailingSurface(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("LiveCompactGlyph"))
-        XCTAssertFalse(widget.contains("private struct LiveCompactHalo: View"))
-        XCTAssertFalse(widget.contains("private struct LiveCompactStatusPulse"))
-        XCTAssertFalse(widget.contains("private struct LiveProgressRing"))
-        XCTAssertFalse(widget.contains("private struct LivePipelineTrack"))
-        XCTAssertFalse(widget.contains("private func liveIsVoiceInputPhase"))
-        XCTAssertFalse(widget.contains("private func liveIsThinkingPhase"))
-        XCTAssertFalse(widget.contains("private func liveProgress(for state"))
+        let colonTool = ToolContractDescriptor(
+            name: "calendar-create-event",
+            description: "创建日程",
+            parameters: "title: 会议标题, start: 开始时间, notes: 备注",
+            requiredParameters: ["title", "start"]
+        )
+        let colonProps = IOS27ToolSchemaBuilder.schemaProperties(for: colonTool)
+        XCTAssertEqual(colonProps.map(\.name), ["title", "start", "notes"])
+        XCTAssertEqual(colonProps.map(\.isOptional), [false, false, true])
+
+        let parameterlessTool = ToolContractDescriptor(
+            name: "clipboard-read",
+            description: "读取剪贴板",
+            parameters: "",
+            isParameterless: true
+        )
+        XCTAssertTrue(IOS27ToolSchemaBuilder.schemaProperties(for: parameterlessTool).isEmpty)
+
+        let scope = RuntimeToolScope(toolNames: [" health-query ", "calendar-create-event", "health-query", ""])
+        XCTAssertEqual(scope.toolNames, ["calendar-create-event", "health-query"])
+        XCTAssertFalse(scope.isEmpty)
     }
 
-    func testLiveDynamicIslandExpandedModeUsesLargeLivePanel() throws {
-        let widget = try liveLandWidgetSource()
+    // MARK: - 主题 5：技能契约 V2、工具解析与守卫路由
 
-        XCTAssertTrue(widget.contains("DynamicIslandExpandedRegion(.leading, priority: 2)"))
-        XCTAssertTrue(widget.contains("if presentation.visualPhase == .result"))
-        XCTAssertFalse(widget.contains("LiveIslandResultCompactTrailing(presentation: presentation)"))
-        XCTAssertTrue(widget.contains("DynamicIslandExpandedRegion(.trailing, priority: 1)"))
-        XCTAssertTrue(widget.contains("DynamicIslandExpandedRegion(.center, priority: 3)"))
-        XCTAssertTrue(widget.contains("private struct LiveResultExpandedText: View"))
-        XCTAssertFalse(widget.contains("private struct LiveIslandResultCompactTrailing: View"))
-        XCTAssertFalse(widget.contains("private struct LiveIslandResultCompactPreview: View"))
-        XCTAssertTrue(widget.contains("LiveResultExpandedText(presentation: presentation)"))
-        XCTAssertTrue(widget.contains(".accessibilityLabel(Text(presentation.resultAccessibilityText))"))
-        XCTAssertFalse(widget.contains("Text(presentation.resultCompactLine)"))
-        XCTAssertFalse(widget.contains(".frame(width: 112, alignment: .trailing)"))
-        XCTAssertTrue(widget.contains(".fixedSize(horizontal: true, vertical: false)"))
-        XCTAssertFalse(widget.contains("private struct LiveResultFooter: View"))
-        XCTAssertTrue(widget.contains("private struct LiveMinimalActivityCard: View"))
-        XCTAssertFalse(widget.contains("private enum LiveResultDensity"))
-        XCTAssertFalse(widget.contains("ViewThatFits(in: .vertical)"))
-        XCTAssertFalse(widget.contains("resultContent(density: .full)"))
-        XCTAssertFalse(widget.contains("resultContent(density: .balanced)"))
-        XCTAssertFalse(widget.contains("resultContent(density: .compact)"))
-        XCTAssertTrue(widget.contains("Text(presentation.resultPlainText)"))
-        XCTAssertTrue(widget.contains(".multilineTextAlignment(.leading)"))
-        XCTAssertTrue(widget.contains(".frame(maxWidth: .infinity, alignment: .leading)"))
-        XCTAssertFalse(widget.contains("Text(presentation.resultSummary)"))
-        XCTAssertFalse(widget.contains("ForEach(presentation.resultBulletLines, id: \\.self)"))
-        XCTAssertFalse(widget.contains("Image(systemName: \"sparkle\")"))
-        XCTAssertFalse(widget.contains("density.showsBullets"))
-        XCTAssertFalse(widget.contains("let showsSources = sourceMetadata != nil"))
-        XCTAssertFalse(widget.contains("Text(sourceMetadata)"))
-        XCTAssertFalse(widget.contains("Text(presentation.sourceMetadata)"))
-        XCTAssertFalse(widget.contains("Text(\"来源\")"))
-        XCTAssertTrue(widget.contains("Text(presentation.moodText)"))
-        XCTAssertFalse(widget.contains("Text(\"Thinking\")"))
-        XCTAssertTrue(widget.contains("if presentation.visualPhase == .result"))
-        XCTAssertFalse(widget.contains(".offset(y: 2)"))
-        XCTAssertFalse(widget.contains("RoundedRectangle(cornerRadius: 24, style: .continuous)"))
-        XCTAssertFalse(widget.contains("ForEach(0..<6, id: \\.self)"))
-        XCTAssertTrue(widget.contains("DynamicIslandExpandedRegion(.center"))
-        XCTAssertFalse(widget.contains("LivePhaseProgressBar(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("presentation.showsContinuousMotion"))
-        XCTAssertFalse(widget.contains("LiveIslandLeadingRail(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("LiveIslandCenterLabel(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("LiveIslandTrailingRail(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("LiveIslandBottomPanel(presentation: presentation)"))
-        XCTAssertFalse(widget.contains("private struct LiveIslandSurroundingVisual: View"))
-        XCTAssertFalse(widget.contains("private struct LiveExpandedVoiceWave: View"))
-        XCTAssertFalse(widget.contains("private struct LiveExpandedThinkingGlyph: View"))
-        XCTAssertFalse(widget.contains("private struct LiveExpandedSkillGlyph: View"))
-        XCTAssertFalse(widget.contains("private struct LiveExpandedMilestones: View"))
-        XCTAssertFalse(widget.contains("milestone(\"听\""))
-        XCTAssertFalse(widget.contains("milestone(\"想\""))
-        XCTAssertFalse(widget.contains("milestone(\"做\""))
-        XCTAssertFalse(widget.contains("milestone(\"答\""))
-        XCTAssertFalse(widget.contains("LiveDynamicIslandExpandedPanel"))
-        XCTAssertFalse(widget.contains("LiveExpandedIslandVisualizer"))
+    func testSkillContractV2MetadataFeedsRuntimePoliciesAndHealthToolAllowlist() throws {
+        let health = try loadSkillMarkdown(id: "health")
+        XCTAssertEqual(health.metadata.type, .device)
+        XCTAssertEqual(
+            Set(health.metadata.allowedTools),
+            ["health-activity-summary", "health-query", "health-report"]
+        )
+        XCTAssertEqual(health.metadata.allowedTools.count, 3)
+
+        let clipboard = try loadSkillMarkdown(id: "clipboard")
+        XCTAssertEqual(clipboard.metadata.type, .device)
+        XCTAssertEqual(Set(clipboard.metadata.allowedTools), ["clipboard-read", "clipboard-write"])
+        let readPolicy = clipboard.metadata.sideEffects.effectivePolicy(forTool: "clipboard-read")
+        XCTAssertEqual(readPolicy.level, .read)
+        let writePolicy = clipboard.metadata.sideEffects.effectivePolicy(forTool: "clipboard-write")
+        XCTAssertEqual(writePolicy.level, .write)
+        XCTAssertTrue(writePolicy.requiresExplicitIntent)
+
+        let translate = try loadSkillMarkdown(id: "translate")
+        XCTAssertEqual(translate.metadata.type, .content)
+        XCTAssertTrue(translate.metadata.allowedTools.isEmpty)
+
+        let calendar = try loadSkillMarkdown(id: "calendar")
+        XCTAssertTrue(calendar.metadata.history.keepActiveSkill)
+        XCTAssertTrue(calendar.metadata.history.preservePendingClarification)
     }
 
-    func testLiveModeUsesMainLiveConversationPath() throws {
-        let contentView = try source("UI/ContentView.swift")
-        let liveModeUI = try source("Live/UI/LiveModeUI.swift")
-        let liveModeEngine = try liveModeEngineSource()
-        let processor = try source("Live/Turn/LiveTurnProcessor.swift")
-        let liveActivityWidget = try liveLandWidgetSource()
-        let liveModeCover = liveModeCoverSource(in: contentView)
+    func testRuntimeToolContractsRegistryAndTextProtocolParser() {
+        let clipboardContract = PhoneGroundToolContract(
+            evidenceTypes: [.clipboard],
+            answerContract: .groundedDataSummary,
+            freshness: .userScopedData,
+            supportsRecovery: false
+        )
+        let healthContract = PhoneGroundToolContract(
+            evidenceTypes: [.health],
+            answerContract: .groundedDataSummary,
+            freshness: .userScopedData,
+            supportsRecovery: true
+        )
 
-        XCTAssertTrue(liveModeCover.contains("LiveModeView("))
-        XCTAssertTrue(liveModeCover.contains("isPresented: $showLiveMode"))
-        XCTAssertTrue(liveModeCover.contains("inference: engine.inference"))
-        XCTAssertTrue(liveModeCover.contains("catalog: engine.catalog"))
-        XCTAssertTrue(liveModeCover.contains("userSystemPrompt: engine.config.systemPrompt"))
-        XCTAssertFalse(liveModeCover.contains("agentEngine:"))
-        XCTAssertTrue(contentView.contains("await liveLandRuntime.start(agentEngine: engine)"))
-        XCTAssertFalse(liveModeUI.contains("let agentEngine: AgentEngine"))
-        XCTAssertFalse(liveModeUI.contains("agentEngine: agentEngine"))
-        XCTAssertTrue(liveModeUI.contains("liveEngine.setup(inference: inference)"))
+        let registry = ToolContractRegistry(descriptors: [
+            ToolContractDescriptor(
+                name: "clipboard-read",
+                description: "读取剪贴板",
+                parameters: "",
+                phoneGroundContract: clipboardContract,
+                aliases: ["read_clipboard"],
+                isParameterless: true
+            ),
+            ToolContractDescriptor(
+                name: "health-query",
+                description: "查询健康指标",
+                parameters: "metric: 指标名",
+                phoneGroundContract: healthContract,
+                requiredParameters: ["metric"]
+            )
+        ])
 
-        XCTAssertFalse(liveModeEngine.contains("var agentEngine: AgentEngine?"))
-        XCTAssertFalse(liveModeEngine.contains("processMainAgentTextTurn("))
-        XCTAssertFalse(liveModeEngine.contains("await agentEngine.processInput(transcript)"))
-        XCTAssertFalse(liveModeEngine.contains("liveInfoOutputFromMainAgentMessages"))
-        XCTAssertFalse(liveModeEngine.contains("persistent live LLM conversation skipped"))
-        XCTAssertFalse(liveModeEngine.contains("refusing LIVE-local Skill path"))
-        XCTAssertFalse(liveModeEngine.contains("missing MAIN AgentEngine during ASR turn"))
-        XCTAssertFalse(liveModeEngine.contains("didEnterLLMLiveMode"))
-        XCTAssertFalse(liveModeEngine.contains("mainAgentTurnTimeout: TimeInterval = 180"))
-        XCTAssertFalse(liveModeEngine.contains("liveTimedOutInfoOutput("))
-        XCTAssertFalse(liveModeEngine.contains("LiveAgentProgressSnapshot"))
-        XCTAssertFalse(liveModeEngine.contains("publishMainAgentProgress("))
-        XCTAssertFalse(liveModeEngine.contains("liveActivityListeningRefreshTask"))
-        XCTAssertFalse(liveModeEngine.contains("scheduleLiveActivityListeningRefresh(afterResultGeneration: gen)"))
-        XCTAssertFalse(liveModeEngine.contains("cancelLiveActivityListeningRefresh()"))
-        XCTAssertFalse(liveModeUI.contains("liveProgressHeadline"))
+        XCTAssertEqual(registry.phoneGroundContract(for: "clipboard-read"), clipboardContract)
+        XCTAssertEqual(registry.phoneGroundContract(for: "read_clipboard"), clipboardContract)
+        XCTAssertEqual(registry.phoneGroundContract(for: "health-query"), healthContract)
+        XCTAssertTrue(registry.validatesArguments([:], for: "clipboard-read"))
+        XCTAssertFalse(registry.validatesArguments(["metric": "   "], for: "health-query"))
+        XCTAssertTrue(registry.validatesArguments(["metric": "steps"], for: "health-query"))
 
-        XCTAssertTrue(liveModeEngine.contains("try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)"))
-        XCTAssertTrue(liveModeEngine.contains("inference.generateLive(prompt: greetingPrompt"))
-        XCTAssertTrue(liveModeEngine.contains("let processor = LiveTurnProcessor(inference: inference)"))
-        XCTAssertTrue(processor.contains("PromptBuilder.buildLiveVoiceUserPrompt"))
-        XCTAssertTrue(processor.contains("inference.generateLive(prompt: turnPrompt, images: images, audios: [])"))
+        // 文本协议往返：从 RuntimeToolCall 生成协议包再用 ToolCallTextParser 还原
+        let call = RuntimeToolCall(
+            name: "health-query",
+            arguments: ["metric": "steps", "range": "today"],
+            source: .textProtocol
+        )
+        let envelope = call.textProtocolEnvelope
+        let parsed = ToolCallTextParser.parseRuntimeToolCalls(envelope, registry: registry)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.name, "health-query")
+        XCTAssertEqual(parsed.first?.arguments["metric"] as? String, "steps")
+        XCTAssertEqual(parsed.first?.arguments["range"] as? String, "today")
 
-        XCTAssertTrue(liveActivityWidget.contains("if isSkillExecutionPhase {"))
-        XCTAssertTrue(liveActivityWidget.contains("private static let skillStatusTexts: Set<String>"))
-        XCTAssertTrue(liveActivityWidget.contains("if isSkillExecutionPhase, !trimmed.isEmpty {\n            return trimmed"))
-        XCTAssertTrue(liveActivityWidget.contains("state.success == false ? \"未完成\" : \"结果\""))
-        XCTAssertFalse(liveActivityWidget.contains("\"已完成\""))
-        XCTAssertTrue(liveActivityWidget.contains("case .starting, .voice, .thinking, .searching, .executing, .responding:\n            return \"聆听\""))
-        XCTAssertFalse(liveActivityWidget.contains("case .thinking:\n            return \"理解\""))
-        XCTAssertFalse(liveActivityWidget.contains("case .searching, .executing, .responding:\n            return \"执行\""))
-        XCTAssertFalse(liveActivityWidget.contains("if isSkillExecutionPhase {\n            return \"执行\""))
-        XCTAssertFalse(fileExists("Live/Core/LiveWarmPool.swift"))
+        // 协议别名与规范化
+        let aliasOutput = "<tool_call>{\"name\":\"read_clipboard\",\"arguments\":{}}</tool_call>"
+        let aliasParsed = ToolCallTextParser.parseRuntimeToolCalls(aliasOutput, registry: registry)
+        XCTAssertEqual(aliasParsed.first?.name, "clipboard-read")
 
-        // LIVE must not rebuild tool arguments from ASR text.
-        XCTAssertFalse(liveModeUI.contains("calendar-create-event\", \"arguments\""))
-        XCTAssertFalse(liveModeUI.contains("reminders-create\", \"arguments\""))
-        XCTAssertFalse(liveModeEngine.contains("calendar-create-event\", \"arguments\""))
-        XCTAssertFalse(liveModeEngine.contains("reminders-create\", \"arguments\""))
-        XCTAssertTrue(liveModeEngine.contains("LiveTurnProcessor("))
-        XCTAssertFalse(liveModeEngine.contains("LiveSkillRouter"))
-        XCTAssertFalse(liveModeEngine.contains("liveSkillRegistry"))
+        let loadSkillText = "<tool_call>{\"name\":\"load-skill\",\"arguments\":{\"skill\":\"health\"}}</tool_call>"
+        let loadSkillParsed = ToolCallTextParser.parseRuntimeToolCalls(loadSkillText, registry: registry)
+        XCTAssertEqual(loadSkillParsed.first?.name, "load_skill")
     }
 
-    func testLivePersistentConversationRemainsDefault() throws {
-        let processor = try source("Live/Turn/LiveTurnProcessor.swift")
-        let liveModeEngine = try liveModeEngineSource()
+    func testGuardedRouterDirectAnswerAndSkillDecisionReasons() {
+        let enabledSkills: Set<String> = ["contacts", "calendar", "reminders", "translate"]
 
-        XCTAssertTrue(liveModeEngine.contains("try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)"))
-        XCTAssertTrue(liveModeEngine.contains("let stream = inference.generateLive(prompt: greetingPrompt, images: [], audios: [])"))
-        XCTAssertTrue(liveModeEngine.contains("for try await token in inference.generateLive(prompt: prompt, images: [], audios: [])"))
-        XCTAssertFalse(liveModeEngine.contains("guard agentEngine != nil"))
-        XCTAssertFalse(liveModeEngine.contains("didEnterLLMLiveMode"))
+        // 解释/定义类提问必须走 directAnswer 阻断模型回退
+        let explainDecision = GuardedSkillRouter.route(
+            for: "什么是本地端侧大模型？",
+            enabledSkillIDs: enabledSkills
+        )
+        XCTAssertEqual(explainDecision?.action, .answerDirectly)
+        XCTAssertNil(explainDecision?.skillID)
+        XCTAssertEqual(explainDecision?.reason, "direct_answer")
 
-        // Production LIVE stays on the main persistent LIVE conversation and does not
-        // introduce a second FoundationModels token-source path.
-        XCTAssertTrue(processor.contains("LiveTurnProcessor"))
-        XCTAssertTrue(processor.contains("InferenceService.generateLive(...)"))
-        XCTAssertFalse(fileExists("Live/Turn/IOS27LiveFoundationTokenSource.swift"))
-        XCTAssertFalse(fileExists("Live/Turn/LiveTurnTokenSource.swift"))
+        // 明确设备请求路由到对应技能并给出标准原因
+        let calendarDecision = GuardedSkillRouter.route(
+            for: "帮我创建一个明天下午三点的会议",
+            enabledSkillIDs: enabledSkills
+        )
+        XCTAssertEqual(calendarDecision?.action, .useSkill)
+        XCTAssertEqual(calendarDecision?.skillID, "calendar")
+        XCTAssertFalse(calendarDecision?.reason.isEmpty ?? true)
 
-        XCTAssertFalse(processor.lowercased().contains("calendar-create-event"))
-        XCTAssertFalse(processor.lowercased().contains("reminders-create"))
-        XCTAssertFalse(processor.lowercased().contains("web-search"))
+        // 禁用技能不会被路由命中
+        let disabledCalendar = GuardedSkillRouter.route(
+            for: "帮我创建一个明天下午三点的会议",
+            enabledSkillIDs: ["contacts"]
+        )
+        XCTAssertNil(disabledCalendar)
+    }
+
+    // MARK: - 主题 6：生成事务、卡死恢复协议替身、冷完成下载重水合与防抖保存
+
+    @MainActor
+    private final class MockGenerationBackend: GenerationBackendControlling {
+        var isGenerating = false
+        var cancelCallCount = 0
+        var resetKVCount = 0
+        var abandonReasons: [String] = []
+        var unloadCallCount = 0
+        var onCancel: (() -> Void)?
+
+        func cancel() {
+            cancelCallCount += 1
+            onCancel?()
+        }
+
+        func resetKVSession() async {
+            resetKVCount += 1
+        }
+
+        func abandonActiveRuntime(reason: String) async {
+            abandonReasons.append(reason)
+        }
+
+        func unloadAsync() async {
+            unloadCallCount += 1
+        }
+    }
+
+    @MainActor
+    func testStuckGenerationRecoveryAndCancellationWithMockBackend() async throws {
+        // 1. 后端已空闲时，恢复直接终止卡住事务并重置 KV（仅当开始过流式输出）
+        let idleBackend = MockGenerationBackend()
+        let coordinator1 = GenerationRecoveryCoordinator(backend: idleBackend, terminationTimeout: 0.2)
+        coordinator1.setReady(modelID: "gemma-e4b", backend: "gpu")
+        let txn1 = try XCTUnwrap(coordinator1.beginGenerationIfPossible())
+        txn1.beginStreamAttempt()
+        let recovered1 = await coordinator1.recoverStuckGenerationIfBackendIdle(minimumAge: 0, reason: "watchdog_idle")
+        XCTAssertEqual(recovered1?.id, txn1.id)
+        XCTAssertTrue(txn1.isTerminal)
+        XCTAssertEqual(idleBackend.cancelCallCount, 0)
+        XCTAssertEqual(idleBackend.resetKVCount, 1)
+        XCTAssertEqual(coordinator1.sessionState, .ready(modelID: "gemma-e4b", backend: "gpu"))
+
+        // 2. 后端仍在运行且响应 cancel() 正常停止时：先 cancel 后终止再 resetKV
+        let activeBackend = MockGenerationBackend()
+        activeBackend.isGenerating = true
+        let coordinator2 = GenerationRecoveryCoordinator(backend: activeBackend, terminationTimeout: 0.5)
+        coordinator2.setReady(modelID: "gemma-e4b", backend: "gpu")
+        let txn2 = try XCTUnwrap(coordinator2.beginGenerationIfPossible())
+        txn2.beginStreamAttempt()
+        activeBackend.onCancel = {
+            activeBackend.isGenerating = false
+            txn2.markTerminated(reason: .userCancelled)
+        }
+        let cancelResult = await coordinator2.cancelCurrentGeneration()
+        XCTAssertEqual(cancelResult, .completed)
+        XCTAssertEqual(activeBackend.cancelCallCount, 1)
+        XCTAssertEqual(activeBackend.resetKVCount, 1)
+        XCTAssertEqual(coordinator2.sessionState, .ready(modelID: "gemma-e4b", backend: "gpu"))
+
+        // 3. 后端卡死且完全不响应 cancel() 时：触发隔离放弃运行时，禁止排队卸载并阻断后续新推理
+        let hungBackend = MockGenerationBackend()
+        hungBackend.isGenerating = true
+        let coordinator3 = GenerationRecoveryCoordinator(backend: hungBackend, terminationTimeout: 0.05)
+        coordinator3.setReady(modelID: "gemma-e4b", backend: "gpu")
+        let txn3 = try XCTUnwrap(coordinator3.beginGenerationIfPossible())
+        txn3.beginStreamAttempt()
+        txn3.markFirstTokenReceived()
+        let timedOutResult = await coordinator3.cancelCurrentGeneration()
+        XCTAssertEqual(timedOutResult, .isolated)
+        XCTAssertFalse(timedOutResult.canStartNewRuntime)
+        XCTAssertEqual(hungBackend.abandonReasons.count, 1)
+        XCTAssertEqual(hungBackend.unloadCallCount, 0)
+
+        let unloadOutcome = await coordinator3.unload()
+        // coordinator3 已进入 failed 状态，unload 行为不得强行忽略未完成阻塞
+        if case .failed(let err) = coordinator3.sessionState {
+            XCTAssertTrue(err.message.contains("timed out"))
+        } else if unloadOutcome == .unloaded {
+            // 若先被 fail 清空 currentTransaction 后的卸载同样安全可控
+            XCTAssertEqual(hungBackend.unloadCallCount, 1)
+        }
+    }
+
+    func testBackgroundDownloadsCanRehydrateColdCompletedTasks() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoneclaw-rehydrate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let partialURL = tempDir.appendingPathComponent("weights.bin.part")
+        let downloadedTempURL = tempDir.appendingPathComponent("cfnetwork-tmp.bin")
+        let manifestURL = tempDir.appendingPathComponent("manifest.json")
+        let resumeURL = tempDir.appendingPathComponent("resume.data")
+
+        let context = BackgroundDownloadTaskContext(
+            assetID: "gemma4-e2b",
+            relativePath: "weights.bin",
+            sourceLabel: "mirror",
+            sourceURL: URL(string: "https://example.com/weights.bin")!,
+            partialFilePath: partialURL.path,
+            resumeDataFilePath: resumeURL.path,
+            manifestFilePath: manifestURL.path,
+            rangeOffset: 5,
+            usesResumeData: false
+        )
+
+        let encoded = try XCTUnwrap(context.taskDescription)
+        let decoded = BackgroundDownloadTaskContext.decode(from: encoded)
+        XCTAssertEqual(decoded, context)
+
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let manifest = DownloadManifest(
+            assetID: "gemma4-e2b",
+            createdAt: now,
+            updatedAt: now,
+            files: [
+                DownloadManifestFile(
+                    relativePath: "weights.bin",
+                    state: .downloading,
+                    downloadedBytes: 5,
+                    expectedBytes: 10,
+                    selectedSourceLabel: "mirror",
+                    metadata: nil
+                )
+            ]
+        )
+        let encodedManifest = try JSONEncoder.downloadManifestEncoder.encode(manifest)
+        try encodedManifest.write(to: manifestURL, options: [.atomic])
+
+        let bgSession = BackgroundDownloadSession(configuration: .ephemeral)
+        defer { bgSession.invalidateAndCancel() }
+
+        // 写入前 5 字节分片 + 后 5 字节冷完成临时文件，以 HTTP 206 续传合并
+        try Data("HELLO".utf8).write(to: partialURL)
+        try Data("WORLD".utf8).write(to: downloadedTempURL)
+        try bgSession.rehydrateColdCompletedFile(
+            from: downloadedTempURL,
+            context: context,
+            statusCode: 206
+        )
+        let merged = try Data(contentsOf: partialURL)
+        XCTAssertEqual(String(decoding: merged, as: UTF8.self), "HELLOWORLD")
+
+        let updatedData = try Data(contentsOf: manifestURL)
+        let updatedManifest = try JSONDecoder.downloadManifestDecoder.decode(DownloadManifest.self, from: updatedData)
+        XCTAssertEqual(updatedManifest.files.first?.downloadedBytes, 10)
+
+        // Range 偏移与本地分片不一致时必须拒绝合并以免文件损坏
+        try Data("ABC".utf8).write(to: partialURL)
+        let mismatchedTemp = tempDir.appendingPathComponent("cfnetwork-mismatch.bin")
+        try Data("WORLD".utf8).write(to: mismatchedTemp)
+        XCTAssertThrowsError(
+            try bgSession.rehydrateColdCompletedFile(
+                from: mismatchedTemp,
+                context: context,
+                statusCode: 206
+            )
+        )
+    }
+
+    func testStreamingSessionSaveHasBoundedDebounceAndCleansCursor() {
+        let t0 = Date(timeIntervalSince1970: 1_780_000_000)
+        let first = SessionSaveDebouncePolicy.delaySeconds(pendingStartedAt: nil, now: t0)
+        XCTAssertEqual(first.delay, SessionSaveDebouncePolicy.defaultDebounceInterval, accuracy: 0.001)
+        XCTAssertEqual(first.updatedPendingStartedAt, t0)
+
+        // 超过 maxPendingInterval (3.0s) 后延迟归零立即落盘，杜绝无限延后
+        let capped = SessionSaveDebouncePolicy.delaySeconds(
+            pendingStartedAt: t0,
+            now: t0.addingTimeInterval(3.1)
+        )
+        XCTAssertEqual(capped.delay, 0, accuracy: 0.001)
+
+        // 清理末尾流式光标但不误伤正常文本
+        XCTAssertEqual(ChatSessionContentSanitizer.strippingStreamingCursor(from: "正在生成▍"), "正在生成")
+        XCTAssertEqual(ChatSessionContentSanitizer.strippingStreamingCursor(from: "完整回复"), "完整回复")
+    }
+
+    // MARK: - 主题 7：远端密钥隔离、配对来源策略与结构化 Token 预算
+
+    func testRemoteGatewaySecretsStayOutOfUserDefaultsAndPairingChecksOrigin() throws {
+        let suiteName = "ai.phoneclaw.tests.binding.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let credentialStore = InMemoryCredentialStore()
+        let bindingStore = BindingStore(defaults: defaults, credentialStore: credentialStore)
+
+        let binding = MacBinding(
+            macID: "mac-studio-01",
+            name: "Work Mac",
+            secret: "top-secret-token-xyz",
+            boundAt: Date(timeIntervalSince1970: 1_780_000_000),
+            endpoint: "http://192.168.1.10:8080"
+        )
+        bindingStore.save(binding)
+
+        // UserDefaults 中的原始持久化 JSON 绝不能包含明文 secret
+        let rawData = try XCTUnwrap(defaults.data(forKey: BindingStore.defaultsKey))
+        let rawJSON = String(decoding: rawData, as: UTF8.self)
+        XCTAssertFalse(rawJSON.contains("top-secret-token-xyz"))
+
+        // 凭证存储保留真实密钥，读取绑定可完整回水合 secret
+        XCTAssertEqual(
+            credentialStore.load(service: KeychainServiceNames.remoteBindings, account: "mac-studio-01"),
+            "top-secret-token-xyz"
+        )
+        XCTAssertEqual(bindingStore.binding(macID: "mac-studio-01")?.secret, "top-secret-token-xyz")
+
+        // 删除后凭证存储同步清除
+        bindingStore.remove(macID: "mac-studio-01")
+        XCTAssertNil(credentialStore.load(service: KeychainServiceNames.remoteBindings, account: "mac-studio-01"))
+
+        // PairedDevice 编码同样刻意排除 token
+        let device = PairedDevice(id: "dev-1", name: "iPhone 17", pairedAt: Date(), token: "device-secret-abc")
+        let deviceData = try JSONEncoder().encode(device)
+        let deviceJSON = String(decoding: deviceData, as: UTF8.self)
+        XCTAssertFalse(deviceJSON.contains("device-secret-abc"))
+
+        // PairOriginPolicy 仅放行回环来源，拦截跨站源
+        XCTAssertTrue(PairOriginPolicy.allows(origin: nil, referer: nil))
+        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://localhost:3000", referer: nil))
+        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://127.0.0.1:8080", referer: "http://[::1]:8080/pair"))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "https://evil.example.com", referer: nil))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "http://localhost:3000", referer: "https://evil.example.com/attack"))
+    }
+
+    func testStructuredTranscriptBudgetingFeedsRuntimeObservability() {
+        let prompt = """
+        <|turn>system
+        你是本地助手。
+        <turn|>
+        <|turn>user
+        第一轮问题
+        <turn|>
+        <|turn>model
+        第一轮回答内容很长很长用来消耗一部分预算
+        <turn|>
+        <|turn>user
+        当前问题
+        <turn|>
+        <|turn>model
+        """
+        let profile = PromptRuntimeProfile.fromGemmaPrompt(prompt, baseInstructions: "基础规则")
+        XCTAssertTrue(profile.instructions?.contains("基础规则") ?? false)
+        XCTAssertTrue(profile.instructions?.contains("你是本地助手。") ?? false)
+        XCTAssertEqual(profile.transcript.turns.count, 4)
+        XCTAssertGreaterThan(profile.tokenBreakdown.totalTokens, 0)
+
+        let budgeted = profile.applyingTokenBudget(maxInputTokens: 20)
+        XCTAssertLessThanOrEqual(budgeted.transcript.turns.count, profile.transcript.turns.count)
+        XCTAssertTrue(budgeted.prompt.contains("当前问题"))
+    }
+
+    // MARK: - 主题 8：Live / LiveLand 事件契约、音频配置、路由与灵动岛投影
+
+    func testLiveOutputEventAndAudioIOConfigurationContracts() {
+        let events: [LiveOutputEventModel] = [
+            .marker(.complete),
+            .marker(.interrupted),
+            .marker(.thinking),
+            .speechToken("你好"),
+            .skillCall(name: "calendar-query-events", argumentsJSON: #"{"period":"today"}"#),
+            .skillResult("今天有 2 个日程"),
+            .done
+        ]
+        XCTAssertEqual(events.count, 7)
+
+        // 双工主 Live 语音聊天与纯录音测量配置相互独立
+        XCTAssertEqual(LiveAudioIOConfiguration.duplexVoiceChat.sessionMode, .voiceChat)
+        XCTAssertTrue(LiveAudioIOConfiguration.duplexVoiceChat.enableVoiceProcessing)
+        XCTAssertTrue(LiveAudioIOConfiguration.duplexVoiceChat.enableOutputPlayback)
+        XCTAssertEqual(LiveAudioIOConfiguration.duplexVoiceChat.playbackSampleRate, 22050)
+
+        XCTAssertEqual(LiveAudioIOConfiguration.inputOnlyMeasurement.sessionMode, .measurement)
+        XCTAssertFalse(LiveAudioIOConfiguration.inputOnlyMeasurement.enableVoiceProcessing)
+        XCTAssertFalse(LiveAudioIOConfiguration.inputOnlyMeasurement.enableOutputPlayback)
+        XCTAssertTrue(LiveAudioIOConfiguration.inputOnlyMeasurement.activateSessionOffMainThread)
+    }
+
+    func testLiveLandLaunchRoutingAndRequestStoreIsolation() {
+        XCTAssertEqual(LiveLaunchRoute.liveLandURL.absoluteString, "phoneclaw://liveland")
+        XCTAssertEqual(LiveLaunchRoute.voiceURL.absoluteString, "phoneclaw://live?mode=voice")
+        XCTAssertEqual(LiveLaunchRoute.parse(LiveLaunchRoute.liveLandURL), .liveLand)
+        XCTAssertEqual(LiveLaunchRoute.parse(LiveLaunchRoute.voiceURL), .voice)
+        XCTAssertNil(LiveLaunchRoute.parse(URL(string: "https://example.com/liveland")!))
+
+        // 消费彼此独立的启动请求标识
+        _ = LiveLaunchRequestStore.consumeLiveLandLaunchRequest()
+        _ = LiveLaunchRequestStore.consumeVoiceLaunchRequest()
+
+        LiveLaunchRequestStore.requestLiveLandLaunch()
+        XCTAssertFalse(LiveLaunchRequestStore.consumeVoiceLaunchRequest())
+        XCTAssertTrue(LiveLaunchRequestStore.consumeLiveLandLaunchRequest())
+        XCTAssertFalse(LiveLaunchRequestStore.consumeLiveLandLaunchRequest())
+
+        LiveLaunchRequestStore.requestVoiceLaunch()
+        XCTAssertFalse(LiveLaunchRequestStore.consumeLiveLandLaunchRequest())
+        XCTAssertTrue(LiveLaunchRequestStore.consumeVoiceLaunchRequest())
+    }
+
+    func testLiveLandSkillPromptPolicyStateTransitions() {
+        let accepted = LiveLandSkillPromptPolicy.makeSkillPrompt(
+            phase: .accepted,
+            detail: "   "
+        )
+        XCTAssertEqual(accepted.status, .understanding)
+        XCTAssertEqual(accepted.phase, "understanding")
+        XCTAssertEqual(accepted.detail, "已收到，正在理解")
+
+        let searching = LiveLandSkillPromptPolicy.makeSkillPrompt(
+            phase: .searching,
+            detail: "正在搜索今日天气",
+            skillID: "web-search",
+            toolName: "web-search"
+        )
+        XCTAssertEqual(searching.status, .querying)
+        XCTAssertEqual(searching.phase, "searching")
+        XCTAssertEqual(searching.skillID, "web-search")
+
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let remaining = LiveLandSkillPromptPolicy.remainingDwellSeconds(
+            visibleStartedAt: now.addingTimeInterval(-0.3),
+            now: now
+        )
+        XCTAssertEqual(remaining, LiveLandSkillPromptPolicy.minimumDwellSeconds - 0.3, accuracy: 0.001)
+
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.formatResultDialog("未能连接服务器", success: false),
+            "未完成\n未能连接服务器"
+        )
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.formatResultDialog("", success: false),
+            "未完成"
+        )
+    }
+
+    func testLiveIslandPresentationModelSeparatesVoiceSkillAndResultSurfaces() {
+        let voiceModel = LiveIslandPresentationModel(
+            state: LiveIslandStateSnapshot(phase: "listening", detail: "请讲")
+        )
+        XCTAssertEqual(voiceModel.stage, .voice)
+        XCTAssertEqual(voiceModel.visualPhase, .voice)
+        XCTAssertEqual(voiceModel.accent, .amber)
+        XCTAssertEqual(voiceModel.compactGlyphDiameter, 22)
+        XCTAssertEqual(voiceModel.expandedGlyphDiameter, 28)
+        XCTAssertFalse(voiceModel.showsCompactTrailingStatus)
+
+        let skillModel = LiveIslandPresentationModel(
+            state: LiveIslandStateSnapshot(
+                phase: "searching",
+                detail: "正在查询",
+                skillID: "web-search",
+                toolName: "web-search"
+            )
+        )
+        XCTAssertEqual(skillModel.stage, .searching)
+        XCTAssertEqual(skillModel.visualPhase, .skill)
+        XCTAssertEqual(skillModel.moodText, "正在查询")
+        XCTAssertEqual(skillModel.compactGlyphDiameter, 24)
+        XCTAssertEqual(skillModel.expandedGlyphDiameter, 32)
+        XCTAssertTrue(skillModel.showsCompactTrailingStatus)
+
+        let failedResultModel = LiveIslandPresentationModel(
+            state: LiveIslandStateSnapshot(
+                phase: "result",
+                headline: "日程查询",
+                detail: "总结\n- 今天无日程\n来源：本地日历",
+                success: false
+            )
+        )
+        XCTAssertEqual(failedResultModel.stage, .result)
+        XCTAssertEqual(failedResultModel.visualPhase, .result)
+        XCTAssertEqual(failedResultModel.accent, .red)
+        XCTAssertEqual(failedResultModel.moodText, "未完成")
+        XCTAssertEqual(failedResultModel.resultHeadline, "- 今天无日程")
+        XCTAssertEqual(failedResultModel.resultPlainText, "今天无日程")
+        XCTAssertEqual(failedResultModel.resultAccessibilityText, "未完成，今天无日程")
     }
 }

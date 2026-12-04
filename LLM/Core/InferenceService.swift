@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import PhoneClawCore
 
 private let callbackFlushInterval: CFTimeInterval = 0.05
 private let callbackBatchSizeThreshold = 160
@@ -174,6 +175,9 @@ public protocol InferenceService: AnyObject {
     /// delta prompt 判断两个条件: kvSessionActive && sessionHasContext。
     var sessionHasContext: Bool { get }
 
+    /// 隔离探测是否与主会话共享同一套 KV session（仅共享型单会话后端如 LiteRT 为 true）。
+    var probeSharesPrimaryKVSession: Bool { get }
+
     /// 重置 KV session (关掉 + 重开)。无 KV 能力的后端为 no-op。
     func resetKVSession() async
 
@@ -212,6 +216,7 @@ public extension InferenceService {
     var lastKVPrefillTokens: Int { 0 }
     var kvSessionActive: Bool { false }
     var sessionHasContext: Bool { false }
+    var probeSharesPrimaryKVSession: Bool { false }
     func resetKVSession() async { /* no-op */ }
     func revertToTextOnly() async { /* no-op */ }
     func setPreferredBackend(_ backend: String) { /* no-op */ }

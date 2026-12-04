@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - ChatSessionRecord
 
@@ -48,8 +49,8 @@ final class ChatSessionStore {
     private var pendingSaveStartedAt: Date?
     private let sessionsDirectoryName = "Sessions"
     private let sessionsIndexFileName = "sessions_index.json"
-    private let saveDebounceInterval: TimeInterval = 0.35
-    private let maxPendingSaveInterval: TimeInterval = 3.0
+    private let saveDebounceInterval: TimeInterval = SessionSaveDebouncePolicy.defaultDebounceInterval
+    private let maxPendingSaveInterval: TimeInterval = SessionSaveDebouncePolicy.defaultMaxPendingInterval
     static let currentSessionDefaultsKey = "PhoneClaw.currentSessionID"
 
     // MARK: - Init
@@ -67,10 +68,14 @@ final class ChatSessionStore {
     /// 每次到来都复制整段历史数组。
     func scheduleSave(messagesProvider: @escaping @MainActor () -> [ChatMessage]) {
         let now = Date()
-        let pendingStartedAt = pendingSaveStartedAt ?? now
-        pendingSaveStartedAt = pendingStartedAt
-        let elapsed = now.timeIntervalSince(pendingStartedAt)
-        let delay = max(0, min(saveDebounceInterval, maxPendingSaveInterval - elapsed))
+        let schedule = SessionSaveDebouncePolicy.delaySeconds(
+            pendingStartedAt: pendingSaveStartedAt,
+            now: now,
+            debounceInterval: saveDebounceInterval,
+            maxPendingInterval: maxPendingSaveInterval
+        )
+        pendingSaveStartedAt = schedule.updatedPendingStartedAt
+        let delay = schedule.delay
         sessionSaveTask?.cancel()
         let currentID = currentSessionID
         sessionSaveTask = Task { @MainActor [weak self] in

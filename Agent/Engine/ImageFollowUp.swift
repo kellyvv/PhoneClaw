@@ -1,5 +1,6 @@
 import CoreImage
 import Foundation
+import PhoneClawCore
 
 // MARK: - Image Follow-Up Types
 

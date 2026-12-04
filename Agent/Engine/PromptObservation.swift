@@ -53,13 +53,3 @@ extension HotfixTurnObservation {
     }
 }
 
-extension PromptPlan {
-    var sessionResetReason: SessionResetReason {
-        switch reuseDecision {
-        case .reuse:
-            return .normalContinuation
-        case .reset(let reason):
-            return reason
-        }
-    }
-}

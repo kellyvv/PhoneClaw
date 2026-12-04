@@ -105,25 +105,6 @@ private struct LiveActivityBannerView: View {
 
 // MARK: - 共享小件
 
-private enum LiveIslandStage {
-    case starting
-    case voice
-    case thinking
-    case searching
-    case executing
-    case responding
-    case result
-    case ended
-    case idle
-}
-
-private enum LiveIslandVisualPhase {
-    case voice
-    case skill
-    case result
-    case idle
-}
-
 private struct LiveIslandContentState {
     var phase: String
     var headline: String
@@ -147,238 +128,46 @@ private struct LiveIslandContentState {
 }
 
 private struct LiveIslandPresentation {
+    let model: LiveIslandPresentationModel
     let state: LiveIslandContentState
 
     init(state: LiveLandActivityAttributes.ContentState) {
+        self.model = LiveIslandPresentationModel(contentState: state)
         self.state = LiveIslandContentState(state: state)
     }
 
-    var phase: String { state.phase }
-    var detail: String { state.detail }
+    var phase: String { model.phase }
+    var detail: String { model.detail }
 
     var launchURL: URL {
         phoneClawLiveLandLaunchURL
     }
 
-    var stage: LiveIslandStage {
-        if phase == "result" { return .result }
-        switch phase {
-        case "starting": return .starting
-        case "listening", "recording": return .voice
-        case "skill": return .executing
-        case "understanding", "processing": return .thinking
-        case "searching": return .searching
-        case "executing": return .executing
-        case "summarizing", "speaking": return .responding
-        case "ended": return .ended
-        default: return .idle
-        }
-    }
-
-    var primaryLine: String {
-        explicitDetail.isEmpty ? moodText : explicitDetail
-    }
-
-    var explicitDetail: String {
-        detail.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var hasStartupConfirmation: Bool {
-        stage == .starting && !explicitDetail.isEmpty
-    }
-
-    var hasUnderstandingAck: Bool {
-        phase == "understanding" && !explicitDetail.isEmpty
-    }
-
-    var visualPhase: LiveIslandVisualPhase {
-        if stage == .result {
-            return .result
-        }
-        if isSkillExecutionPhase {
-            return .skill
-        }
-        switch stage {
-        case .starting, .voice, .thinking, .searching, .executing, .responding:
-            return .voice
-        case .ended, .idle:
-            return .idle
-        case .result:
-            return .result
-        }
-    }
-
-    private var hasSkillIdentity: Bool {
-        let skillID = state.skillID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let toolName = state.toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return !skillID.isEmpty || !toolName.isEmpty
-    }
-
-    private var isSkillExecutionPhase: Bool {
-        if phase == "skill" { return true }
-        guard hasSkillIdentity else { return false }
-        return phase == "searching" ||
-            phase == "executing" ||
-            phase == "summarizing"
-    }
-
-    var moodText: String {
-        if stage == .result {
-            return state.success == false ? "未完成" : "结果"
-        }
-        if isSkillExecutionPhase {
-            return skillStatusText
-        }
-        switch stage {
-        case .starting, .voice, .thinking, .searching, .executing, .responding:
-            return "聆听"
-        case .ended: return "结束"
-        case .idle: return "待命"
-        case .result: return "完成"
-        }
-    }
-
-    private static let skillStatusTexts: Set<String> = [
-        "正在查询",
-        "正在执行",
-        "正在处理",
-        "正在整理",
-        "正在整理结果"
-    ]
-
-    var skillStatusText: String {
-        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if Self.skillStatusTexts.contains(trimmed) {
-            return trimmed
-        }
-        if isSkillExecutionPhase, !trimmed.isEmpty {
-            return trimmed
-        }
-        switch phase {
-        case "searching":
-            return "正在查询"
-        case "executing":
-            return "正在执行"
-        case "summarizing":
-            return "正在整理"
-        default:
-            return "正在处理"
-        }
-    }
+    var stage: LiveIslandStage { model.stage }
+    var primaryLine: String { model.primaryLine }
+    var explicitDetail: String { model.explicitDetail }
+    var hasStartupConfirmation: Bool { model.hasStartupConfirmation }
+    var hasUnderstandingAck: Bool { model.hasUnderstandingAck }
+    var visualPhase: LiveIslandVisualPhase { model.visualPhase }
+    var moodText: String { model.moodText }
+    var skillStatusText: String { model.skillStatusText }
 
     var accent: LiveAccent {
-        if stage == .result {
-            return state.success == false ? .red : .amber
-        }
-        switch stage {
-        case .voice, .thinking, .searching, .executing, .responding, .starting: return .amber
-        case .ended, .idle: return .dim
-        case .result: return .amber
+        switch model.accent {
+        case .amber: return .amber
+        case .red: return .red
+        case .dim: return .dim
         }
     }
 
-    var resultAccessibilityText: String {
-        state.success == false ? "未完成，\(resultPlainText)" : resultPlainText
-    }
-
-    var resultHeadline: String {
-        let lines = resultContentLines
-        return lines.first ?? resultFallbackLine
-    }
-
-    var resultPlainText: String {
-        let text = resultContentLines
-            .map(strippingListMarker)
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? resultFallbackLine : text
-    }
-
-    var resultSummary: String {
-        Array(resultContentLines.dropFirst())
-            .map(strippingListMarker)
-            .joined(separator: "\n")
-    }
+    var resultAccessibilityText: String { model.resultAccessibilityText }
+    var resultHeadline: String { model.resultHeadline }
+    var resultPlainText: String { model.resultPlainText }
+    var resultSummary: String { model.resultSummary }
 
     var expandedGlyphDiameter: CGFloat {
-        switch visualPhase {
-        case .voice: return 28
-        case .result: return 24
-        case .skill: return 32
-        case .idle: return 20
-        }
+        CGFloat(model.expandedGlyphDiameter)
     }
-
-    private var resultContentLines: [String] {
-        let lines = detail
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .filter { !isResultSectionHeading($0) }
-            .filter { !isSourceMetadataLine($0) }
-        return lines
-    }
-
-    private var resultFallbackLine: String {
-        let candidates = [
-            state.headline,
-            state.skillName,
-            state.toolName,
-            "结果已准备好"
-        ]
-        return candidates
-            .map { $0?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-            .first { !$0.isEmpty && !isResultSectionHeading($0) && !isSourceMetadataLine($0) }
-            ?? "结果已准备好"
-    }
-
-    private func isResultSectionHeading(_ line: String) -> Bool {
-        let normalized = line.lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
-        return normalized == "总结" ||
-            normalized == "summary" ||
-            normalized == "结果" ||
-            normalized == "result"
-    }
-
-    private func isSourceMetadataLine(_ line: String) -> Bool {
-        let lowercasedLine = line.lowercased()
-        if lowercasedLine.hasPrefix("source:") ||
-            lowercasedLine.hasPrefix("sources:") ||
-            line.hasPrefix("来源：") ||
-            line.hasPrefix("来源:") ||
-            line.hasPrefix("引用网址") ||
-            line.hasPrefix("引用 URL") {
-            return true
-        }
-
-        let stripped = strippingListMarker(from: line)
-        let strippedLower = stripped.lowercased()
-        let hasMarkdownURL = strippedLower.range(
-            of: #"^\[[^\]\n]{1,160}\]\(https?://[^)]+\)"#,
-            options: .regularExpression
-        ) != nil
-        let startsWithURL = strippedLower.hasPrefix("http://") ||
-            strippedLower.hasPrefix("https://") ||
-            strippedLower.hasPrefix("www.")
-        return hasMarkdownURL || startsWithURL
-    }
-
-    private func strippingListMarker(from line: String) -> String {
-        var output = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        output = output.replacingOccurrences(
-            of: #"^\d+[.)、]\s*"#,
-            with: "",
-            options: .regularExpression
-        )
-        for marker in ["- ", "* ", "• ", "· ", "✦ "] where output.hasPrefix(marker) {
-            output = String(output.dropFirst(marker.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return output
-    }
-
 }
 
 private struct LiveIslandCoreVisual: View {

@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - 原生工具注册表
 //
@@ -92,55 +93,22 @@ struct RegisteredTool {
     }
 }
 
-// MARK: - PhoneGround Contracts
+// MARK: - PhoneGround Contracts（已迁入 PhoneClawCore）
 
-/// PhoneGround 是工具层暴露给 Agent 编排层的最小契约。
-/// 它不替代具体工具 schema，而是声明工具结果该如何被证据化、回答化、校验和恢复。
-struct PhoneGroundToolContract: Sendable, Equatable {
-    let evidenceTypes: [PhoneGroundEvidenceType]
-    let answerContract: PhoneGroundAnswerContract
-    let freshness: PhoneGroundFreshnessRequirement
-    let supportsRecovery: Bool
-
-    init(
-        evidenceTypes: [PhoneGroundEvidenceType],
-        answerContract: PhoneGroundAnswerContract,
-        freshness: PhoneGroundFreshnessRequirement = .unspecified,
-        supportsRecovery: Bool = false
-    ) {
-        self.evidenceTypes = evidenceTypes
-        self.answerContract = answerContract
-        self.freshness = freshness
-        self.supportsRecovery = supportsRecovery
+extension RegisteredTool {
+    var contractDescriptor: ToolContractDescriptor {
+        ToolContractDescriptor(
+            name: name,
+            description: description,
+            parameters: parameters,
+            phoneGroundContract: phoneGroundContract,
+            requiredParameters: requiredParameters,
+            requiredAnyOfParameters: requiredAnyOfParameters,
+            aliases: aliases,
+            isParameterless: isParameterless,
+            skipFollowUp: skipFollowUp
+        )
     }
-}
-
-enum PhoneGroundEvidenceType: String, Codable, Sendable, Equatable {
-    case web
-    case health
-    case calendar
-    case contacts
-    case reminders
-    case clipboard
-    case file
-    case system
-}
-
-enum PhoneGroundAnswerContract: String, Codable, Sendable, Equatable {
-    /// 普通工具结果，由现有 follow-up prompt 处理。
-    case none
-    /// 输出必须基于 evidence，并把可点击来源集中到独立 sources 区。
-    case groundedSources
-    /// 输出必须基于用户私有数据 evidence，并明确数据范围/缺失/权限状态。
-    case groundedDataSummary
-}
-
-enum PhoneGroundFreshnessRequirement: String, Codable, Sendable, Equatable {
-    case realtime
-    case recent
-    case staticKnowledge
-    case userScopedData
-    case unspecified
 }
 
 class ToolRegistry {

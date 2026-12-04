@@ -2167,7 +2167,7 @@ struct ContentView: View {
             // 音频文件 → 读取为 PCM 并走音频附件路径
             if ["wav", "mp3", "m4a", "aac", "caf", "flac", "ogg"].contains(ext) {
                 do {
-                    let snapshot = try Self.decodeAudioFile(url: url)
+                    let snapshot = try AudioCaptureService.decodeAudioFile(url: url)
                     importedAudioSnapshot = snapshot
                     importedAudioFilename = filename
                     print("[UI] Audio file decoded: \(filename) → \(snapshot.pcm.count) samples @ \(Int(snapshot.sampleRate))Hz, \(String(format: "%.1f", snapshot.duration))s")
@@ -2226,72 +2226,6 @@ struct ContentView: View {
         case .failure(let error):
             print("[UI] File import failed: \(error)")
         }
-    }
-
-    // MARK: - Audio File Decoder
-
-    /// 解码任意音频文件 (MP3/WAV/M4A/AAC/…) 为 16kHz mono PCM Float
-    private static func decodeAudioFile(url: URL) throws -> AudioCaptureSnapshot {
-        let file = try AVAudioFile(forReading: url)
-        let srcFormat = file.processingFormat
-        let frameCount = AVAudioFrameCount(file.length)
-
-        // 目标: 16kHz mono Float32
-        let targetSR: Double = 16_000
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: targetSR,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw NSError(domain: "AudioDecode", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey: "Cannot create target format"])
-        }
-
-        // 读原始 PCM
-        guard let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: frameCount) else {
-            throw NSError(domain: "AudioDecode", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "Cannot create source buffer"])
-        }
-        try file.read(into: srcBuffer)
-
-        // 转换到 16kHz mono
-        guard let converter = AVAudioConverter(from: srcFormat, to: targetFormat) else {
-            throw NSError(domain: "AudioDecode", code: -3,
-                          userInfo: [NSLocalizedDescriptionKey: "Cannot create converter"])
-        }
-        let ratio = targetSR / srcFormat.sampleRate
-        let outputFrameCount = AVAudioFrameCount(Double(frameCount) * ratio)
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputFrameCount) else {
-            throw NSError(domain: "AudioDecode", code: -4,
-                          userInfo: [NSLocalizedDescriptionKey: "Cannot create output buffer"])
-        }
-
-        var error: NSError?
-        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
-            outStatus.pointee = .haveData
-            return srcBuffer
-        }
-        if let error { throw error }
-        guard status != .error else {
-            throw NSError(domain: "AudioDecode", code: -5,
-                          userInfo: [NSLocalizedDescriptionKey: "Conversion failed"])
-        }
-
-        // 提取 Float samples
-        guard let channelData = outBuffer.floatChannelData else {
-            throw NSError(domain: "AudioDecode", code: -6,
-                          userInfo: [NSLocalizedDescriptionKey: "No channel data"])
-        }
-        let count = Int(outBuffer.frameLength)
-        let samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
-
-        return AudioCaptureSnapshot(
-            pcm: samples,
-            sampleRate: targetSR,
-            channelCount: 1,
-            duration: Double(count) / targetSR
-        )
     }
 }
 

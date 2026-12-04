@@ -196,10 +196,10 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
         decodedSnapshot
     }
 
-    // MARK: - Audio File Decoder (与 ContentView.decodeAudioFile 完全一致)
+    // MARK: - 音频文件解码器
 
-    /// 解码任意音频文件为 16kHz mono PCM Float
-    static func decodeAudioFile(url: URL) throws -> AudioCaptureSnapshot {
+    /// 解码任意音频文件为 16kHz 单声道 Float32 PCM
+    nonisolated static func decodeAudioFile(url: URL) throws -> AudioCaptureSnapshot {
         let file = try AVAudioFile(forReading: url)
         let srcFormat = file.processingFormat
         let frameCount = AVAudioFrameCount(file.length)

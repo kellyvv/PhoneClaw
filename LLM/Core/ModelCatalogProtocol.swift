@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - Model Catalog Protocol
 //

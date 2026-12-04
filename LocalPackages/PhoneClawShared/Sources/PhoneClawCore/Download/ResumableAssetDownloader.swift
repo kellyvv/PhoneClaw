@@ -1000,21 +1000,21 @@ enum BackgroundDownloadError: Error {
     }
 }
 
-private struct BackgroundDownloadTaskContext: Codable, Sendable {
+public struct BackgroundDownloadTaskContext: Codable, Sendable, Equatable {
     private static let prefix = "phoneclaw-bg-download:"
 
-    let schemaVersion: Int
-    let assetID: String
-    let relativePath: String
-    let sourceLabel: String
-    let sourceURL: URL
-    let partialFilePath: String
-    let resumeDataFilePath: String
-    let manifestFilePath: String?
-    let rangeOffset: Int64
-    let usesResumeData: Bool
+    public let schemaVersion: Int
+    public let assetID: String
+    public let relativePath: String
+    public let sourceLabel: String
+    public let sourceURL: URL
+    public let partialFilePath: String
+    public let resumeDataFilePath: String
+    public let manifestFilePath: String?
+    public let rangeOffset: Int64
+    public let usesResumeData: Bool
 
-    init(
+    public init(
         schemaVersion: Int = 1,
         assetID: String,
         relativePath: String,
@@ -1038,12 +1038,12 @@ private struct BackgroundDownloadTaskContext: Codable, Sendable {
         self.usesResumeData = usesResumeData
     }
 
-    var taskDescription: String? {
+    public var taskDescription: String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
         return Self.prefix + data.base64EncodedString()
     }
 
-    static func decode(from taskDescription: String?) -> BackgroundDownloadTaskContext? {
+    public static func decode(from taskDescription: String?) -> BackgroundDownloadTaskContext? {
         guard let taskDescription,
               taskDescription.hasPrefix(prefix) else { return nil }
         let encoded = String(taskDescription.dropFirst(prefix.count))
@@ -1055,15 +1055,15 @@ private struct BackgroundDownloadTaskContext: Codable, Sendable {
         return context
     }
 
-    var partialFileURL: URL {
+    public var partialFileURL: URL {
         URL(fileURLWithPath: partialFilePath)
     }
 
-    var resumeDataFileURL: URL {
+    public var resumeDataFileURL: URL {
         URL(fileURLWithPath: resumeDataFilePath)
     }
 
-    var manifestFileURL: URL? {
+    public var manifestFileURL: URL? {
         manifestFilePath.map { URL(fileURLWithPath: $0) }
     }
 }
@@ -1338,41 +1338,20 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         }
     }
 
-    private func storeColdDownloadedFile(from location: URL, for task: URLSessionTask) -> Bool {
-        guard let context = rehydrationContext(for: task) else { return false }
-
-        do {
-            try FileManager.default.createDirectory(
-                at: context.partialFileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if context.rangeOffset > 0, !context.usesResumeData {
-                guard let statusCode = (task.response as? HTTPURLResponse)?.statusCode else {
-                    throw DownloadFailure.invalidResponse("Missing HTTP status for cold range rehydration")
-                }
-                if statusCode == 200 {
-                    try? FileManager.default.removeItem(at: context.partialFileURL)
-                    do {
-                        try FileManager.default.moveItem(at: location, to: context.partialFileURL)
-                    } catch {
-                        try FileManager.default.copyItem(at: location, to: context.partialFileURL)
-                    }
-                    try? FileManager.default.removeItem(at: location)
-                } else {
-                    if statusCode != 206 {
-                        throw DownloadFailure.httpStatus(statusCode)
-                    }
-                    guard FileManager.default.fileExists(atPath: context.partialFileURL.path) else {
-                        throw DownloadFailure.fileSystem("Missing partial file for cold range rehydration")
-                    }
-                    let partialBytes = fileSize(context.partialFileURL)
-                    guard partialBytes == context.rangeOffset else {
-                        throw DownloadFailure.fileSystem("Cold range rehydration offset mismatch: partial=\(partialBytes) range=\(context.rangeOffset)")
-                    }
-                    try appendColdDownloadedFile(location, to: context.partialFileURL)
-                    try? FileManager.default.removeItem(at: location)
-                }
-            } else {
+    public func rehydrateColdCompletedFile(
+        from location: URL,
+        context: BackgroundDownloadTaskContext,
+        statusCode: Int?
+    ) throws {
+        try FileManager.default.createDirectory(
+            at: context.partialFileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if context.rangeOffset > 0, !context.usesResumeData {
+            guard let statusCode else {
+                throw DownloadFailure.invalidResponse("Missing HTTP status for cold range rehydration")
+            }
+            if statusCode == 200 {
                 try? FileManager.default.removeItem(at: context.partialFileURL)
                 do {
                     try FileManager.default.moveItem(at: location, to: context.partialFileURL)
@@ -1380,8 +1359,38 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                     try FileManager.default.copyItem(at: location, to: context.partialFileURL)
                 }
                 try? FileManager.default.removeItem(at: location)
+            } else {
+                if statusCode != 206 {
+                    throw DownloadFailure.httpStatus(statusCode)
+                }
+                guard FileManager.default.fileExists(atPath: context.partialFileURL.path) else {
+                    throw DownloadFailure.fileSystem("Missing partial file for cold range rehydration")
+                }
+                let partialBytes = fileSize(context.partialFileURL)
+                guard partialBytes == context.rangeOffset else {
+                    throw DownloadFailure.fileSystem("Cold range rehydration offset mismatch: partial=\(partialBytes) range=\(context.rangeOffset)")
+                }
+                try appendColdDownloadedFile(location, to: context.partialFileURL)
+                try? FileManager.default.removeItem(at: location)
             }
-            try updateManifestForColdDownload(context: context, task: task)
+        } else {
+            try? FileManager.default.removeItem(at: context.partialFileURL)
+            do {
+                try FileManager.default.moveItem(at: location, to: context.partialFileURL)
+            } catch {
+                try FileManager.default.copyItem(at: location, to: context.partialFileURL)
+            }
+            try? FileManager.default.removeItem(at: location)
+        }
+        try updateManifestForColdDownload(context: context)
+    }
+
+    private func storeColdDownloadedFile(from location: URL, for task: URLSessionTask) -> Bool {
+        guard let context = rehydrationContext(for: task) else { return false }
+
+        do {
+            let statusCode = (task.response as? HTTPURLResponse)?.statusCode
+            try rehydrateColdCompletedFile(from: location, context: context, statusCode: statusCode)
             Self.logDebug("[Download] rehydrated background file task_id=\(task.taskIdentifier) asset=\(context.assetID) file=\(context.relativePath)")
             return true
         } catch {
@@ -1485,8 +1494,7 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
     }
 
     private func updateManifestForColdDownload(
-        context: BackgroundDownloadTaskContext,
-        task: URLSessionTask
+        context: BackgroundDownloadTaskContext
     ) throws {
         guard let manifestURL = context.manifestFileURL,
               FileManager.default.fileExists(atPath: manifestURL.path) else {

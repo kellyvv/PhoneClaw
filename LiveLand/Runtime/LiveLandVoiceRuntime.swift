@@ -1,11 +1,12 @@
 import Foundation
+import PhoneClawCore
 
 @MainActor
 final class LiveLandVoiceRuntime {
-    private static let shortPromptDwell: Duration = .milliseconds(2500)
-    private static let resultDwell: Duration = .seconds(12)
-    private static let acceptedPromptDelay: Duration = .milliseconds(500)
-    private static let skillPromptMinimumDwellSeconds: TimeInterval = 0.8
+    private static let shortPromptDwell: Duration = .milliseconds(Int(LiveLandSkillPromptPolicy.shortPromptDwellSeconds * 1000))
+    private static let resultDwell: Duration = .seconds(Int(LiveLandSkillPromptPolicy.resultDwellSeconds))
+    private static let acceptedPromptDelay: Duration = .milliseconds(Int(LiveLandSkillPromptPolicy.acceptedPromptDelaySeconds * 1000))
+    private static let skillPromptMinimumDwellSeconds: TimeInterval = LiveLandSkillPromptPolicy.minimumDwellSeconds
     private static let startupConfirmationDwell: Duration = .milliseconds(900)
 
     private enum Phase {
@@ -17,39 +18,8 @@ final class LiveLandVoiceRuntime {
         case stopping
     }
 
-    private enum IslandStatus: String, Sendable {
-        case understanding = "已收到，正在理解"
-        case querying = "正在查询"
-        case executing = "正在执行"
-        case processing = "正在处理"
-        case summarizing = "正在整理"
-        case result = "结果展示"
-
-        var activityPhase: String {
-            switch self {
-            case .understanding:
-                return "understanding"
-            case .querying:
-                return "searching"
-            case .executing, .processing:
-                return "executing"
-            case .summarizing:
-                return "summarizing"
-            case .result:
-                return "result"
-            }
-        }
-    }
-
-    private struct SkillPrompt: Equatable, Sendable {
-        let status: IslandStatus
-        let detail: String
-        let skillID: String?
-        let skillName: String?
-        let toolName: String?
-
-        var phase: String { status.activityPhase }
-    }
+    private typealias IslandStatus = LiveLandIslandStatus
+    private typealias SkillPrompt = LiveLandSkillPrompt
 
     var onStatusChanged: ((String) -> Void)?
     var onTranscriptChanged: ((String) -> Void)?
@@ -59,11 +29,11 @@ final class LiveLandVoiceRuntime {
     private let liveActivity = LiveLandActivityBridge()
     private let backgroundContinuation = LiveLandBackgroundContinuation.shared
     private let skillPromptHaptics = LiveLandSkillPromptHaptics()
-    private let vad = LiveLandVADService()
+    private let vad = VADService(logTag: "[LiveLandVAD]")
     private let asr = ASRService()
-    private let turnController = LiveLandTurnController()
+    private let turnController = VoiceTurnController()
     private weak var agentEngine: AgentEngine?
-    private var audioIO: LiveLandAudioIO?
+    private var audioIO: LiveAudioIO?
     private var phase: Phase = .idle
     private var turnGeneration: UInt64 = 0
     private var listeningRefreshTask: Task<Void, Never>?
@@ -106,7 +76,7 @@ final class LiveLandVoiceRuntime {
             detail: "正在启动麦克风监听"
         )
 
-        let io = LiveLandAudioIO()
+        let io = LiveAudioIO(configuration: .inputOnlyMeasurement)
         do {
             try await io.startForLiveLand()
             skillPromptHaptics.prepare()
@@ -502,10 +472,10 @@ final class LiveLandVoiceRuntime {
     }
 
     private func waitForVisibleSkillPromptMinimumDwell(generation: UInt64) async -> Bool {
-        guard let visibleSkillPromptStartedAt else { return true }
-
-        let remaining = Self.skillPromptMinimumDwellSeconds
-            - Date().timeIntervalSince(visibleSkillPromptStartedAt)
+        let remaining = LiveLandSkillPromptPolicy.remainingDwellSeconds(
+            visibleStartedAt: visibleSkillPromptStartedAt,
+            now: Date()
+        )
         if remaining > 0 {
             try? await Task.sleep(for: .milliseconds(Int(ceil(remaining * 1000))))
         }
@@ -514,30 +484,21 @@ final class LiveLandVoiceRuntime {
     }
 
     private func skillPrompt(from event: AgentActivityEvent) -> SkillPrompt {
-        let status = islandStatus(for: event)
-        let detail = event.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return SkillPrompt(
-            status: status,
-            detail: detail.isEmpty ? status.rawValue : detail,
+        let mappedPhase: LiveLandActivityPhase
+        switch event.phase {
+        case .accepted: mappedPhase = .accepted
+        case .searching: mappedPhase = .searching
+        case .processing: mappedPhase = .processing
+        case .summarizing: mappedPhase = .summarizing
+        case .executing: mappedPhase = .executing
+        }
+        return LiveLandSkillPromptPolicy.makeSkillPrompt(
+            phase: mappedPhase,
+            detail: event.detail,
             skillID: event.skillID,
             skillName: event.skillName,
             toolName: event.toolName
         )
-    }
-
-    private func islandStatus(for event: AgentActivityEvent) -> IslandStatus {
-        switch event.phase {
-        case .accepted:
-            return .understanding
-        case .searching:
-            return .querying
-        case .processing:
-            return .processing
-        case .summarizing:
-            return .summarizing
-        case .executing:
-            return .executing
-        }
     }
 
     private func playSkillPromptHaptic(for detail: String) {
@@ -761,13 +722,7 @@ final class LiveLandVoiceRuntime {
     }
 
     private func islandResultDialog(for result: LiveLandAgentResult) -> String {
-        let dialog = normalizedForDialog(result.dialog)
-        guard !result.success else { return dialog }
-        guard !dialog.isEmpty else { return "未完成" }
-        if dialog == "未完成" || dialog.hasPrefix("未完成\n") {
-            return dialog
-        }
-        return "未完成\n\(dialog)"
+        LiveLandSkillPromptPolicy.formatResultDialog(result.dialog, success: result.success)
     }
 
     private func setStatus(_ value: String) {

@@ -170,58 +170,6 @@ enum WebTools {
         }
     }
 
-    private actor SearchProviderCircuitBreaker {
-        private struct State {
-            var timeoutCount: Int = 0
-            var disabledUntil: Date?
-        }
-
-        private var states: [String: State] = [:]
-        private let timeoutThreshold = 2
-        private let cooldown: TimeInterval = 5 * 60
-
-        func skipReason(for provider: String, now: Date = Date()) -> String? {
-            guard var state = states[provider],
-                  let disabledUntil = state.disabledUntil else {
-                return nil
-            }
-            if disabledUntil > now {
-                let seconds = max(1, Int(disabledUntil.timeIntervalSince(now).rounded(.up)))
-                return "skipped: provider cooling down after repeated timeouts (\(seconds)s remaining)"
-            }
-            state.disabledUntil = nil
-            state.timeoutCount = 0
-            states[provider] = state
-            return nil
-        }
-
-        func recordSuccess(provider: String) {
-            states[provider] = nil
-        }
-
-        func recordFailure(provider: String, error: Error, now: Date = Date()) -> String? {
-            guard Self.isTimeout(error) else { return nil }
-            var state = states[provider] ?? State()
-            state.timeoutCount += 1
-            if state.timeoutCount >= timeoutThreshold {
-                let disabledUntil = now.addingTimeInterval(cooldown)
-                state.disabledUntil = disabledUntil
-                states[provider] = state
-                return "provider-circuit: disabled \(provider) for \(Int(cooldown))s after \(state.timeoutCount) timeout(s)"
-            }
-            states[provider] = state
-            return nil
-        }
-
-        private static func isTimeout(_ error: Error) -> Bool {
-            if let urlError = error as? URLError {
-                return urlError.code == .timedOut
-            }
-            let nsError = error as NSError
-            return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
-        }
-    }
-
     private static let providerCircuitBreaker = SearchProviderCircuitBreaker()
 
     static func register(into registry: ToolRegistry) {
@@ -1683,66 +1631,11 @@ enum WebTools {
     }
 
     private static func significantQueryConcepts(_ query: String) -> [[String]] {
-        var normalized = query.lowercased()
-        let stopPhrases = [
-            "帮我", "请问", "查一下", "搜一下", "搜索", "查询", "一下",
-            "今天", "今日", "现在", "当前", "最近", "最新", "多少", "如何", "怎么样", "怎样",
-            "的是", "的吗", "是吗", "是", "吗", "呢", "么",
-            "the", "and", "for", "with", "to", "from", "what", "whats", "what's", "today", "current", "latest",
-            "search", "look", "lookup", "find", "are", "is", "was", "were", "about", "please"
-        ]
-        for phrase in stopPhrases {
-            normalized = normalized.replacingOccurrences(of: phrase, with: " ")
-        }
-
-        var concepts: [[String]] = []
-        if let regex = try? NSRegularExpression(pattern: #"[\p{Han}]{2,}"#) {
-            let nsRange = NSRange(normalized.startIndex..., in: normalized)
-            for match in regex.matches(in: normalized, range: nsRange) {
-                guard let range = Range(match.range, in: normalized) else { continue }
-                let chunk = String(normalized[range])
-                var alternatives = [chunk]
-                let chars = Array(chunk)
-                if chars.count > 2 {
-                    alternatives.append(String(chars.prefix(2)))
-                    alternatives.append(String(chars.suffix(2)))
-                    for index in 0..<(chars.count - 1) {
-                        alternatives.append(String(chars[index...(index + 1)]))
-                    }
-                }
-                concepts.append(uniqueTerms(alternatives))
-            }
-        }
-
-        concepts.append(contentsOf: normalized
-            .split { !$0.isLetter && !$0.isNumber }
-            .map(String.init)
-            .filter { $0.count >= 2 }
-            .filter { !isAllHan($0) }
-            .map { [$0] })
-
-        var seen = Set<String>()
-        return concepts.compactMap { alternatives in
-            let cleaned = uniqueTerms(alternatives).filter { $0.count >= 2 }
-            guard !cleaned.isEmpty else { return nil }
-            let key = cleaned.joined(separator: "|")
-            guard !seen.contains(key) else { return nil }
-            seen.insert(key)
-            return cleaned
-        }
+        WebQueryConcepts.significantConcepts(for: query)
     }
 
     private static func uniqueTerms(_ terms: [String]) -> [String] {
-        var seen = Set<String>()
-        return terms.filter { term in
-            guard !seen.contains(term) else { return false }
-            seen.insert(term)
-            return true
-        }
-    }
-
-    private static func isAllHan(_ text: String) -> Bool {
-        text.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil
+        WebQueryConcepts.uniqueTerms(terms)
     }
 
     private static func uniqueResults(_ results: [SearchResult]) -> [SearchResult] {

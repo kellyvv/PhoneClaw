@@ -23,13 +23,18 @@ public struct MacBinding: Codable, Equatable, Sendable {
     }
 }
 
-/// 绑定持久化存储。UserDefaults 仅保存非秘密元数据，令牌由 KeychainCredentialStore 管理。
+/// 绑定持久化存储。UserDefaults 仅保存非秘密元数据，令牌由凭证存储管理。
 public final class BindingStore {
     public static let defaultsKey = "PhoneClaw.remote.bindings"
     private let defaults: UserDefaults
+    private let credentialStore: any CredentialStoring
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(
+        defaults: UserDefaults = .standard,
+        credentialStore: any CredentialStoring = SystemKeychainCredentialStore()
+    ) {
         self.defaults = defaults
+        self.credentialStore = credentialStore
     }
 
     public func all() -> [MacBinding] {
@@ -41,7 +46,7 @@ public final class BindingStore {
         var needsScrub = false
         let hydrated = list.map { stored -> MacBinding in
             var binding = stored
-            if let secret = KeychainCredentialStore.load(
+            if let secret = credentialStore.load(
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
             ), !secret.isEmpty {
@@ -49,7 +54,7 @@ public final class BindingStore {
             } else {
                 let legacySecret = binding.secret.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !legacySecret.isEmpty && legacySecret != "(pending-handshake)" {
-                    KeychainCredentialStore.save(
+                    credentialStore.save(
                         legacySecret,
                         service: KeychainServiceNames.remoteBindings,
                         account: binding.macID
@@ -76,12 +81,12 @@ public final class BindingStore {
     public func save(_ binding: MacBinding) {
         let secret = binding.secret.trimmingCharacters(in: .whitespacesAndNewlines)
         if secret.isEmpty || secret == "(pending-handshake)" {
-            KeychainCredentialStore.delete(
+            credentialStore.delete(
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
             )
         } else {
-            KeychainCredentialStore.save(
+            credentialStore.save(
                 secret,
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
@@ -94,7 +99,7 @@ public final class BindingStore {
 
     public func remove(macID: String) {
         let remaining = all().filter { $0.macID != macID }
-        KeychainCredentialStore.delete(
+        credentialStore.delete(
             service: KeychainServiceNames.remoteBindings,
             account: macID
         )

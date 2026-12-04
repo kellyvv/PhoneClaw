@@ -11,9 +11,6 @@
 		LLBUILD000000000000000003 /* LiveLandAgentResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000003 /* LiveLandAgentResult.swift */; };
 		LLBUILD000000000000000004 /* LiveLandSkillPromptHaptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000004 /* LiveLandSkillPromptHaptics.swift */; };
 		LLBUILD000000000000000005 /* LiveLandVoiceRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000005 /* LiveLandVoiceRuntime.swift */; };
-		LLBUILD000000000000000006 /* LiveLandAudioIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000006 /* LiveLandAudioIO.swift */; };
-		LLBUILD000000000000000007 /* LiveLandVADService.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000007 /* LiveLandVADService.swift */; };
-		LLBUILD000000000000000008 /* LiveLandTurnController.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000008 /* LiveLandTurnController.swift */; };
 		LLBUILD000000000000000009 /* LiveLandBackgroundContinuation.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000009 /* LiveLandBackgroundContinuation.swift */; };
 		LLBUILD000000000000000010 /* LiveLandActivityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000010 /* LiveLandActivityBridge.swift */; };
 		LLBUILD000000000000000013 /* LiveLandLauncherWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = LLREF000000000000000012 /* LiveLandLauncherWidgets.swift */; };
@@ -68,6 +65,7 @@
 		AA1000000000000000000109 /* LiveModelDefinition.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000109 /* LiveModelDefinition.swift */; };
 		AA1000000000000000000111 /* LiveDownloadPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000111 /* LiveDownloadPlanner.swift */; };
 		AA1000000000000000000112 /* LiveModelStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000112 /* LiveModelStore.swift */; };
+		AA1000000000000000000120 /* WAVEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000120 /* WAVEncoder.swift */; };
 		AB877F6AD9467C63509E499F /* ResponseUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4628E2A5FD49247E1D6BE283 /* ResponseUI.swift */; };
 		B1A2C3D4E5F607182930B100 /* Library in Resources */ = {isa = PBXBuildFile; fileRef = B1A2C3D4E5F607182930B101 /* Library */; };
 		B1A2C3D4E5F607182930B107 /* piz_compressed.exr in Resources */ = {isa = PBXBuildFile; fileRef = D5E6F7081A2B3C4D5E6F7094 /* piz_compressed.exr */; };
@@ -162,7 +160,7 @@
 		1933DF0A8083223AD681A973 /* LiveOutputParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveOutputParser.swift; path = Live/Turn/LiveOutputParser.swift; sourceTree = SOURCE_ROOT; };
 		22A3E6DE14D68AD9C9ABF0E8 /* AudioUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AudioUI.swift; path = UI/AudioUI.swift; sourceTree = SOURCE_ROOT; };
 		2A1CB1BD09C4BB76362ADC97 /* LiveMarker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveMarker.swift; path = Live/Turn/Types/LiveMarker.swift; sourceTree = SOURCE_ROOT; };
-		2D672ACC5EAC3A11F9A0735C /* VoiceTurnController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoiceTurnController.swift; path = Live/Core/VoiceTurnController.swift; sourceTree = SOURCE_ROOT; };
+		2D672ACC5EAC3A11F9A0735C /* VoiceTurnController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoiceTurnController.swift; path = Shared/Audio/VoiceTurnController.swift; sourceTree = SOURCE_ROOT; };
 		2E7C06DA449D1395217A42D5 /* PromptBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptBuilder.swift; sourceTree = "<group>"; };
 		2F4A6C8E0A1B2C3D4E5F6070 /* AudioCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCaptureService.swift; sourceTree = "<group>"; };
 		357644EE0B2A47696762E171 /* LiveCameraService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCameraService.swift; path = Live/Camera/LiveCameraService.swift; sourceTree = SOURCE_ROOT; };
@@ -178,9 +176,6 @@
 		LLREF000000000000000003 /* LiveLandAgentResult.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandAgentResult.swift; path = LiveLand/Runtime/LiveLandAgentResult.swift; sourceTree = SOURCE_ROOT; };
 		LLREF000000000000000004 /* LiveLandSkillPromptHaptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandSkillPromptHaptics.swift; path = LiveLand/Runtime/LiveLandSkillPromptHaptics.swift; sourceTree = SOURCE_ROOT; };
 		LLREF000000000000000005 /* LiveLandVoiceRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandVoiceRuntime.swift; path = LiveLand/Runtime/LiveLandVoiceRuntime.swift; sourceTree = SOURCE_ROOT; };
-		LLREF000000000000000006 /* LiveLandAudioIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandAudioIO.swift; path = LiveLand/Audio/LiveLandAudioIO.swift; sourceTree = SOURCE_ROOT; };
-		LLREF000000000000000007 /* LiveLandVADService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandVADService.swift; path = LiveLand/VAD/LiveLandVADService.swift; sourceTree = SOURCE_ROOT; };
-		LLREF000000000000000008 /* LiveLandTurnController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandTurnController.swift; path = LiveLand/Core/LiveLandTurnController.swift; sourceTree = SOURCE_ROOT; };
 		LLREF000000000000000009 /* LiveLandBackgroundContinuation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandBackgroundContinuation.swift; path = LiveLand/Core/LiveLandBackgroundContinuation.swift; sourceTree = SOURCE_ROOT; };
 		LLREF000000000000000010 /* LiveLandActivityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandActivityBridge.swift; path = LiveLand/Activity/LiveLandActivityBridge.swift; sourceTree = SOURCE_ROOT; };
 		LLREF000000000000000012 /* LiveLandLauncherWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveLandLauncherWidgets.swift; path = LiveLand/Widget/LiveLandLauncherWidgets.swift; sourceTree = SOURCE_ROOT; };
@@ -211,6 +206,7 @@
 		AA2000000000000000000109 /* LiveModelDefinition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelDefinition.swift; sourceTree = "<group>"; };
 		AA2000000000000000000111 /* LiveDownloadPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveDownloadPlanner.swift; sourceTree = "<group>"; };
 		AA2000000000000000000112 /* LiveModelStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelStore.swift; sourceTree = "<group>"; };
+		AA2000000000000000000120 /* WAVEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WAVEncoder.swift; path = Shared/Audio/WAVEncoder.swift; sourceTree = SOURCE_ROOT; };
 		B1A2C3D4E5F607182930B101 /* Library */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Library; sourceTree = "<group>"; };
 		B1A2C3D4E5F607182930C001 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		B1A2C3D4E5F607182930CA01 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = "ja.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -265,11 +261,11 @@
 		E18A47114A10132E25E220F8 /* AgentEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentEngine.swift; sourceTree = "<group>"; };
 		E62C3CEFC7AE63873D751E75 /* ConfigurationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigurationsView.swift; sourceTree = "<group>"; };
 		F06A8F86444AB26C7373919B /* TTSService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TTSService.swift; path = Live/TTS/TTSService.swift; sourceTree = SOURCE_ROOT; };
-		F18C7A5D1474A06400BE423D /* VADService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VADService.swift; path = Live/VAD/VADService.swift; sourceTree = SOURCE_ROOT; };
+		F18C7A5D1474A06400BE423D /* VADService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VADService.swift; path = Shared/Audio/VADService.swift; sourceTree = SOURCE_ROOT; };
 		F3E547AAB840AEB6F57C71A4 /* PromptBuilder+LiveVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PromptBuilder+LiveVoice.swift"; path = "LLM/LiveVoice/PromptBuilder+LiveVoice.swift"; sourceTree = SOURCE_ROOT; };
 		F5ED928BF14864713A9A9D16 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		F73C9FFB0EEDE520F2885102 /* OrbSceneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OrbSceneView.swift; path = Live/UI/LiveOrb/OrbSceneView.swift; sourceTree = SOURCE_ROOT; };
-		F8D921B323B9D6342A22A29E /* LiveAudioIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveAudioIO.swift; path = Live/Audio/LiveAudioIO.swift; sourceTree = SOURCE_ROOT; };
+		F8D921B323B9D6342A22A29E /* LiveAudioIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveAudioIO.swift; path = Shared/Audio/LiveAudioIO.swift; sourceTree = SOURCE_ROOT; };
 		ICONASSETS0000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		MINICPMV0000000000101 /* MiniCPMVBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniCPMVBackend.swift; sourceTree = "<group>"; };
 		REMOTEINFERENCE00000101 /* RemoteInferenceService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RemoteInferenceService.swift; path = LLM/Backends/Remote/RemoteInferenceService.swift; sourceTree = SOURCE_ROOT; };
@@ -336,9 +332,6 @@
 				LLREF000000000000000003 /* LiveLandAgentResult.swift */,
 				LLREF000000000000000004 /* LiveLandSkillPromptHaptics.swift */,
 				LLREF000000000000000005 /* LiveLandVoiceRuntime.swift */,
-				LLREF000000000000000006 /* LiveLandAudioIO.swift */,
-				LLREF000000000000000007 /* LiveLandVADService.swift */,
-				LLREF000000000000000008 /* LiveLandTurnController.swift */,
 				LLREF000000000000000009 /* LiveLandBackgroundContinuation.swift */,
 				LLREF000000000000000010 /* LiveLandActivityBridge.swift */,
 				LLREF000000000000000012 /* LiveLandLauncherWidgets.swift */,
@@ -496,6 +489,7 @@
 				BB1000000000000000000102 /* PromptLocale.swift */,
 				DAF684F9A04FAEE76440F69C /* OrbAudioAnalyser.swift */,
 				CEA10A9D8F9AB4A2764A1A13 /* SherpaOnnx.swift */,
+				AA2000000000000000000120 /* WAVEncoder.swift */,
 				F06A8F86444AB26C7373919B /* TTSService.swift */,
 				F18C7A5D1474A06400BE423D /* VADService.swift */,
 				2D672ACC5EAC3A11F9A0735C /* VoiceTurnController.swift */,
@@ -827,6 +821,7 @@
 				A340D947F4D1C7DE26F7F978 /* LiveMetrics.swift in Sources */,
 				A24D34F106E9869C8DA166DE /* OrbAudioAnalyser.swift in Sources */,
 				DA25510B6177007641B5978D /* SherpaOnnx.swift in Sources */,
+				AA1000000000000000000120 /* WAVEncoder.swift in Sources */,
 				D56B8094D6B249DC038FAF8F /* TTSService.swift in Sources */,
 				9B17236E9D51367662BBED4C /* VADService.swift in Sources */,
 				273143E1D4CADB93BB87D208 /* VoiceTurnController.swift in Sources */,
@@ -852,9 +847,6 @@
 				LLBUILD000000000000000003 /* LiveLandAgentResult.swift in Sources */,
 				LLBUILD000000000000000004 /* LiveLandSkillPromptHaptics.swift in Sources */,
 				LLBUILD000000000000000005 /* LiveLandVoiceRuntime.swift in Sources */,
-				LLBUILD000000000000000006 /* LiveLandAudioIO.swift in Sources */,
-				LLBUILD000000000000000007 /* LiveLandVADService.swift in Sources */,
-				LLBUILD000000000000000008 /* LiveLandTurnController.swift in Sources */,
 				LLBUILD000000000000000009 /* LiveLandBackgroundContinuation.swift in Sources */,
 				LLBUILD000000000000000010 /* LiveLandActivityBridge.swift in Sources */,
 				5084E1CD2E831BC05F5E4374 /* PromptBuilder.swift in Sources */,

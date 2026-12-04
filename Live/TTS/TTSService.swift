@@ -459,53 +459,12 @@ class TTSService {
     // MARK: - WAV encoding
 
     private func samplesToWAV(samples: [Float], count: Int, sampleRate: Int) -> Data {
-        Self.encodeWAV(samples: Array(samples.prefix(count)), sampleRate: sampleRate)
-    }
-
-    fileprivate static func encodeWAV(samples: [Float], sampleRate: Int) -> Data {
-        var data = Data()
-        let bitsPerSample: Int16 = 16
-        let numChannels: Int16 = 1
-        let byteRate = Int32(sampleRate * Int(numChannels) * Int(bitsPerSample / 8))
-        let blockAlign = Int16(numChannels * bitsPerSample / 8)
-        let dataSize = Int32(samples.count * Int(blockAlign))
-
-        // RIFF header
-        data.append(contentsOf: "RIFF".utf8)
-        var chunkSize = Int32(36 + dataSize)
-        data.append(Data(bytes: &chunkSize, count: 4))
-        data.append(contentsOf: "WAVE".utf8)
-
-        // fmt subchunk
-        data.append(contentsOf: "fmt ".utf8)
-        var subchunk1Size: Int32 = 16
-        data.append(Data(bytes: &subchunk1Size, count: 4))
-        var audioFormat: Int16 = 1 // PCM
-        data.append(Data(bytes: &audioFormat, count: 2))
-        var channels = numChannels
-        data.append(Data(bytes: &channels, count: 2))
-        var sr = Int32(sampleRate)
-        data.append(Data(bytes: &sr, count: 4))
-        var br = byteRate
-        data.append(Data(bytes: &br, count: 4))
-        var ba = blockAlign
-        data.append(Data(bytes: &ba, count: 2))
-        var bps = bitsPerSample
-        data.append(Data(bytes: &bps, count: 2))
-
-        // data subchunk
-        data.append(contentsOf: "data".utf8)
-        var ds = dataSize
-        data.append(Data(bytes: &ds, count: 4))
-
-        // Convert float samples to int16
-        for sampleValue in samples {
-            let sample = max(-1.0, min(1.0, sampleValue))
-            var int16Sample = Int16(sample * 32767)
-            data.append(Data(bytes: &int16Sample, count: 2))
-        }
-
-        return data
+        WAVEncoder.encodePCM16(
+            samples: Array(samples.prefix(count)),
+            sampleRate: sampleRate,
+            channelCount: 1,
+            roundSamples: false
+        )
     }
 }
 
@@ -608,7 +567,12 @@ private final class PiperPlusJATtsWrapper {
 
         let duration = Double(sampleCount) / Double(outputSampleRate)
         print("[TTS] Piper Plus synth: \(String(format: "%.0f", synthMs))ms, \(String(format: "%.1f", duration))s audio, \(outputSampleRate)Hz")
-        return TTSService.encodeWAV(samples: samples, sampleRate: Int(outputSampleRate))
+        return WAVEncoder.encodePCM16(
+            samples: samples,
+            sampleRate: Int(outputSampleRate),
+            channelCount: 1,
+            roundSamples: false
+        )
     }
 }
 #endif

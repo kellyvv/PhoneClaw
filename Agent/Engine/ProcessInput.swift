@@ -135,8 +135,21 @@ extension AgentEngine {
             }
         }
         let ios27RouteBlocksModelIntent = ios27RouteDecision?.action == .answerDirectly
-        if !requiresMultimodal, matchedSkillIdsForTurn.isEmpty, !guardedRouteBlocksModelIntent, !ios27RouteBlocksModelIntent {
-            matchedSkillIdsForTurn = await modelIntentRoutedSkillIds(for: normalizedText)
+        let activeKVConversation = inference.kvSessionActive && inference.sessionHasContext
+        let shouldAttemptModelIntent = GuardedSkillRouter.shouldAttemptModelIntentProbe(
+            userQuestion: normalizedText,
+            kvSessionActive: inference.kvSessionActive,
+            sessionHasContext: inference.sessionHasContext
+        )
+        if !requiresMultimodal,
+           matchedSkillIdsForTurn.isEmpty,
+           !guardedRouteBlocksModelIntent,
+           !ios27RouteBlocksModelIntent {
+            if shouldAttemptModelIntent {
+                matchedSkillIdsForTurn = await modelIntentRoutedSkillIds(for: normalizedText)
+            } else if activeKVConversation {
+                log("[SkillRouter] source=kv_guard action=answerDirectly selected=none reason=bypass_model_intent_probe_preserve_kv")
+            }
         }
         var allowPreloadedSkillFallbackForTurn = !matchedSkillIdsForTurn.isEmpty
         var forcedToolNameForTurn: String?
@@ -152,8 +165,19 @@ extension AgentEngine {
             let routesToPreviousSkill = previousSkillId.map { matchedSkillIdsForTurn.contains($0) } == true
                 || (!previousToolName.isEmpty && matchedSkillIdsForTurn.contains(previousToolName))
             let stickySkillId = matchedSkillIdsForTurn.isEmpty ? recentActiveSkillId() : nil
-            let shouldClassifyAgainstPrevious =
+            let baseShouldClassifyAgainstPrevious =
                 forcedContextAct != nil || routesToPreviousSkill || stickySkillId != nil || matchedSkillIdsForTurn.isEmpty
+            let shouldClassifyAgainstPrevious = baseShouldClassifyAgainstPrevious
+                && GuardedSkillRouter.shouldClassifyContextArtifactInActiveConversation(
+                    userQuestion: normalizedText,
+                    artifactKind: previousArtifact.kind,
+                    artifactSupportsRefresh: previousSupportsRefresh,
+                    hasForcedContextAct: forcedContextAct != nil,
+                    hasMatchedSkills: !matchedSkillIdsForTurn.isEmpty,
+                    hasStickySkill: stickySkillId != nil,
+                    kvSessionActive: inference.kvSessionActive,
+                    sessionHasContext: inference.sessionHasContext
+                )
             if shouldClassifyAgainstPrevious {
                 let decision = await classifyContextOperation(
                     userQuestion: normalizedText,
@@ -245,8 +269,9 @@ extension AgentEngine {
         let activeSkillInfos: [SkillInfo]
         if shouldUseFullAgentPrompt {
             let selectedIds = Set(matchedSkillIdsForTurn)
-            let matchedInfos = enabledSkillInfos.filter { selectedIds.contains($0.name) }
-            activeSkillInfos = matchedInfos.isEmpty ? enabledSkillInfos : matchedInfos
+            let allEnabledSkillInfos = skillRegistry.enabledDefinitions().map(SkillInfo.init(from:))
+            let matchedInfos = allEnabledSkillInfos.filter { selectedIds.contains($0.name) }
+            activeSkillInfos = matchedInfos.isEmpty ? allEnabledSkillInfos : matchedInfos
         } else {
             activeSkillInfos = []
         }

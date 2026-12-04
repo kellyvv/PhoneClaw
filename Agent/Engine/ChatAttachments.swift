@@ -117,10 +117,11 @@ struct ChatAudioAttachment: Identifiable, Codable {
             self.wavData = rawData
             self.waveform = Array(repeating: Float(0.5), count: 36)  // 占位波形
         } else {
-            self.wavData = Self.makeWAVData(
-                pcm: snapshot.pcm,
-                sampleRate: snapshot.sampleRate,
-                channelCount: 1
+            self.wavData = WAVEncoder.encodePCM16(
+                samples: snapshot.pcm,
+                sampleRate: max(Int(snapshot.sampleRate.rounded()), 1),
+                channelCount: 1,
+                roundSamples: true
             )
             self.waveform = Self.makeWaveform(from: snapshot.pcm)
         }
@@ -162,51 +163,5 @@ struct ChatAudioAttachment: Identifiable, Codable {
 
         let maxLevel = max(levels.max() ?? 0, 0.001)
         return levels.map { max($0 / maxLevel, 0.08) }
-    }
-
-    private static func makeWAVData(
-        pcm: [Float],
-        sampleRate: Double,
-        channelCount: Int
-    ) -> Data {
-        let integerSampleRate = max(Int(sampleRate.rounded()), 1)
-        let clampedSamples = pcm.map { sample -> Int16 in
-            let limited = min(max(sample, -1), 1)
-            return Int16((limited * Float(Int16.max)).rounded())
-        }
-
-        let bytesPerSample = MemoryLayout<Int16>.size
-        let dataChunkSize = clampedSamples.count * bytesPerSample
-        let riffChunkSize = 36 + dataChunkSize
-        let byteRate = integerSampleRate * channelCount * bytesPerSample
-        let blockAlign = channelCount * bytesPerSample
-
-        var data = Data()
-        data.reserveCapacity(44 + dataChunkSize)
-        data.append("RIFF".data(using: .ascii)!)
-        append(UInt32(riffChunkSize), to: &data)
-        data.append("WAVE".data(using: .ascii)!)
-        data.append("fmt ".data(using: .ascii)!)
-        append(UInt32(16), to: &data)
-        append(UInt16(1), to: &data)
-        append(UInt16(channelCount), to: &data)
-        append(UInt32(integerSampleRate), to: &data)
-        append(UInt32(byteRate), to: &data)
-        append(UInt16(blockAlign), to: &data)
-        append(UInt16(bytesPerSample * 8), to: &data)
-        data.append("data".data(using: .ascii)!)
-        append(UInt32(dataChunkSize), to: &data)
-
-        for sample in clampedSamples {
-            append(sample, to: &data)
-        }
-        return data
-    }
-
-    private static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
-        var littleEndian = value.littleEndian
-        withUnsafeBytes(of: &littleEndian) { bytes in
-            data.append(contentsOf: bytes)
-        }
     }
 }

@@ -1,35 +1,30 @@
 import Foundation
 
-// MARK: - Sleeper Protocol (injectable time abstraction)
+// MARK: - Sleeper 协议（可注入的时间抽象）
 
-/// Abstraction over `Task.sleep` for deterministic testing.
-/// Production code uses `RealSleeper`; tests inject `FakeSleeper`.
-protocol LiveLandSleeper: Sendable {
+/// 对 `Task.sleep` 的抽象封装，便于测试时确定性注入时间流逝。
+/// 生产环境使用 `RealSleeper`，单元测试可注入替身实现。
+protocol Sleeper: Sendable {
     func sleep(for duration: TimeInterval) async throws
 }
 
-struct LiveLandRealSleeper: LiveLandSleeper {
+struct RealSleeper: Sleeper {
     func sleep(for duration: TimeInterval) async throws {
         try await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
     }
 }
 
-// MARK: - Voice Turn Controller
+// MARK: - 语音轮次控制器
 //
-// Manages the user-turn lifecycle independently from LiveModeEngine.
-// Decouples VAD events (raw speech signals) from turn decisions.
+// 独立管理用户语音轮次生命周期，解耦 VAD 原始信号与轮次判定状态机。
 //
-// State machine:
+// 状态流转：
 //   listening ──[speechStart]──→ recording
 //   recording ──[speechEnd]──→ pendingStop
-//   pendingStop ──[speechStart within grace]──→ recording (merge samples)
-//   pendingStop ──[grace expired]──→ confirmed → onTurnConfirmed
-//
-// The graceWindow (100ms) is NOT a second silence detector.
-// It's a thin safety net for VAD boundary jitter at speechEnd.
-// FluidAudio's minSilenceDuration (0.75s) is the primary silence detector.
+//   pendingStop ──[宽限期内 speechStart]──→ recording（合并音频采样）
+//   pendingStop ──[宽限期到期]──→ confirmed → onTurnConfirmed
 
-class LiveLandTurnController {
+class VoiceTurnController {
 
     enum Phase: Equatable {
         case listening
@@ -37,43 +32,40 @@ class LiveLandTurnController {
         case pendingStop
     }
 
-    // MARK: - Configuration
+    // MARK: - 配置项
 
-    /// Grace window after speechEnd. NOT a silence detector —
-    /// just a thin buffer for VAD boundary jitter. Keep short.
+    /// speechEnd 后的短宽限期，仅用于缓冲 VAD 边界抖动，避免过长延迟。
     var graceWindow: TimeInterval = 0.1
 
-    /// Defensive fuse for pendingStop. Should NEVER win over graceTask
-    /// in normal operation. Only fires if graceTask fails due to a bug.
+    /// pendingStop 防御性超时兜底，正常情况下不应先于宽限期触发。
     var pendingStopTimeout: TimeInterval = 3.0
 
-    // MARK: - Callbacks
+    // MARK: - 回调
 
-    /// Fired when the user starts speaking (first speechStart in a turn).
+    /// 用户开始讲话时触发（轮次内首次 speechStart）。
     var onTurnStarted: (() -> Void)?
 
-    /// Fired when the turn is confirmed (grace expired without resume).
-    /// Delivers merged samples from all speech segments in this turn.
+    /// 轮次确认时触发，回调该轮次合并后的全部音频采样。
     var onTurnConfirmed: ((_ samples: [Float]) -> Void)?
 
-    /// Fired when pendingStopTimeout expires (defensive, should be rare).
+    /// 防御性超时触发时回调。
     var onTurnCancelled: (() -> Void)?
 
-    // MARK: - State
+    // MARK: - 状态
 
     private(set) var phase: Phase = .listening
     private var accumulatedSamples: [Float] = []
     private var graceTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
-    private let sleeper: LiveLandSleeper
+    private let sleeper: Sleeper
 
-    // MARK: - Init
+    // MARK: - 初始化
 
-    init(sleeper: LiveLandSleeper = LiveLandRealSleeper()) {
+    init(sleeper: Sleeper = RealSleeper()) {
         self.sleeper = sleeper
     }
 
-    // MARK: - VAD Event Handlers
+    // MARK: - VAD 事件处理
 
     func handleSpeechStart() {
         switch phase {
@@ -83,13 +75,13 @@ class LiveLandTurnController {
             onTurnStarted?()
 
         case .pendingStop:
-            // User resumed within grace window → merge into same turn
+            // 用户在宽限期内恢复讲话，取消挂起任务并合并至同一轮次
             graceTask?.cancel()
             timeoutTask?.cancel()
             phase = .recording
 
         case .recording:
-            break  // Already recording, ignore duplicate
+            break
         }
     }
 
@@ -110,7 +102,7 @@ class LiveLandTurnController {
             self.onTurnConfirmed?(samples)
         }
 
-        // Defensive fuse — should never win over grace in normal operation
+        // 防御性超时兜底
         timeoutTask?.cancel()
         timeoutTask = Task { [weak self, sleeper] in
             do {
@@ -123,9 +115,9 @@ class LiveLandTurnController {
         }
     }
 
-    // MARK: - External Control
+    // MARK: - 外部控制
 
-    /// Force-reset to listening. Used by barge-in and stop().
+    /// 强制重置回监听态，供打断和停止流程调用。
     func reset() {
         graceTask?.cancel()
         timeoutTask?.cancel()

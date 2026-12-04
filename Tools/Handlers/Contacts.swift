@@ -1,5 +1,6 @@
 import Contacts
 import Foundation
+import PhoneClawCore
 
 enum ContactsTools {
     private static let contactsContract = PhoneGroundToolContract(

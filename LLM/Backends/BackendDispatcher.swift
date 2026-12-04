@@ -223,6 +223,7 @@ final class BackendDispatcher: InferenceService {
     var lastKVPrefillTokens: Int { active.lastKVPrefillTokens }
     var kvSessionActive: Bool { active.kvSessionActive }
     var sessionHasContext: Bool { active.sessionHasContext }
+    var probeSharesPrimaryKVSession: Bool { active.probeSharesPrimaryKVSession }
 
     func resetKVSession() async {
         await active.resetKVSession()

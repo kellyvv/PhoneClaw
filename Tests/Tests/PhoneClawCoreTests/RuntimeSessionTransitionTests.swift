@@ -12,16 +12,55 @@ import XCTest
 //      report correctly for each state shape
 
 final class RuntimeSessionTransitionTests: XCTestCase {
-    private var repoRoot: URL {
-        URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // PhoneClawCoreTests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // repo root
+    private struct FixedMemorySampler: MemorySampler {
+        let sample: RuntimeMemorySample
+
+        func currentSample() -> RuntimeMemorySample {
+            sample
+        }
     }
 
-    private func source(_ relativePath: String) throws -> String {
-        try String(contentsOf: repoRoot.appendingPathComponent(relativePath), encoding: .utf8)
+    private final class GuardedMockInferenceBackend {
+        private let sampler: any MemorySampler
+        private let profile: RuntimeMemoryAdmissionModelProfile
+        private(set) var loadedModels: [String] = []
+        private(set) var multimodalCallCount = 0
+        private(set) var liveEnterCount = 0
+
+        init(profile: RuntimeMemoryAdmissionModelProfile, sampler: any MemorySampler) {
+            self.profile = profile
+            self.sampler = sampler
+        }
+
+        func loadModel(context: RuntimeMemoryAdmissionContext, currentlyLoaded: RuntimeMemoryAdmissionModelProfile? = nil) throws {
+            try RuntimeMemoryAdmission.preflight(
+                model: profile,
+                context: context,
+                currentlyLoadedModel: currentlyLoaded,
+                sampler: sampler
+            )
+            loadedModels.append(profile.displayName)
+        }
+
+        func runMultimodal() throws {
+            try RuntimeMemoryAdmission.preflight(
+                model: profile,
+                context: .multimodalInput,
+                currentlyLoadedModel: profile,
+                sampler: sampler
+            )
+            multimodalCallCount += 1
+        }
+
+        func enterLive() throws {
+            try RuntimeMemoryAdmission.preflight(
+                model: profile,
+                context: .enterLive,
+                currentlyLoadedModel: profile,
+                sampler: sampler
+            )
+            liveEnterCount += 1
+        }
     }
 
     // MARK: - Legal transitions (per plan §4.2 state diagram)
@@ -166,42 +205,125 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         XCTAssertEqual(err.recoveryOptions[1], .retry)
     }
 
-    // MARK: - Runtime memory admission
+    // MARK: - Runtime memory admission (behavior & protocol doubles)
 
-    func testRuntimeMemoryAdmissionPolicyCoversLowRAME4BMultimodalAndLive() throws {
-        let memoryStats = try source("LLM/Core/MemoryStats.swift")
+    func testRuntimeMemoryAdmissionCoversLowRAME2BAndE4BAcrossAllFourContexts() {
+        XCTAssertEqual(RuntimeMemoryAdmission.lowRAMDevicePhysicalMB, 6_500)
+        XCTAssertTrue(RuntimeMemorySample(physicalMemoryMB: 6_500, availableMemoryMB: 8_000).isLowRAMDevice)
+        XCTAssertTrue(RuntimeMemorySample(physicalMemoryMB: 5_800, availableMemoryMB: 8_000).isLowRAMDevice)
+        XCTAssertFalse(RuntimeMemorySample(physicalMemoryMB: 8_000, availableMemoryMB: 8_000).isLowRAMDevice)
+        XCTAssertFalse(RuntimeMemorySample(physicalMemoryMB: 0, availableMemoryMB: 8_000).isLowRAMDevice)
 
-        XCTAssertTrue(memoryStats.contains("static let lowRAMDevicePhysicalMB = 6_500"))
-        XCTAssertTrue(memoryStats.contains("case loadText"))
-        XCTAssertTrue(memoryStats.contains("case loadMultimodal"))
-        XCTAssertTrue(memoryStats.contains("case multimodalInput"))
-        XCTAssertTrue(memoryStats.contains("case enterLive"))
-        XCTAssertTrue(memoryStats.contains("currentlyLoadedModel: ModelDescriptor? = nil"))
-        XCTAssertTrue(memoryStats.contains("releasedResidentMB = currentlyLoadedModel.map"))
-        XCTAssertTrue(memoryStats.contains("projectedHeadroomMB = sample.availableMemoryMB + releasedResidentMB - requiredResidentMB"))
-        XCTAssertTrue(memoryStats.contains("estimatedTextResidentMB"))
-        XCTAssertTrue(memoryStats.contains("allowsLowRAMTextLoad"))
-        XCTAssertTrue(memoryStats.contains("allowsLowRAMMultimodal"))
-        XCTAssertTrue(memoryStats.contains("allowsLowRAMLive"))
-        XCTAssertTrue(memoryStats.contains("sample.isLowRAMDevice"))
-        XCTAssertTrue(memoryStats.contains("LIVE keeps extra audio/vision runtime resident"))
+        let e2b = RuntimeMemoryAdmissionModelProfile(
+            displayName: "Gemma 4 E2B",
+            requiresLocalArtifact: true,
+            runtimeProfile: ModelRuntimeProfiles.gemma4_e2b
+        )
+        let e4b = RuntimeMemoryAdmissionModelProfile(
+            displayName: "Gemma 4 E4B",
+            requiresLocalArtifact: true,
+            runtimeProfile: ModelRuntimeProfiles.gemma4_e4b
+        )
+        let cloudStub = RuntimeMemoryAdmissionModelProfile(
+            displayName: "Remote Model",
+            requiresLocalArtifact: false,
+            runtimeProfile: ModelRuntimeProfiles.gemma4_e4b
+        )
+
+        let lowRAMHighHeadroom = RuntimeMemorySample(physicalMemoryMB: 6_000, availableMemoryMB: 7_000)
+        XCTAssertNil(RuntimeMemoryAdmission.rejection(for: e2b, context: .loadText, sample: lowRAMHighHeadroom))
+        XCTAssertEqual(
+            RuntimeMemoryAdmission.rejection(for: e2b, context: .loadMultimodal, sample: lowRAMHighHeadroom)?.reason,
+            .lowRAMMultimodal
+        )
+        XCTAssertEqual(
+            RuntimeMemoryAdmission.rejection(for: e2b, context: .multimodalInput, sample: lowRAMHighHeadroom)?.reason,
+            .lowRAMMultimodal
+        )
+        XCTAssertEqual(
+            RuntimeMemoryAdmission.rejection(for: e2b, context: .enterLive, sample: lowRAMHighHeadroom)?.reason,
+            .lowRAMLive
+        )
+
+        XCTAssertEqual(
+            RuntimeMemoryAdmission.rejection(for: e4b, context: .loadText, sample: lowRAMHighHeadroom)?.reason,
+            .lowRAMTextLoad
+        )
+        XCTAssertEqual(
+            RuntimeMemoryAdmission.rejection(for: e4b, context: .loadMultimodal, sample: lowRAMHighHeadroom)?.reason,
+            .lowRAMMultimodal
+        )
+        XCTAssertEqual(
+            RuntimeMemoryAdmission.rejection(for: e4b, context: .enterLive, sample: lowRAMHighHeadroom)?.reason,
+            .lowRAMLive
+        )
+
+        // 非本地产物模型不受本地内存准入限制
+        for context: RuntimeMemoryAdmissionContext in [.loadText, .loadMultimodal, .multimodalInput, .enterLive] {
+            XCTAssertNil(RuntimeMemoryAdmission.rejection(for: cloudStub, context: context, sample: lowRAMHighHeadroom))
+        }
     }
 
-    func testRuntimeMemoryAdmissionIsEnforcedBeforeHeavyRuntimeWork() throws {
-        let backendDispatcher = try source("LLM/Backends/BackendDispatcher.swift")
-        let liteRTBackend = try source("LLM/Backends/LiteRT/LiteRTBackend.swift")
-        let processInput = try source("Agent/Engine/ProcessInput.swift")
-        let contentView = try source("UI/ContentView.swift")
+    func testRuntimeMemoryAdmissionHeadroomAndReleasedModelAccounting() {
+        let e2b = RuntimeMemoryAdmissionModelProfile(
+            displayName: "Gemma 4 E2B",
+            requiresLocalArtifact: true,
+            runtimeProfile: ModelRuntimeProfiles.gemma4_e2b
+        )
+        let e4b = RuntimeMemoryAdmissionModelProfile(
+            displayName: "Gemma 4 E4B",
+            requiresLocalArtifact: true,
+            runtimeProfile: ModelRuntimeProfiles.gemma4_e4b
+        )
 
-        XCTAssertTrue(backendDispatcher.contains("RuntimeMemoryAdmission.preflight("))
-        XCTAssertTrue(backendDispatcher.contains("currentlyLoadedModel: activeModel"))
-        XCTAssertTrue(backendDispatcher.contains("context: .enterLive"))
-        XCTAssertTrue(backendDispatcher.contains("context: .multimodalInput"))
-        XCTAssertTrue(backendDispatcher.contains("return active.generateMultimodal("))
-        XCTAssertTrue(liteRTBackend.contains("context: mode == .multimodal ? .loadMultimodal : .loadText"))
-        XCTAssertTrue(liteRTBackend.contains("currentlyLoadedModel: currentDescriptor"))
-        XCTAssertTrue(processInput.contains("runtimeMemoryRiskMessage(for: catalog.selectedModel.id, context: .multimodalInput)"))
-        XCTAssertTrue(contentView.contains("engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive)"))
-        XCTAssertTrue(contentView.contains("selectionMessage = risk"))
+        // E4B 文本加载需要 4900 MB + 250 MB floor = 5150 MB
+        let tightSample = RuntimeMemorySample(physicalMemoryMB: 8_192, availableMemoryMB: 2_200)
+        let rejected = RuntimeMemoryAdmission.rejection(for: e4b, context: .loadText, sample: tightSample)
+        XCTAssertEqual(rejected?.reason, .insufficientHeadroom)
+        XCTAssertEqual(rejected?.headroomMB, 0)
+
+        // 若当前在载 E2B (释放 3100 MB), 投影余量 = 2200 + 3100 - 4900 = 400 MB >= 250 MB，应当放行
+        XCTAssertNil(
+            RuntimeMemoryAdmission.rejection(
+                for: e4b,
+                context: .loadText,
+                currentlyLoadedModel: e2b,
+                sample: tightSample
+            )
+        )
+    }
+
+    func testRuntimeMemoryAdmissionGatesMockBackendBeforeExecution() throws {
+        let e4b = RuntimeMemoryAdmissionModelProfile(
+            displayName: "Gemma 4 E4B",
+            requiresLocalArtifact: true,
+            runtimeProfile: ModelRuntimeProfiles.gemma4_e4b
+        )
+
+        // 低可用内存拦截：不得调用底层加载、多模态或实时语音入口
+        let blockedBackend = GuardedMockInferenceBackend(
+            profile: e4b,
+            sampler: FixedMemorySampler(sample: RuntimeMemorySample(physicalMemoryMB: 8_192, availableMemoryMB: 1_000))
+        )
+        XCTAssertThrowsError(try blockedBackend.loadModel(context: .loadText)) { error in
+            XCTAssertEqual((error as? RuntimeMemoryAdmissionRejection)?.reason, .insufficientHeadroom)
+        }
+        XCTAssertThrowsError(try blockedBackend.runMultimodal())
+        XCTAssertThrowsError(try blockedBackend.enterLive())
+        XCTAssertTrue(blockedBackend.loadedModels.isEmpty)
+        XCTAssertEqual(blockedBackend.multimodalCallCount, 0)
+        XCTAssertEqual(blockedBackend.liveEnterCount, 0)
+
+        // 充足可用内存放行：正常进入加载、多模态与实时语音路径
+        let healthyBackend = GuardedMockInferenceBackend(
+            profile: e4b,
+            sampler: FixedMemorySampler(sample: RuntimeMemorySample(physicalMemoryMB: 12_288, availableMemoryMB: 8_000))
+        )
+        try healthyBackend.loadModel(context: .loadText)
+        try healthyBackend.runMultimodal()
+        try healthyBackend.enterLive()
+        XCTAssertEqual(healthyBackend.loadedModels, ["Gemma 4 E4B"])
+        XCTAssertEqual(healthyBackend.multimodalCallCount, 1)
+        XCTAssertEqual(healthyBackend.liveEnterCount, 1)
     }
 }

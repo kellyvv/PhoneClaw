@@ -128,18 +128,9 @@ class AgentEngine {
     // MARK: - Computed Properties
 
     var enabledSkillInfos: [SkillInfo] {
-        skillEntries.filter(\.isEnabled).map {
-            SkillInfo(name: $0.id, description: $0.description,
-                     displayName: $0.name, icon: $0.icon,
-                     type: $0.type,
-                     activationMode: $0.activationMode,
-                     history: $0.history,
-                     sideEffects: $0.sideEffects,
-                     requiresTimeAnchor: $0.requiresTimeAnchor,
-                     samplePrompt: $0.samplePrompt,
-                     chipPrompt: $0.chipPrompt,
-                     chipLabel: $0.chipLabel)
-        }
+        // 绑定投影数组的观察信号以便 SwiftUI 在技能开关/重载后自动刷新，数据仍严格取自唯一事实源。
+        _ = skillEntries.count
+        return skillRegistry.enabledDefinitions().map(SkillInfo.init(from:))
     }
 
     // MARK: - Streaming UI Commit
@@ -188,12 +179,11 @@ class AgentEngine {
 
     func messagesForPersistence() -> [ChatMessage] {
         messages.map { message in
-            guard message.role == .assistant,
-                  message.content.hasSuffix("▍") else {
-                return message
-            }
+            guard message.role == .assistant else { return message }
+            let stripped = ChatSessionContentSanitizer.strippingStreamingCursor(from: message.content)
+            guard stripped != message.content else { return message }
             var cleaned = message
-            cleaned.update(content: String(cleaned.content.dropLast()))
+            cleaned.update(content: stripped)
             return cleaned
         }
     }

@@ -69,11 +69,6 @@ extension AgentEngine {
             if !tools.isEmpty { return scoped(tools) }
         }
 
-        if let entry = skillEntries.first(where: { $0.id == skillId }) {
-            let tools = entry.tools.compactMap { toolRegistry.find(name: $0.name) }
-            if !tools.isEmpty { return scoped(tools) }
-        }
-
         return []
     }
 
@@ -384,8 +379,7 @@ extension AgentEngine {
 
         guard uniqueSkillIds.count == 1,
               let skillId = uniqueSkillIds.first,
-              let def = skillRegistry.getDefinition(skillId),
-              def.isEnabled else {
+              skillRegistry.isSkillEnabled(skillId) else {
             return nil
         }
 
@@ -1253,61 +1247,22 @@ extension AgentEngine {
         toolResultSummary: String,
         toolResultDetail: String
     ) -> String {
-        let summaryText = bestEvidenceSnippet(fromToolResultDetail: toolResultDetail)
-            ?? removeInlineWebLinks(removeExistingSourceSection(toolResultSummary))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        let clippedSummary = clippedPlainText(summaryText, maxCharacters: 420)
-        let body: String
-        if clippedSummary.isEmpty {
-            body = tr(
-                "- 结果：这次工具返回了可检查的来源，但没有稳定生成自然语言结论。\n- 建议：请优先打开下方来源核对最新信息。",
-                "- Result: The tool returned checkable sources, but a natural-language conclusion was not generated reliably.\n- Recommendation: Verify the latest information from the sources below.",
-                "- 結果: 今回のツールは確認可能なソースを返しましたが、自然な文章での結論を安定して生成できませんでした。\n- 推奨: まず下記のソースを開いて最新情報を確認してください。"
+        guard usesGroundedSourcesContract(toolName) else {
+            return WebGroundedFallbackFormatter.format(
+                toolResultSummary: toolResultSummary,
+                toolResultDetail: toolResultDetail,
+                language: PromptLocale.current.language
             )
-        } else if LanguageService.shared.current.isChinese {
-            body = "- 结论：我找到了可用的搜索证据。\n- 关键证据：\(clippedSummary)"
-        } else if LanguageService.shared.current.isJapanese {
-            body = "- 結論: 利用できる検索の根拠が見つかりました。\n- 主な根拠: \(clippedSummary)"
-        } else {
-            body = "- Conclusion: I found usable search evidence.\n- Key evidence: \(clippedSummary)"
         }
-
-        return appendSourceCitationIfNeeded(
-            to: body,
-            toolName: toolName,
-            toolResultDetail: toolResultDetail
+        return WebGroundedFallbackFormatter.format(
+            toolResultSummary: toolResultSummary,
+            toolResultDetail: toolResultDetail,
+            language: PromptLocale.current.language
         )
     }
 
-    private func bestEvidenceSnippet(fromToolResultDetail detail: String) -> String? {
-        guard let data = detail.data(using: .utf8),
-              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let evidencePack = payload["evidence_pack"] as? [String: Any],
-              let chunks = evidencePack["chunks"] as? [[String: Any]] else {
-            return nil
-        }
-
-        let sortedChunks = chunks.sorted { lhs, rhs in
-            let lhsScore = lhs["score"] as? Double ?? 0
-            let rhsScore = rhs["score"] as? Double ?? 0
-            if lhsScore != rhsScore { return lhsScore > rhsScore }
-            return ((lhs["source_rank"] as? Int) ?? Int.max) < ((rhs["source_rank"] as? Int) ?? Int.max)
-        }
-        return sortedChunks
-            .compactMap { $0["text"] as? String }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-    }
-
     private func clippedPlainText(_ text: String, maxCharacters: Int) -> String {
-        let normalized = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalized.count > maxCharacters else { return normalized }
-        let end = normalized.index(normalized.startIndex, offsetBy: maxCharacters)
-        return String(normalized[..<end]).trimmingCharacters(in: .whitespacesAndNewlines) + "..."
+        WebGroundedFallbackFormatter.clippedPlainText(text, maxCharacters: maxCharacters)
     }
 
     func shouldUseCompactToolFollowUp(
@@ -1362,32 +1317,6 @@ extension AgentEngine {
         }
     }
 
-    /// Ensure grounded web answers have an explicit summary section. The model is
-    /// prompted to emit this, but the post-processor owns the presentation
-    /// contract so search answers stay stable across models and sampling.
-    private func ensureLeadingSummaryHeading(_ text: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        while let first = lines.first,
-              first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.removeFirst()
-        }
-        guard let first = lines.first else {
-            return ""
-        }
-        let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else {
-            return ""
-        }
-        if isSummarySectionHeading(first.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            return body
-        }
-        return summarySectionHeading() + "\n" + body
-    }
-
-    private func summarySectionHeading() -> String {
-        tr("总结", "Summary", "総結")
-    }
-
     func appendSourceCitationIfNeeded(
         to answer: String,
         toolName: String,
@@ -1396,25 +1325,11 @@ extension AgentEngine {
         guard usesGroundedSourcesContract(toolName) else {
             return answer
         }
-        let detailURLs = sourceURLs(fromToolResultDetail: toolResultDetail)
-        let detailSourceKeys = Set(detailURLs.map { normalizedSourceKey($0) })
-        let answerURLs = detailSourceKeys.isEmpty
-            ? []
-            : sourceURLs(fromAnswerText: answer).filter { url in
-                detailSourceKeys.contains(normalizedSourceKey(url))
-            }
-        let urls = detailURLs + answerURLs
-        let cleanedAnswer = removeInlineSourceParentheticals(answer)
-        let bodyAnswer = ensureLeadingSummaryHeading(removeInlineWebLinks(removeExistingSourceSection(cleanedAnswer)))
-        guard !urls.isEmpty else {
-            let sources = emptySourceSection()
-            return bodyAnswer.isEmpty ? sources : bodyAnswer + "\n\n" + sources
-        }
-
-        let uniqueURLs = uniqueSourceURLs(urls)
-        let sources = sourceSection(for: uniqueURLs)
-        guard !sources.isEmpty else { return bodyAnswer }
-        return bodyAnswer.isEmpty ? sources : bodyAnswer + "\n\n" + sources
+        return WebAnswerValidator.appendSourceCitation(
+            to: answer,
+            toolResultDetail: toolResultDetail,
+            language: PromptLocale.current.language
+        )
     }
 
     func finalizeWebAnswer(
@@ -1484,295 +1399,7 @@ extension AgentEngine {
     }
 
     private func sourceURLs(fromToolResultDetail detail: String) -> [String] {
-        guard let data = detail.data(using: .utf8),
-              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
-        }
-
-        var urls: [String] = []
-        if let url = payload["url"] as? String, !url.isEmpty {
-            urls.append(url)
-        }
-
-        let answerability = payload["answerability"] as? String
-        let recencyWindow = WebFreshness.window(named: payload["recency_window"] as? String)
-        if let evidencePack = payload["evidence_pack"] as? [String: Any],
-           let chunks = evidencePack["chunks"] as? [[String: Any]] {
-            let sortedChunks = chunks.sorted { lhs, rhs in
-                let lhsScore = lhs["score"] as? Double ?? 0
-                let rhsScore = rhs["score"] as? Double ?? 0
-                if lhsScore != rhsScore { return lhsScore > rhsScore }
-                return ((lhs["source_rank"] as? Int) ?? Int.max) < ((rhs["source_rank"] as? Int) ?? Int.max)
-            }
-            for chunk in sortedChunks {
-                guard sourceItemFreshEnough(chunk, window: recencyWindow) else { continue }
-                if let url = chunk["url"] as? String, !url.isEmpty {
-                    urls.append(url)
-                }
-            }
-        }
-
-        guard answerability != "insufficient" else {
-            return uniqueSourceURLs(urls)
-        }
-
-        if let results = payload["results"] as? [[String: Any]] {
-            let sortedResults = results.sorted { lhs, rhs in
-                let lhsRank = sourcePriority(lhs)
-                let rhsRank = sourcePriority(rhs)
-                if lhsRank != rhsRank { return lhsRank < rhsRank }
-                return ((lhs["rank"] as? Int) ?? Int.max) < ((rhs["rank"] as? Int) ?? Int.max)
-            }
-            for result in sortedResults {
-                guard isUsableSourceResult(result, window: recencyWindow) else { continue }
-                if let url = result["url"] as? String, !url.isEmpty {
-                    urls.append(url)
-                }
-            }
-        }
-
-        return uniqueSourceURLs(urls)
-    }
-
-    private func uniqueSourceURLs(_ urls: [String]) -> [String] {
-        var seen = Set<String>()
-        return urls.filter { rawURL in
-            let url = normalizedSourceURL(rawURL)
-            guard !url.isEmpty else { return false }
-            let key = normalizedSourceKey(url)
-            guard !seen.contains(key) else { return false }
-            seen.insert(key)
-            return true
-        }.map(normalizedSourceURL)
-    }
-
-    private func sourceURLs(fromAnswerText answer: String) -> [String] {
-        let sourcePatterns = [
-            #"\]\((https?://[^\s)]+)\)"#,
-            #"(https?://[^\s\]\)）>，。；;、]+)"#,
-            #"(?:来源|Source)\s*[:：]\s*((?:https?://|www\.)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+)"#,
-            #"(?:来源|Source)\s*[:：]\s*([A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s）),，。；;]*)?)"#,
-            #"(?<![@/:])\b((?:www\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\]\)）>，。；;、]*)?)"#
-        ]
-        var urls: [String] = []
-        let nsAnswer = answer as NSString
-        for pattern in sourcePatterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-                continue
-            }
-            let matches = regex.matches(
-                in: answer,
-                range: NSRange(location: 0, length: nsAnswer.length)
-            )
-            for match in matches where match.numberOfRanges >= 2 {
-                let raw = nsAnswer.substring(with: match.range(at: 1))
-                urls.append(normalizedSourceURL(raw))
-            }
-        }
-        return uniqueSourceURLs(urls)
-    }
-
-    private func normalizedSourceURL(_ rawURL: String) -> String {
-        var url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trailing = CharacterSet(charactersIn: "）).,，。；;、")
-        url = url.trimmingCharacters(in: trailing)
-        guard !url.isEmpty else { return "" }
-        if url.hasPrefix("http://") || url.hasPrefix("https://") {
-            return url
-        }
-        return "https://\(url)"
-    }
-
-    private func isLowValueSourceURL(_ rawURL: String) -> Bool {
-        let normalized = normalizedSourceURL(rawURL).lowercased()
-        return normalized == "https://example.com" || normalized == "http://example.com"
-    }
-
-    private func isUsableSourceResult(_ result: [String: Any], window: WebFreshness.Window) -> Bool {
-        // Relevance, confidence and homepage-likeness gate a citation. For
-        // explicitly time-sensitive queries, stale dated results are gated too:
-        // reading a known-old page is how "today/latest" answers become wrong.
-        if result["query_relevant"] as? Bool == false { return false }
-        if result["confidence"] as? String == "low" { return false }
-        if result["is_homepage_like"] as? Bool == true { return false }
-        if !sourceItemFreshEnough(result, window: window) { return false }
-        return true
-    }
-
-    private func sourceItemFreshEnough(_ item: [String: Any], window: WebFreshness.Window) -> Bool {
-        guard window != .none else { return true }
-        if let maxAgeDays = window.maxAcceptableAgeDays,
-           let ageDays = item["age_days"] as? Int {
-            return ageDays <= maxAgeDays
-        }
-
-        let rawDate = item["published_at"] as? String
-        let sourceText = [
-            item["title"] as? String,
-            item["snippet"] as? String,
-            item["text"] as? String,
-            item["url"] as? String
-        ]
-        .compactMap { $0 }
-        .joined(separator: "\n")
-        let providerDate = WebFreshness.parsePublishedDate(rawDate, now: Date())
-        guard WebFreshness.isWithinWindow(date: providerDate, window: window) else {
-            return false
-        }
-        let sourceDate = WebFreshness.parsePublishedDate(sourceText, now: Date())
-        guard WebFreshness.isWithinWindow(date: sourceDate, window: window) else {
-            return false
-        }
-        return true
-    }
-
-    private func sourcePriority(_ result: [String: Any]) -> Int {
-        if result["query_relevant"] as? Bool == false { return 10 }
-        if result["directly_usable"] as? Bool == true { return 0 }
-        if result["needs_fetch"] as? Bool == false { return 1 }
-        if result["confidence"] as? String == "low" { return 3 }
-        return 2
-    }
-
-    private func removeExistingSourceSection(_ answer: String) -> String {
-        var output: [String] = []
-        for line in answer.components(separatedBy: "\n") {
-            if isSourceSectionHeading(line.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                break
-            }
-            output.append(line)
-        }
-        return output.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func splitWebAnswerSections(_ answer: String) -> (body: String, sources: String?) {
-        var body: [String] = []
-        var sources: [String] = []
-        var inSources = false
-        for line in answer.components(separatedBy: "\n") {
-            if isSourceSectionHeading(line.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                inSources = true
-            }
-            if inSources {
-                sources.append(line)
-            } else {
-                body.append(line)
-            }
-        }
-        let sourceText = sources.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (
-            body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
-            sourceText.isEmpty ? nil : sourceText
-        )
-    }
-
-    private func sourceSection(for urls: [String]) -> String {
-        let filteredURLs = urls.filter { !isLowValueSourceURL($0) }
-        guard !filteredURLs.isEmpty else { return "" }
-        let lines = filteredURLs.prefix(5).enumerated().map { index, url in
-            "\(index + 1). [\(sourceLabel(for: url))](\(url))"
-        }.joined(separator: "\n")
-        return tr("引用网址\n\(lines)", "Sources\n\(lines)", "出典\n\(lines)")
-    }
-
-    private func emptySourceSection() -> String {
-        tr("引用网址\n无可用来源", "Sources\nNo usable sources.", "出典\n利用できるソースはありません。")
-    }
-
-    private func sourceLabel(for rawURL: String) -> String {
-        guard let url = URL(string: rawURL),
-              let host = url.host,
-              !host.isEmpty else {
-            return rawURL.replacingOccurrences(of: "]", with: "")
-        }
-        let label = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        return label.replacingOccurrences(of: "]", with: "")
-    }
-
-    private func removeInlineSourceParentheticals(_ answer: String) -> String {
-        var result = answer
-        let patterns = [
-            #"（\s*(来源|Source)\s*[:：][^）]{0,260}）"#,
-            #"\(\s*(来源|Source)\s*[:：][^)]{0,260}\)"#,
-            #"\s*(来源|Source)\s*[:：]\s*(?:https?://|www\.)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"#,
-            #"\s*(来源|Source)\s*[:：]\s*[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s）),，。；;]*)?"#
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(
-                pattern: pattern,
-                options: [.caseInsensitive]
-            ) else {
-                continue
-            }
-            let range = NSRange(location: 0, length: (result as NSString).length)
-            result = regex.stringByReplacingMatches(
-                in: result,
-                range: range,
-                withTemplate: ""
-            )
-        }
-        result = result.replacingOccurrences(of: #" +([，。；：,.!?])"#, with: "$1", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"\s+([）)])"#, with: "$1", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"[（(]\s*[）)]"#, with: "", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-        return result.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func removeInlineWebLinks(_ answer: String) -> String {
-        var result = answer
-        result = result.replacingOccurrences(
-            of: #"\[([^\]\n]{1,120})\]\(https?://[^\s)]+\)"#,
-            with: "$1",
-            options: .regularExpression
-        )
-        result = result.replacingOccurrences(
-            of: #"https?://[^\s\]\)）>，。；;、]+"#,
-            with: "",
-            options: .regularExpression
-        )
-        result = result.replacingOccurrences(
-            of: #"(?<![@/:])\bwww\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\]\)）>，。；;、]*)?"#,
-            with: "",
-            options: .regularExpression
-        )
-        result = result.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
-        result = result.replacingOccurrences(of: #" +([，。；：,.!?])"#, with: "$1", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-        return result.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func isSourceSectionHeading(_ text: String) -> Bool {
-        // Strip markdown heading (#) and emphasis (*, _) wrappers so a model-bolded
-        // "**引用网址**" / "**Sources**" is still detected — otherwise the model's own
-        // source section survives removeExistingSourceSection and a second rebuilt
-        // section gets appended (duplicate 引用网址).
-        let normalized = text.lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
-        return normalized == "引用网址"
-            || normalized == "引用"
-            || normalized == "引用链接"
-            || normalized == "参考来源"
-            || normalized == "参考链接"
-            || normalized == "出典"
-            || normalized == "参照元"
-            || normalized == "参考リンク"
-            || normalized == "sources"
-            || normalized == "references"
-            || normalized.hasPrefix("引用网址：")
-            || normalized.hasPrefix("引用：")
-            || normalized.hasPrefix("引用链接：")
-            || normalized.hasPrefix("参考来源：")
-            || normalized.hasPrefix("参考链接：")
-            || normalized.hasPrefix("出典：")
-            || normalized.hasPrefix("出典:")
-            || normalized.hasPrefix("参照元：")
-            || normalized.hasPrefix("参照元:")
-            || normalized.hasPrefix("参考リンク：")
-            || normalized.hasPrefix("参考リンク:")
-            || normalized.hasPrefix("sources:")
-            || normalized.hasPrefix("references:")
+        WebSourceFilter.sourceURLs(fromToolResultDetail: detail)
     }
 
     private func validateGroundedWebAnswer(
@@ -1783,189 +1410,16 @@ extension AgentEngine {
         guard usesGroundedSourcesContract(toolName) else {
             return PhoneGroundAnswerValidation(issues: [], shouldTryAlternativeFetch: false)
         }
-
-        let sections = splitWebAnswerSections(answer)
-        let body = sections.body
-        let sources = sections.sources ?? ""
-        // The deterministic post-processor should add this heading even when the
-        // model omits it. Treat absence as a contract failure so regressions are
-        // visible instead of silently producing free-form web answers.
-        let expectedURLs = sourceURLs(fromToolResultDetail: toolResultDetail)
-            .filter { !isLowValueSourceURL($0) }
-        var issues: [String] = []
-        let bodyLines = body
-            .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if bodyLines.first.map(isSummarySectionHeading) != true {
-            issues.append(tr("缺少独立的“总结”段。", "Missing separate Summary section.", "独立した「総結」セクションがありません。"))
-        }
-        if body.trimmingCharacters(in: .whitespacesAndNewlines).count < 12 {
-            issues.append(tr("总结正文为空或过短。", "Summary body is empty or too short.", "要約本文が空か、短すぎます。"))
-        }
-        if webAnswerLooksUnstructured(body) {
-            issues.append(tr("总结正文是单段长文，缺少可扫描结构。", "Summary body is one long paragraph and lacks scannable structure.", "要約本文が一段落の長文で、ざっと読める構造がありません。"))
-        }
-        if webAnswerContainsPlaceholder(answer) {
-            issues.append(tr("回答包含占位符或模板文本。", "Answer contains placeholder or template text.", "回答にプレースホルダーやテンプレートのテキストが含まれています。"))
-        }
-        if groundedAnswerLanguageMismatch(body) {
-            issues.append(tr(
-                "回答语言与当前会话语言不一致。",
-                "Answer language does not match the current conversation language.",
-                "回答の言語が現在の会話の言語と一致していません。"
-            ))
-        }
-        if !expectedURLs.isEmpty {
-            if sections.sources == nil {
-                issues.append(tr("缺少独立的“引用网址”段。", "Missing separate Sources section.", "独立した「出典」セクションがありません。"))
-            } else if markdownLinkCount(in: sources) == 0 {
-                issues.append(tr("引用网址段没有 Markdown 可点击链接。", "Sources section has no clickable Markdown links.", "出典セクションにクリックできる Markdown リンクがありません。"))
-            }
-        }
-        if !sourceURLs(fromAnswerText: body).isEmpty {
-            issues.append(tr("总结正文仍混入 URL 或来源链接。", "Summary body still contains URLs or source links.", "要約本文にまだ URL や出典リンクが混ざっています。"))
-        }
-        if bodyContainsInlineSourceMarker(body) {
-            issues.append(tr("总结正文仍混入来源括号或来源标记。", "Summary body still contains inline source markers.", "要約本文にまだ出典の括弧や出典の表記が混ざっています。"))
-        }
-        if webAnswerUsesLowRelevanceEvidence(body, toolResultDetail: toolResultDetail) {
-            issues.append(tr("总结正文使用了低相关搜索结果。", "Summary body uses low-relevance search results.", "要約本文で関連性の低い検索結果を使っています。"))
-        }
-
-        let hasUsableEvidence = webToolDetailHasUsableEvidence(toolResultDetail)
-        let insufficientAnswer = webAnswerLooksInsufficient(body)
-        if hasUsableEvidence && insufficientAnswer {
-            issues.append(tr("工具结果已有可用证据，但回答仍说证据不足。", "Tool result has usable evidence, but the answer still claims insufficient evidence.", "ツールの結果には利用できる根拠があるのに、回答ではまだ根拠が不十分だと述べています。"))
-        }
-
-        return PhoneGroundAnswerValidation(
-            issues: issues,
-            shouldTryAlternativeFetch: toolName == "web-fetch" && insufficientAnswer
+        let result = WebAnswerValidator.validateGroundedWebAnswer(
+            answer,
+            toolName: toolName,
+            toolResultDetail: toolResultDetail,
+            language: PromptLocale.current.language
         )
-    }
-
-    private func groundedAnswerLanguageMismatch(_ body: String) -> Bool {
-        let cleaned = body
-            .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"`[^`]+`"#, with: " ", options: .regularExpression)
-        let cjkCount = cleaned.unicodeScalars.filter { scalar in
-            (0x4E00...0x9FFF).contains(Int(scalar.value))
-        }.count
-        let kanaCount = cleaned.unicodeScalars.filter { scalar in
-            let v = Int(scalar.value)
-            return (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) || (0xFF66...0xFF9F).contains(v)
-        }.count
-
-        if LanguageService.shared.current.isChinese {
-            return cjkCount < 6
-        }
-
-        if LanguageService.shared.current.isJapanese {
-            return kanaCount < 2 || (kanaCount + cjkCount) < 6
-        }
-
-        let latinWords = regexMatchCount(pattern: #"\b[A-Za-z][A-Za-z'-]{2,}\b"#, in: cleaned)
-        let cjkLimit = max(12, cleaned.count / 20)
-        return latinWords < 5 || (cjkCount + kanaCount) > cjkLimit
-    }
-
-    private func isSummarySectionHeading(_ text: String) -> Bool {
-        // Normalize away markdown heading (#) and emphasis (*, _) wrappers so
-        // "总结", "## 总结", "**总结**", "__Summary__" all match — the model varies
-        // the heading style and any of these should count as the summary heading.
-        let normalized = text.lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
-        return normalized == "总结"
-            || normalized == "総結"
-            || normalized == "要約"
-            || normalized == "まとめ"
-            || normalized == "summary"
-            || normalized.hasPrefix("总结：")
-            || normalized.hasPrefix("総結：")
-            || normalized.hasPrefix("総結:")
-            || normalized.hasPrefix("要約：")
-            || normalized.hasPrefix("要約:")
-            || normalized.hasPrefix("まとめ：")
-            || normalized.hasPrefix("まとめ:")
-            || normalized.hasPrefix("summary:")
-    }
-
-    private func webAnswerLooksUnstructured(_ body: String) -> Bool {
-        var lines = body
-            .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if let first = lines.first, isSummarySectionHeading(first) {
-            lines.removeFirst()
-        }
-        guard lines.count == 1, let onlyLine = lines.first else {
-            return false
-        }
-        guard !onlyLine.hasPrefix("- "),
-              !onlyLine.hasPrefix("* "),
-              !onlyLine.hasPrefix("1."),
-              !onlyLine.contains("|") else {
-            return false
-        }
-        let sentenceCount = regexMatchCount(pattern: #"[。！？.!?]"#, in: onlyLine)
-        return onlyLine.count > 120 || sentenceCount >= 3
-    }
-
-    private func webAnswerUsesLowRelevanceEvidence(_ body: String, toolResultDetail: String) -> Bool {
-        let normalizedBody = normalizedEvidenceMatchText(body)
-        guard !normalizedBody.isEmpty,
-              let data = toolResultDetail.data(using: .utf8),
-              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let results = payload["results"] as? [[String: Any]] else {
-            return false
-        }
-
-        let recencyWindow = WebFreshness.window(named: payload["recency_window"] as? String)
-        for result in results where !isUsableSourceResult(result, window: recencyWindow) {
-            for fragment in lowRelevanceEvidenceFragments(result) {
-                if normalizedBody.contains(fragment) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private func lowRelevanceEvidenceFragments(_ result: [String: Any]) -> [String] {
-        var fragments: [String] = []
-
-        let fields = [
-            result["title"] as? String,
-            result["host"] as? String
-        ].compactMap { $0 }
-        for field in fields {
-            let normalized = normalizedEvidenceMatchText(field)
-            if normalized.count >= 4 {
-                fragments.append(normalized)
-            }
-        }
-
-        let snippet = (result["snippet"] as? String) ?? ""
-        let segments = snippet.components(separatedBy: CharacterSet(charactersIn: "。！？；;，,、\n\r\t -"))
-        for segment in segments {
-            let normalized = normalizedEvidenceMatchText(segment)
-            guard normalized.count >= 8 else { continue }
-            let maxLength = min(24, normalized.count)
-            let end = normalized.index(normalized.startIndex, offsetBy: maxLength)
-            fragments.append(String(normalized[..<end]))
-        }
-
-        return uniqueStringsPreservingOrder(fragments)
-    }
-
-    private func normalizedEvidenceMatchText(_ text: String) -> String {
-        text
-            .lowercased()
-            .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return PhoneGroundAnswerValidation(
+            issues: result.issues,
+            shouldTryAlternativeFetch: result.shouldTryAlternativeFetch
+        )
     }
 
     private func usesGroundedSourcesContract(_ toolName: String) -> Bool {
@@ -2525,89 +1979,9 @@ extension AgentEngine {
     }
 
     private func fetchedPageLooksRelevant(title: String, content: String, userQuestion: String) -> Bool {
-        let concepts = significantQuestionConcepts(userQuestion)
-        guard !concepts.isEmpty else { return true }
-
-        let haystack = content.lowercased()
-        var totalOccurrences = 0
-        let matchCount = concepts.reduce(into: 0) { count, alternatives in
-            var conceptOccurrences = 0
-            for term in alternatives {
-                let needle = term.lowercased()
-                conceptOccurrences += haystack.components(separatedBy: needle).count - 1
-            }
-            if conceptOccurrences > 0 {
-                count += 1
-                totalOccurrences += conceptOccurrences
-            }
-        }
-        let requiredMatches = concepts.count >= 2 ? 2 : 1
-        return matchCount >= requiredMatches && totalOccurrences >= requiredMatches + 1
-    }
-
-    private func significantQuestionConcepts(_ question: String) -> [[String]] {
-        var normalized = question.lowercased()
-        let stopPhrases = [
-            "帮我", "请问", "查一下", "搜一下", "搜索", "查询", "一下",
-            "今天", "今日", "现在", "当前", "最近", "最新", "多少", "如何", "怎么样", "怎样",
-            "的是", "的吗", "是吗", "是", "吗", "呢", "么",
-            "the", "and", "for", "with", "to", "from", "what", "whats", "what's", "today", "current", "latest",
-            "search", "look", "lookup", "find", "are", "is", "was", "were", "about", "please"
-        ]
-        for phrase in stopPhrases {
-            normalized = normalized.replacingOccurrences(of: phrase, with: " ")
-        }
-
-        var concepts: [[String]] = []
-
-        let cjkPattern = #"[\p{Han}]{2,}"#
-        if let regex = try? NSRegularExpression(pattern: cjkPattern) {
-            let nsRange = NSRange(normalized.startIndex..., in: normalized)
-            for match in regex.matches(in: normalized, range: nsRange) {
-                guard let range = Range(match.range, in: normalized) else { continue }
-                let chunk = String(normalized[range])
-                var alternatives = [chunk]
-                let chars = Array(chunk)
-                if chars.count > 2 {
-                    alternatives.append(String(chars.prefix(2)))
-                    alternatives.append(String(chars.suffix(2)))
-                    for index in 0..<(chars.count - 1) {
-                        alternatives.append(String(chars[index...(index + 1)]))
-                    }
-                }
-                concepts.append(uniqueTerms(alternatives))
-            }
-        }
-
-        let latinTokens = normalized
-            .split { !$0.isLetter && !$0.isNumber }
-            .map(String.init)
-            .filter { $0.count >= 2 }
-            .filter { !isAllHan($0) }
-        concepts.append(contentsOf: latinTokens.map { [$0] })
-
-        var seen = Set<String>()
-        return concepts.compactMap { alternatives in
-            let cleaned = uniqueTerms(alternatives).filter { $0.count >= 2 }
-            guard !cleaned.isEmpty else { return nil }
-            let key = cleaned.joined(separator: "|")
-            guard !seen.contains(key) else { return nil }
-            seen.insert(key)
-            return cleaned
-        }
-    }
-
-    private func uniqueTerms(_ terms: [String]) -> [String] {
-        var seen = Set<String>()
-        return terms.filter { term in
-            guard !seen.contains(term) else { return false }
-            seen.insert(term)
-            return true
-        }
-    }
-
-    private func isAllHan(_ text: String) -> Bool {
-        text.range(of: #"^[\p{Han}]+$"#, options: .regularExpression) != nil
+        _ = title
+        let concepts = WebQueryConcepts.significantConcepts(for: userQuestion)
+        return WebQueryConcepts.contentMatchesConcepts(content, concepts: concepts)
     }
 
     // MARK: - Tool 调用主循环
@@ -2776,13 +2150,14 @@ extension AgentEngine {
         // ── list_skills ──
         if call.name == "list_skills" {
             let query = (call.arguments["query"] as? String ?? "").lowercased()
-            let results = skillEntries.filter(\.isEnabled).filter { entry in
+            let results = skillRegistry.enabledDefinitions().filter { def in
                 guard !query.isEmpty else { return true }
-                return entry.id.lowercased().contains(query)
-                    || entry.name.lowercased().contains(query)
-                    || entry.description.lowercased().contains(query)
+                return def.id.lowercased().contains(query)
+                    || def.metadata.displayName.lowercased().contains(query)
+                    || def.metadata.name.lowercased().contains(query)
+                    || def.metadata.description.lowercased().contains(query)
             }
-            let listing = results.map { "\($0.id): \($0.description)" }.joined(separator: "\n")
+            let listing = results.map { "\($0.id): \($0.metadata.description)" }.joined(separator: "\n")
             let resultText = results.isEmpty
                 ? tr("没有找到匹配「\(query)」的能力。",
                      "No abilities found matching \"\(query)\".",
@@ -3069,8 +2444,7 @@ extension AgentEngine {
             return
         }
 
-        let enabledIds = Set(skillEntries.filter(\.isEnabled).map(\.id))
-        guard enabledIds.contains(ownerSkillId) else {
+        guard skillRegistry.isSkillEnabled(ownerSkillId) else {
             guard updateMessageStateIfCurrent(
                 at: cardIndex,
                 role: .system,

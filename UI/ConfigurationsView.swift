@@ -806,14 +806,12 @@ struct ConfigurationsView: View {
                             LanguageService.shared.selected = newValue
 
                             // 重活异步跑. Locale 切换的 runtime cascade:
-                            //   1. Registry bundle 层: reloadAll 重读 SKILL.en.md vs SKILL.md (磁盘 + YAML 解析, ~50-150ms)
-                            //   2. Engine cache 层: reloadSkills 把 registry 的新 metadata 同步进
-                            //      engine.skillEntries (UI chips 读的是这个数组)
-                            //   3. SYSPROMPT.md 物理文件: 跑 locale-mismatch 迁移 (~10-30ms 磁盘 IO)
-                            //   4. 本地 @State systemPrompt: TextEditor 绑的是这个, 必须手动重拉
-                            //   5. Live 语音模型: active ASR/TTS 依赖当前语言, 切语言后必须刷新状态
+                            //   1. Skill 统一重载与投影同步: reloadSkills 内部调用 skillRegistry.reloadAll()
+                            //      重读对应语言 SKILL.md 并单向刷新 engine.skillEntries 供 UI 展示
+                            //   2. SYSPROMPT.md 物理文件: 跑 locale-mismatch 迁移 (~10-30ms 磁盘 IO)
+                            //   3. 本地 @State systemPrompt: TextEditor 绑的是这个, 必须手动重拉
+                            //   4. Live 语音模型: active ASR/TTS 依赖当前语言, 切语言后必须刷新状态
                             Task { @MainActor in
-                                _ = engine.skillRegistry.reloadAll()
                                 engine.reloadSkills()
                                 engine.loadSystemPrompt()
                                 systemPrompt = engine.config.systemPrompt

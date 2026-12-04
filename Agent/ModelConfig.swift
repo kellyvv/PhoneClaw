@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - 模型/推理配置
 

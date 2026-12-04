@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - LiteRT Model Catalog
 //

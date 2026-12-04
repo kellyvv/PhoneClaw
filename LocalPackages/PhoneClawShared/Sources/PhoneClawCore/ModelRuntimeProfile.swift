@@ -73,7 +73,7 @@ public struct MultimodalTier: Sendable, Equatable {
 /// 290 → 3319 之间, footprint Δ 完全不相关)。"总序列预算"概念失去意义,
 /// 已删除。output 上限只受 textOutputBudget / thinkingOutputBudget 单一约束,
 /// 它们已经是 headroom 的函数, 内存吃紧时自动收紧, 无需再做 prepared 扣减。
-public struct ModelRuntimeProfile: Sendable {
+public struct ModelRuntimeProfile: Sendable, Equatable {
     /// 触发 thinking 模式的 marker (nil = 不支持 thinking)
     public let thinkingMarker: String?
 

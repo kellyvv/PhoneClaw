@@ -38,25 +38,26 @@ extension AgentEngine {
         compact: Bool = false
     ) -> String {
         let selectedIds = uniqueStringsPreservingOrder(skillIds)
-        let chosenEntries: [SkillEntry]
+        let enabledDefs = skillRegistry.enabledDefinitions()
+        let chosenDefinitions: [SkillDefinition]
         if selectedIds.isEmpty {
-            chosenEntries = skillEntries.filter(\.isEnabled)
+            chosenDefinitions = enabledDefs
         } else {
             let selectedSet = Set(selectedIds)
-            chosenEntries = skillEntries.filter { $0.isEnabled && selectedSet.contains($0.id) }
+            chosenDefinitions = enabledDefs.filter { selectedSet.contains($0.id) }
         }
 
-        return chosenEntries.map { entry in
+        return chosenDefinitions.map { def in
             if compact {
-                let tools = registeredTools(for: entry.id).map(\.name).joined(separator: "、")
-                return "- \(entry.id): \(tools)"
+                let tools = registeredTools(for: def.id).map(\.name).joined(separator: "、")
+                return "- \(def.id): \(tools)"
             } else {
-                let tools = registeredTools(for: entry.id).map {
+                let tools = registeredTools(for: def.id).map {
                     "\($0.name): \($0.description)"
                 }.joined(separator: tr("；", "; ", "；"))
                 let toolsLabel = tr("可用工具", "Available tools", "利用可能なツール")
                 return """
-                - \(entry.id)(\(entry.name)): \(entry.description)
+                - \(def.id)(\(def.metadata.displayName)): \(def.metadata.description)
                   \(toolsLabel): \(tools)
                 """
             }
@@ -65,8 +66,7 @@ extension AgentEngine {
 
     func recentPlannerContextSummary(limit: Int = 2) -> String {
         let toolNames = Set(
-            skillEntries
-                .filter(\.isEnabled)
+            skillRegistry.enabledDefinitions()
                 .flatMap { registeredTools(for: $0.id).map(\.name) }
         )
         guard !toolNames.isEmpty else { return "" }
@@ -153,7 +153,7 @@ extension AgentEngine {
             selection.requiredSkills.compactMap { canonicalSkillSelectionEntry($0) }
         )
 
-        let enabledSkillSet = Set(skillEntries.filter(\.isEnabled).map(\.id))
+        let enabledSkillSet = Set(skillRegistry.enabledDefinitions().map(\.id))
         let candidateSet = candidateSkillIds.isEmpty ? enabledSkillSet : Set(candidateSkillIds)
         let validSkills = normalizedSkills.filter {
             enabledSkillSet.contains($0) && (candidateSet.contains($0) || candidateSkillIds.isEmpty)
@@ -188,7 +188,7 @@ extension AgentEngine {
             return nil
         }
 
-        let enabledSkillSet = Set(skillEntries.filter(\.isEnabled).map(\.id))
+        let enabledSkillSet = Set(skillRegistry.enabledDefinitions().map(\.id))
         let candidateSet = candidateSkillIds.isEmpty ? enabledSkillSet : Set(candidateSkillIds)
         var seenStepIds: Set<String> = []
         var previousStepIds: Set<String> = []
@@ -334,7 +334,7 @@ extension AgentEngine {
         // 拿全 enabled skill set 决策. matched 仅作 candidates 优先 hint.
         // 代价: 多一次短 LLM call (~1s on E4B). 收益: 矫正 Router 漏匹配.
         // Selection LLM 总跑, 用全 enabled skill set 作为可选范围.
-        let selectionCandidateSkillIds = skillEntries.filter(\.isEnabled).map(\.id)
+        let selectionCandidateSkillIds = skillRegistry.enabledDefinitions().map(\.id)
         let selectionSkillsSummary = buildAvailableSkillsSummary(skillIds: selectionCandidateSkillIds)
         let selectedSkillIds: [String]
         guard !selectionSkillsSummary.isEmpty else {

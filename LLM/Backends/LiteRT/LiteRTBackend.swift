@@ -88,6 +88,8 @@ final class LiteRTBackend: InferenceService {
     /// session 是否已有 context (已发过至少一次 input)
     /// 用于判断 delta vs 全量: session 有 context → 发 delta, 否则全量.
     private(set) var sessionHasContext = false
+    /// LiteRT 单会话下，探针会占用并破坏主对话 KV，结束时须重置。
+    var probeSharesPrimaryKVSession: Bool { true }
     /// 上一轮 model 输出 (用于拼 delta)。空 = 首轮。
     private(set) var lastModelOutput: String = ""
     /// Live 模式是否正在使用 persistent multimodal conversation。

@@ -316,7 +316,11 @@ extension AgentEngine {
         inference.samplingTopP = snapshot.topP
         inference.samplingTemperature = snapshot.temperature
         inference.maxOutputTokens = snapshot.maxOutputTokens
-        await inference.resetKVSession()
+        if GuardedSkillRouter.shouldResetKVAfterIsolatedProbe(
+            probeSharesPrimaryKVSession: inference.probeSharesPrimaryKVSession
+        ) {
+            await inference.resetKVSession()
+        }
 
         return raw
     }

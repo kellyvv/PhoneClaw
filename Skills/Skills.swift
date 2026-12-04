@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - Skill 数据模型
 //
@@ -9,7 +10,7 @@ import Foundation
 //
 // 以下仅为给 UI 和 PromptBuilder 使用的精简数据结构。
 
-// MARK: - Skill 条目（给 UI 管理用）
+// MARK: - Skill 条目（仅供 SwiftUI 列表绑定的单向投影）
 
 struct ToolInfo: Equatable {
     let name: String
@@ -76,4 +77,25 @@ struct SkillInfo {
     var samplePrompt: String = ""
     var chipPrompt: String? = nil
     var chipLabel: String? = nil
+}
+
+extension SkillInfo {
+    init(from def: SkillDefinition) {
+        let trimmedChipPrompt = def.metadata.chipPrompt?.isEmpty == true ? nil : def.metadata.chipPrompt
+        let trimmedChipLabel = def.metadata.chipLabel?.isEmpty == true ? nil : def.metadata.chipLabel
+        self.init(
+            name: def.id,
+            description: def.metadata.description,
+            displayName: def.metadata.displayName,
+            icon: def.metadata.icon,
+            type: def.metadata.type,
+            activationMode: def.metadata.activationMode,
+            history: def.metadata.history,
+            sideEffects: def.metadata.sideEffects,
+            requiresTimeAnchor: def.metadata.requiresTimeAnchor,
+            samplePrompt: def.metadata.examples.first?.query ?? "",
+            chipPrompt: trimmedChipPrompt,
+            chipLabel: trimmedChipLabel
+        )
+    }
 }

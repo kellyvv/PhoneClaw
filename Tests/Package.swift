@@ -15,7 +15,17 @@ let package = Package(
                 .product(name: "PhoneClawRemoteProtocol", package: "PhoneClawShared"),
                 .product(name: "PhoneClawActivityContract", package: "PhoneClawShared"),
             ],
-            path: "Tests/PhoneClawCoreTests",
+            path: ".",
+            exclude: [
+                "AudioTest",
+                "fixtures/gemma4_canonical",
+            ],
+            sources: [
+                "Tests/PhoneClawCoreTests",
+            ],
+            resources: [
+                .copy("fixtures/golden_prompts.json"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

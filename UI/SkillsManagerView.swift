@@ -162,7 +162,7 @@ struct SkillsManagerView: View {
                         },
                         onSave: { content in
                             try engine.skillRegistry.saveSkill(skillId: engine.skillEntries[i].id, content: content)
-                            engine.reloadSkills()
+                            engine.loadSkillEntries()
                         }
                     )
 

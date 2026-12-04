@@ -1,130 +1,15 @@
 import Foundation
 import PhoneClawCore
 
-enum DialogueAct: String {
-    case newTask = "new_task"
-    case continueTask = "continue_task"
-    case correctParameters = "correct_parameters"
-    case refreshResult = "refresh_result"
-    case verifyLastResult = "verify_last_result"
-    case explainLastResult = "explain_last_result"
-    case clarifyLastResult = "clarify_last_result"
-    case elaborateLastResult = "elaborate_last_result"
-    case transformLastResult = "transform_last_result"
-    case cancelOrReject = "cancel_or_reject"
-    case chitchat = "chitchat"
-
-    var allowsToolExecution: Bool {
-        switch self {
-        case .newTask, .continueTask, .correctParameters, .refreshResult:
-            return true
-        case .verifyLastResult, .explainLastResult, .clarifyLastResult, .elaborateLastResult, .transformLastResult, .cancelOrReject, .chitchat:
-            return false
-        }
-    }
-}
-
-struct DialogueActDecision {
-    let act: DialogueAct
-    let shouldExecuteTool: Bool
-    let targetPreviousResult: Bool
-    let confidence: Double?
-
-    var blocksToolExecution: Bool {
-        if !act.allowsToolExecution { return true }
-        return !shouldExecuteTool && targetPreviousResult
-    }
-}
-
-enum RecentContextArtifactKind: String {
-    case assistantAnswer = "assistant_answer"
-    case toolResult = "tool_result"
-    case imageAnswer = "image_answer"
-    case generatedContent = "generated_content"
-
+extension RecentContextArtifactKind {
     var displayLabel: String {
-        switch self {
-        case .assistantAnswer:
-            return tr("上一轮回答", "previous answer", "前回の回答")
-        case .toolResult:
-            return tr("上一轮工具结果", "previous tool result", "前回のツール結果")
-        case .imageAnswer:
-            return tr("上一轮图片回答", "previous image answer", "前回の画像回答")
-        case .generatedContent:
-            return tr("上一轮生成内容", "previous generated content", "前回の生成内容")
-        }
+        localizedDisplayLabel(for: PromptLocale.current.language)
     }
 }
 
-struct RecentContextArtifact {
-    let id: UUID
-    let kind: RecentContextArtifactKind
-    let sourceMessageID: UUID
-    let skillId: String?
-    let skillDisplayName: String?
-    let toolName: String?
-    let visibleAnswer: String?
-    let summary: String
-    let detail: String
-    let supportsRefresh: Bool
-    let createdAt: Date
-
-    init(
-        id: UUID,
-        kind: RecentContextArtifactKind,
-        skillId: String?,
-        skillDisplayName: String?,
-        toolName: String?,
-        visibleAnswer: String?,
-        summary: String,
-        detail: String,
-        supportsRefresh: Bool,
-        sourceMessageID: UUID? = nil,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.kind = kind
-        self.sourceMessageID = sourceMessageID ?? id
-        self.skillId = skillId
-        self.skillDisplayName = skillDisplayName
-        self.toolName = toolName
-        self.visibleAnswer = visibleAnswer
-        self.summary = summary
-        self.detail = detail
-        self.supportsRefresh = supportsRefresh
-        self.createdAt = createdAt
-    }
-
+extension RecentContextArtifact {
     var sourceName: String {
-        if let skillDisplayName, !skillDisplayName.isEmpty {
-            return skillDisplayName
-        }
-        if let toolName, !toolName.isEmpty {
-            return toolName
-        }
-        return kind.displayLabel
-    }
-
-    var classifierSummary: String {
-        let normalizedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !normalizedSummary.isEmpty {
-            return normalizedSummary
-        }
-        return promptSummary
-    }
-
-    var promptSummary: String {
-        let normalizedAnswer = visibleAnswer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !normalizedAnswer.isEmpty {
-            return normalizedAnswer
-        }
-
-        let normalizedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !normalizedSummary.isEmpty {
-            return normalizedSummary
-        }
-
-        return detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        resolvedSourceName(language: PromptLocale.current.language)
     }
 }
 
@@ -184,16 +69,16 @@ extension AgentEngine {
         guard !normalizedQuestion.isEmpty else { return [] }
 
         var matched: [String] = []
-        for entry in skillEntries where entry.isEnabled {
-            let skillId = entry.id
+        for definition in skillRegistry.enabledDefinitions() {
+            let skillId = definition.id
             let lowercasedNames = [
                 skillId.lowercased(),
-                entry.name.lowercased()
+                definition.metadata.displayName.lowercased(),
+                definition.metadata.name.lowercased()
             ]
 
             var isMatch = lowercasedNames.contains { containsAsWord($0, in: normalizedQuestion) }
-            if !isMatch,
-               let definition = skillRegistry.getDefinition(skillId) {
+            if !isMatch {
                 isMatch = definition.metadata.triggers.contains { trigger in
                     let normalizedTrigger = trigger.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
                     return !normalizedTrigger.isEmpty && containsAsWord(normalizedTrigger, in: normalizedQuestion)
@@ -261,13 +146,13 @@ extension AgentEngine {
             // name 可能是 skill id (如 "calendar") 或 tool name (如 "calendar-create-event")。
             let asSkillId = skillRegistry.canonicalSkillId(for: name)
             if let def = skillRegistry.getDefinition(asSkillId),
-               def.isEnabled,
+               skillRegistry.isSkillEnabled(asSkillId),
                def.metadata.history.keepActiveSkill {
                 return asSkillId
             }
             if let skillId = skillRegistry.findSkillId(forTool: name),
                let def = skillRegistry.getDefinition(skillId),
-               def.isEnabled,
+               skillRegistry.isSkillEnabled(skillId),
                def.metadata.history.keepActiveSkill {
                 return skillId
             }
@@ -299,13 +184,14 @@ extension AgentEngine {
         }
 
         let canonicalSkillId = skillRegistry.canonicalSkillId(for: rawName)
-        if let definition = skillRegistry.getDefinition(canonicalSkillId), definition.isEnabled {
+        if let definition = skillRegistry.getDefinition(canonicalSkillId),
+           skillRegistry.isSkillEnabled(canonicalSkillId) {
             return (canonicalSkillId, definition.metadata.displayName, nil, true)
         }
 
         if let skillId = skillRegistry.findSkillId(forTool: rawName),
            let definition = skillRegistry.getDefinition(skillId),
-           definition.isEnabled {
+           skillRegistry.isSkillEnabled(skillId) {
             return (skillId, definition.metadata.displayName, rawName, true)
         }
 
@@ -563,42 +449,8 @@ extension AgentEngine {
 
     private func parseDialogueActDecision(_ rawValue: String) -> DialogueActDecision? {
         let cleaned = cleanOutput(rawValue)
-        guard let object = parseJSONObject(rawValue) ?? parseJSONObject(cleaned) else {
-            return nil
-        }
-
-        let rawAct = ((object["act"] as? String) ?? (object["dialogue_act"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-        guard let act = DialogueAct(rawValue: rawAct) else {
-            return nil
-        }
-
-        let target = ((object["target"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-        let targetPrevious = target == "previous_result"
-            || target == "previous"
-            || target == "last_result"
-            || target == "last"
-        let shouldExecute = (object["should_execute_tool"] as? Bool) ?? act.allowsToolExecution
-        let confidence: Double?
-        if let value = object["confidence"] as? Double {
-            confidence = value
-        } else if let value = object["confidence"] as? NSNumber {
-            confidence = value.doubleValue
-        } else {
-            confidence = nil
-        }
-
-        return DialogueActDecision(
-            act: act,
-            shouldExecuteTool: shouldExecute,
-            targetPreviousResult: targetPrevious,
-            confidence: confidence
-        )
+        return DialogueActDecision.parse(fromJSONString: rawValue)
+            ?? DialogueActDecision.parse(fromJSONString: cleaned)
     }
 
     func answerFromPriorContextArtifact(
@@ -682,7 +534,7 @@ extension AgentEngine {
         guard !trimmed.isEmpty else { return nil }
 
         let directSkillId = skillRegistry.canonicalSkillId(for: trimmed)
-        if skillEntries.contains(where: { $0.isEnabled && $0.id == directSkillId }) {
+        if skillRegistry.isSkillEnabled(directSkillId) {
             return directSkillId
         }
 
@@ -693,10 +545,10 @@ extension AgentEngine {
             arguments: [:]
         )
 
-        for entry in skillEntries where entry.isEnabled {
-            let toolNames = Set(registeredTools(for: entry.id).map(\.name))
+        for def in skillRegistry.enabledDefinitions() {
+            let toolNames = Set(registeredTools(for: def.id).map(\.name))
             if toolNames.contains(normalizedToolName) {
-                return entry.id
+                return def.id
             }
         }
 
@@ -754,25 +606,16 @@ extension AgentEngine {
     }
 
     private func shouldAttemptIOS27FoundationSkillRoute(for userQuestion: String) -> Bool {
-        let normalized = userQuestion
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
-
-        return containsRegistryRouteSignal(normalized)
+        GuardedSkillRouter.shouldAttemptFoundationSkillRoute(
+            for: userQuestion,
+            hasEnabledCandidates: !enabledRouteSkillIDs().isEmpty,
+            isSystemModelAvailable: IOS27FoundationSkillRouter.isSystemModelAvailable
+        )
     }
 
     private func ios27FoundationSkillCandidates() -> [IOS27FoundationSkillCandidate] {
-        let enabled = enabledRouteSkillIDs()
-        return skillEntries.compactMap { entry in
-            guard entry.isEnabled,
-                  enabled.contains(entry.id),
-                  let definition = skillRegistry.getDefinition(entry.id),
-                  definition.isEnabled else {
-                return nil
-            }
-
-            let tools = registeredTools(for: entry.id).map { tool in
+        return skillRegistry.enabledDefinitions().map { definition in
+            let tools = registeredTools(for: definition.id).map { tool in
                 IOS27FoundationSkillToolCandidate(
                     name: tool.name,
                     description: tool.description,
@@ -782,45 +625,15 @@ extension AgentEngine {
             }
 
             return IOS27FoundationSkillCandidate(
-                id: entry.id,
-                displayName: entry.name,
-                description: entry.description,
-                type: entry.type.rawValue,
+                id: definition.id,
+                displayName: definition.metadata.displayName,
+                description: definition.metadata.description,
+                type: definition.metadata.type.rawValue,
                 triggers: definition.metadata.triggers,
                 exampleQueries: definition.metadata.examples.map(\.query),
                 tools: tools
             )
         }
-    }
-
-    private func containsRegistryRouteSignal(_ normalizedText: String) -> Bool {
-        for entry in skillEntries where entry.isEnabled {
-            guard let definition = skillRegistry.getDefinition(entry.id),
-                  definition.isEnabled else {
-                continue
-            }
-
-            let routeSignals = [
-                entry.id,
-                entry.name,
-                entry.description,
-                definition.metadata.name,
-                definition.metadata.localizedNameZh ?? ""
-            ]
-                + definition.metadata.triggers
-                + definition.metadata.examples.map(\.query)
-                + registeredTools(for: entry.id).map(\.name)
-
-            if routeSignals.contains(where: { signal in
-                let normalizedSignal = signal
-                    .lowercased()
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return !normalizedSignal.isEmpty && containsAsWord(normalizedSignal, in: normalizedText)
-            }) {
-                return true
-            }
-        }
-        return false
     }
 
     private func logIOS27FoundationRouteDiagnostics(_ result: IOS27FoundationSkillRouteResult) {
@@ -865,16 +678,7 @@ extension AgentEngine {
     }
 
     private func enabledRouteSkillIDs() -> Set<String> {
-        Set(
-            skillEntries.compactMap { entry -> String? in
-                guard entry.isEnabled,
-                      let definition = skillRegistry.getDefinition(entry.id),
-                      definition.isEnabled else {
-                    return nil
-                }
-                return entry.id
-            }
-        )
+        Set(skillRegistry.enabledDefinitions().map(\.id))
     }
 
     // MARK: - 模型意图路由
@@ -911,23 +715,20 @@ extension AgentEngine {
     }
 
     private func skillIntentRoutingCandidates() -> (summary: String, ids: Set<String>) {
-        let entries = skillEntries.filter { entry in
-            entry.isEnabled
-        }
-        let lines = entries.map { entry in
-            let normalizedDescription = entry.description
+        let definitions = skillRegistry.enabledDefinitions()
+        let lines = definitions.map { definition in
+            let normalizedDescription = definition.metadata.description
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let type = entry.type.rawValue
-            let definition = skillRegistry.getDefinition(entry.id)
-            let triggers = definition?.metadata.triggers
+            let type = definition.metadata.type.rawValue
+            let triggers = definition.metadata.triggers
                 .prefix(8)
-                .joined(separator: ", ") ?? ""
-            let examples = definition?.metadata.examples
+                .joined(separator: ", ")
+            let examples = definition.metadata.examples
                 .map(\.query)
                 .prefix(3)
-                .joined(separator: " | ") ?? ""
-            let tools = registeredTools(for: entry.id)
+                .joined(separator: " | ")
+            let tools = registeredTools(for: definition.id)
                 .map(\.name)
                 .prefix(6)
                 .joined(separator: ", ")
@@ -939,9 +740,9 @@ extension AgentEngine {
             ]
                 .compactMap { $0 }
                 .joined(separator: "; ")
-            return "- \(entry.id) [\(type)]: \(signals)"
+            return "- \(definition.id) [\(type)]: \(signals)"
         }
-        return (lines.joined(separator: "\n"), Set(entries.map(\.id)))
+        return (lines.joined(separator: "\n"), Set(definitions.map(\.id)))
     }
 
     private func parseNetworkIntentRoute(_ rawValue: String, candidateIds: Set<String>) -> String? {
