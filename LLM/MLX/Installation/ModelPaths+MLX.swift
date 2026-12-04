@@ -1,11 +1,11 @@
 import Foundation
 
-// MARK: - ModelPaths
+// MARK: - ModelPaths (MLX)
 //
 // 静态路径解析: bundle 路径优先, 否则落到 Documents/models/<directoryName>。
 // 从 MLXLocalLLMService.swift L278-332 原样迁移。
 
-enum ModelPaths {
+extension ModelPaths {
 
     static func resolve(for model: BundledModelOption) -> URL {
         let raw: URL = bundled(for: model) ?? downloaded(for: model)
@@ -14,14 +14,6 @@ enum ModelPaths {
         // (实测: MLX safetensors 加载在 symlink path 下 vision_tower
         //  keyNotFound, 真路径 OK).
         return raw.resolvingSymlinksInPath()
-    }
-
-    static func documentsRoot() -> URL {
-        let documentsPath = FileManager.default.urls(
-            for: .documentDirectory,
-            in: .userDomainMask
-        ).first!
-        return documentsPath.appendingPathComponent("models", isDirectory: true)
     }
 
     static func downloaded(for model: BundledModelOption) -> URL {

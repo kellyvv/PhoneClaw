@@ -169,7 +169,7 @@ final class RuntimeSessionTransitionTests: XCTestCase {
     // MARK: - Runtime memory admission
 
     func testRuntimeMemoryAdmissionPolicyCoversLowRAME4BMultimodalAndLive() throws {
-        let memoryStats = try source("LLM/MLX/Core/MemoryStats.swift")
+        let memoryStats = try source("LLM/Core/MemoryStats.swift")
 
         XCTAssertTrue(memoryStats.contains("static let lowRAMDevicePhysicalMB = 6_500"))
         XCTAssertTrue(memoryStats.contains("case loadText"))

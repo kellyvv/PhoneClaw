@@ -83,7 +83,7 @@
 		AA1000000000000000000022 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000008 /* FluidAudio */; };
 		AA1000000000000000000030 /* PhoneClawEngine in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000010 /* PhoneClawEngine */; };
 		AA1000000000000000000031 /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = AA5000000000000000000011 /* WhisperKit */; };
-		AA1000000000000000000100 /* BundledModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000100 /* BundledModel.swift */; };
+		AA1000000000000000000100 /* ModelRuntimeProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000100 /* ModelRuntimeProfile.swift */; };
 		AA1000000000000000000101 /* RuntimeBudgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000101 /* RuntimeBudgets.swift */; };
 		AA1000000000000000000103 /* ModelInstallState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000103 /* ModelInstallState.swift */; };
 		AA1000000000000000000104 /* ModelPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000104 /* ModelPaths.swift */; };
@@ -95,6 +95,8 @@
 		AA1000000000000000000111 /* LiveDownloadPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000111 /* LiveDownloadPlanner.swift */; };
 		AA1000000000000000000112 /* LiveModelStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000112 /* LiveModelStore.swift */; };
 		AA1000000000000000000113 /* LiveModelInstallFinalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */; };
+		AA1000000000000000000114 /* MLXErrors.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000114 /* MLXErrors.swift */; };
+		AA1000000000000000000115 /* ModelPaths+MLX.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000115 /* ModelPaths+MLX.swift */; };
 		AA1000000000000000000202 /* MLXLocalLLMService+KVReuse.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000202 /* MLXLocalLLMService+KVReuse.swift */; };
 		AB877F6AD9467C63509E499F /* ResponseUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4628E2A5FD49247E1D6BE283 /* ResponseUI.swift */; };
 		B1A2C3D4E5F607182930B100 /* Library in Resources */ = {isa = PBXBuildFile; fileRef = B1A2C3D4E5F607182930B101 /* Library */; };
@@ -266,7 +268,7 @@
 		AA2000000000000000000024 /* onnxruntime.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = onnxruntime.xcframework; path = Frameworks/onnxruntime.xcframework; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000025 /* sherpa-onnx.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = "sherpa-onnx.xcframework"; path = "Frameworks/sherpa-onnx.xcframework"; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000026 /* piper_plus.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = piper_plus.xcframework; path = Frameworks/piper_plus.xcframework; sourceTree = SOURCE_ROOT; };
-		AA2000000000000000000100 /* BundledModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledModel.swift; sourceTree = "<group>"; };
+		AA2000000000000000000100 /* ModelRuntimeProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelRuntimeProfile.swift; sourceTree = "<group>"; };
 		AA2000000000000000000101 /* RuntimeBudgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeBudgets.swift; sourceTree = "<group>"; };
 		AA2000000000000000000103 /* ModelInstallState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelInstallState.swift; sourceTree = "<group>"; };
 		AA2000000000000000000104 /* ModelPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelPaths.swift; sourceTree = "<group>"; };
@@ -278,6 +280,8 @@
 		AA2000000000000000000111 /* LiveDownloadPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveDownloadPlanner.swift; sourceTree = "<group>"; };
 		AA2000000000000000000112 /* LiveModelStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelStore.swift; sourceTree = "<group>"; };
 		AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveModelInstallFinalizer.swift; sourceTree = "<group>"; };
+		AA2000000000000000000114 /* MLXErrors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXErrors.swift; sourceTree = "<group>"; };
+		AA2000000000000000000115 /* ModelPaths+MLX.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ModelPaths+MLX.swift"; sourceTree = "<group>"; };
 		AA2000000000000000000202 /* MLXLocalLLMService+KVReuse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MLXLocalLLMService+KVReuse.swift"; sourceTree = "<group>"; };
 		B1A2C3D4E5F607182930B101 /* Library */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Library; sourceTree = "<group>"; };
 		B1A2C3D4E5F607182930C001 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -491,9 +495,8 @@
 		AA3000000000000000000010 /* Core */ = {
 			isa = PBXGroup;
 			children = (
-				AA2000000000000000000100 /* BundledModel.swift */,
+				AA2000000000000000000114 /* MLXErrors.swift */,
 				AA2000000000000000000101 /* RuntimeBudgets.swift */,
-				AA2000000000000000000105 /* MemoryStats.swift */,
 				AA2000000000000000000108 /* GPULifecycle.swift */,
 				AA2000000000000000000009 /* MLXTokenizersLoader.swift */,
 			);
@@ -503,14 +506,9 @@
 		AA3000000000000000000011 /* Installation */ = {
 			isa = PBXGroup;
 			children = (
-				AA2000000000000000000104 /* ModelPaths.swift */,
-				AA2000000000000000000103 /* ModelInstallState.swift */,
+				AA2000000000000000000115 /* ModelPaths+MLX.swift */,
 				AA2000000000000000000107 /* ModelInstaller.swift */,
 				AA2000000000000000000106 /* ModelDownloader.swift */,
-				AA2000000000000000000109 /* LiveModelDefinition.swift */,
-				AA2000000000000000000111 /* LiveDownloadPlanner.swift */,
-				AA2000000000000000000112 /* LiveModelStore.swift */,
-				AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */,
 			);
 			path = Installation;
 			sourceTree = "<group>";
@@ -563,6 +561,9 @@
 				BB1000000000000000000003 /* ModelCatalogProtocol.swift */,
 				BB1000000000000000000004 /* ModelInstallerProtocol.swift */,
 				BB1000000000000000000005 /* RuntimePolicy.swift */,
+				AA2000000000000000000100 /* ModelRuntimeProfile.swift */,
+				AA2000000000000000000105 /* MemoryStats.swift */,
+				AA2000000000000000000103 /* ModelInstallState.swift */,
 				BB1000000000000000000103 /* LiteRTBootstrap.swift */,
 				BB1000000000000000000104 /* RuntimeSessionState.swift */,
 				BB1000000000000000000106 /* GenerationTransaction.swift */,
@@ -605,10 +606,23 @@
 			isa = PBXGroup;
 			children = (
 				D0C100000000000000000001 /* Download */,
+				BB3000000000000000000006 /* Live */,
+				AA2000000000000000000104 /* ModelPaths.swift */,
 				BB1000000000000000000009 /* LiteRTModelStore.swift */,
 				BB1000000000000000000A99 /* ZipExtractor.swift */,
 			);
 			path = Installation;
+			sourceTree = "<group>";
+		};
+		BB3000000000000000000006 /* Live */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000000000000000000109 /* LiveModelDefinition.swift */,
+				AA2000000000000000000111 /* LiveDownloadPlanner.swift */,
+				AA2000000000000000000112 /* LiveModelStore.swift */,
+				AA2000000000000000000113 /* LiveModelInstallFinalizer.swift */,
+			);
+			path = Live;
 			sourceTree = "<group>";
 		};
 		BB3000000000000000000005 /* LiteRT */ = {
@@ -1040,7 +1054,7 @@
 				CE2D5BD7F3C310C8CE319A6D /* LiveModeUI.swift in Sources */,
 				A31476FC2F85741500318978 /* ToolCallParser.swift in Sources */,
 				AA1000000000000000000005 /* Gemma4Model.swift in Sources */,
-				AA1000000000000000000100 /* BundledModel.swift in Sources */,
+				AA1000000000000000000100 /* ModelRuntimeProfile.swift in Sources */,
 				AA1000000000000000000101 /* RuntimeBudgets.swift in Sources */,
 				AA1000000000000000000103 /* ModelInstallState.swift in Sources */,
 				AA1000000000000000000104 /* ModelPaths.swift in Sources */,
@@ -1052,6 +1066,8 @@
 				AA1000000000000000000111 /* LiveDownloadPlanner.swift in Sources */,
 				AA1000000000000000000112 /* LiveModelStore.swift in Sources */,
 				AA1000000000000000000113 /* LiveModelInstallFinalizer.swift in Sources */,
+				AA1000000000000000000114 /* MLXErrors.swift in Sources */,
+				AA1000000000000000000115 /* ModelPaths+MLX.swift in Sources */,
 				AA1000000000000000000006 /* Gemma4Registration.swift in Sources */,
 				AA1000000000000000000018 /* Gemma4VisionModel.swift in Sources */,
 				AA1000000000000000000019 /* Gemma4Processor.swift in Sources */,

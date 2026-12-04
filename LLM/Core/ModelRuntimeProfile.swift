@@ -153,7 +153,7 @@ public struct ModelRuntimeProfile: Sendable {
     }
 }
 
-// MARK: - Gemma 4 Profiles
+// MARK: - Model Runtime Profiles
 //
 // 公式系数标定原则 (基于 2026-04-08 实测日志):
 //   - E4B baseline footprint = 4550 MB, 生成时峰值 +400 MB transient
@@ -162,7 +162,7 @@ public struct ModelRuntimeProfile: Sendable {
 //   - tokensPerMB 约为 1.0-1.8: 1 MB usable headroom 大概折 1-2 个 token 的 KV cache
 //   - sequence > output: 序列预算包含 prompt + output, 系数比 output 更高
 
-public enum MLXModelProfiles {
+public enum ModelRuntimeProfiles {
 
     // MARK: Gemma 4 E2B — 轻量, 26 layers (KV cache 较小)
 
@@ -293,3 +293,5 @@ public enum MLXModelProfiles {
         }
     }
 }
+
+public typealias MLXModelProfiles = ModelRuntimeProfiles
