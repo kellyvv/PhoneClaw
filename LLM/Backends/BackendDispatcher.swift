@@ -87,10 +87,14 @@ final class BackendDispatcher: InferenceService {
             )
         }
         try await switchActive(forModelID: modelID)
-        if active === liteRT, descriptor != nil {
+        let targetBackend = active
+        if targetBackend === liteRT, descriptor != nil {
             try await liteRT.load(modelID: modelID, mode: .textOnly, skipMemoryPreflight: true)
         } else {
-            try await active.load(modelID: modelID)
+            try await targetBackend.load(modelID: modelID)
+        }
+        guard active === targetBackend, targetBackend.isLoaded else {
+            return
         }
         let resolvedDescriptor = descriptor ?? modelLookup(modelID)
         activeModel = resolvedDescriptor
@@ -295,8 +299,8 @@ final class BackendDispatcher: InferenceService {
             return
         }
 
-        // 切换到不同后端 — 先把旧的异步卸载完毕, 防止两个 backend 同时持模型内存。
-        if active.isLoaded {
+        // 切换到不同后端 — 先把旧后端（含已加载或在途加载）异步卸载排空完毕，防止两个 backend 同时持有或并发加载模型内存。
+        if active.isLoaded || active.isLoading {
             await active.unloadAsync()
             syncCatalogUnloaded()
         }

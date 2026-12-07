@@ -414,12 +414,31 @@ extension AgentEngine {
             turnContext: turnContext
         )
         guard !Task.isCancelled else {
+            if sessionStore.currentSessionID == fallbackSessionID {
+                settleAbortedHeadlessTurnIfNeeded(
+                    for: turnContext,
+                    targetMessageIndex: msgIndex,
+                    draftFallback: fallbackText
+                )
+            }
             abandonTurnIfOwner(turnContext, reason: "preloaded_fallback_task_cancelled")
             return
         }
         guard sessionStore.currentSessionID == fallbackSessionID else {
             log("[Agent] preloaded skill fallback abandoned after session change")
             abandonTurnIfOwner(turnContext, reason: "preloaded_fallback_session_changed")
+            return
+        }
+        guard isActiveTurnContinuationValid(turnContext, expectedSessionID: fallbackSessionID) else {
+            log("[Agent] preloaded skill fallback abandoned after turn transaction ended or superseded")
+            let isCancelledTurn = coordinator.currentTransaction?.state == .cancelling
+                || coordinator.currentTransaction?.terminationReason == .userCancelled
+            settleAbortedHeadlessTurnIfNeeded(
+                for: turnContext,
+                targetMessageIndex: msgIndex,
+                draftFallback: isCancelledTurn ? fallbackText : nil
+            )
+            abandonTurnIfOwner(turnContext, reason: "preloaded_fallback_turn_inactive")
             return
         }
 

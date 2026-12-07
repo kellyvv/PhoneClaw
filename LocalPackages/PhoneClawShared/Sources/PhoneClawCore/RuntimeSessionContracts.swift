@@ -563,8 +563,7 @@ public final class GenerationRecoveryCoordinator {
     }
 
     /// 校验异步加载或后端切换完成时本轮操作是否仍持有当前生命周期代际归属。
-    /// 若已被并发 `unload()` 或新代际 `load` / `switchBackend` 取代，底层引擎所有权已移交新代际，
-    /// 旧代际必须立即中止退出而严禁调用 `backend.unloadAsync()` 误卸新代际实例。
+    /// 若已被并发 `unload()` 或新代际 `load` / `switchBackend` 取代，旧代际必须丧失归属。
     public func ownsCompletedLoad(operationGeneration: UInt64, expectedModelID: String) -> Bool {
         guard lifecycleGeneration == operationGeneration,
               case .loading(let loadingModelID, _) = sessionState,
@@ -572,6 +571,13 @@ public final class GenerationRecoveryCoordinator {
             return false
         }
         return true
+    }
+
+    /// 判断已被取代的迟到加载完成时是否应当执行孤儿引擎回收：
+    /// - 当存在新代际接管（`.loading` / `.ready` / `.generating` / `.switching` / `.unloading`）时返回 `false`，严禁误卸新代际模型；
+    /// - 仅当协调器因并发 `unload()` 已静止在 `.idle`（无任何新代际接管）时返回 `true`，供上层按需回收未自清后端残留的孤儿实例。
+    public func shouldTeardownOrphanedLoad(operationGeneration: UInt64) -> Bool {
+        lifecycleGeneration != operationGeneration && sessionState == .idle
     }
 
     /// 校验多步工具链、技能规划器或历史产物跟进会话在无界面推理返回后是否仍处于未终结的活跃事务内。

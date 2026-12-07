@@ -633,6 +633,10 @@ final class RuntimeSessionTransitionTests: XCTestCase {
 
         _ = await coordinator.unload()
         XCTAssertEqual(coordinator.sessionState, .idle)
+        XCTAssertTrue(
+            coordinator.shouldTeardownOrphanedLoad(operationGeneration: gen1),
+            "被并发 unload() 打断且协调器静止在 .idle（无新代际接管）时，必须允许回收迟到落地的孤儿后端实例"
+        )
 
         let gen3 = coordinator.bumpLifecycleGeneration()
         coordinator.transitionSessionState(
@@ -643,12 +647,20 @@ final class RuntimeSessionTransitionTests: XCTestCase {
             coordinator.ownsCompletedLoad(operationGeneration: gen1, expectedModelID: "model-a"),
             "旧代际 gen1 在新代际 gen3 加载期间恢复时必须丧失归属，严禁卸载新代际引擎"
         )
+        XCTAssertFalse(
+            coordinator.shouldTeardownOrphanedLoad(operationGeneration: gen1),
+            "一旦新代际 gen3 接管进入 .loading，旧代际 gen1 严禁触发孤儿卸载以免误杀新引擎"
+        )
         XCTAssertTrue(coordinator.ownsCompletedLoad(operationGeneration: gen3, expectedModelID: "model-b"))
 
         coordinator.setReady(modelID: "model-b", backend: "gpu")
         XCTAssertFalse(
             coordinator.ownsCompletedLoad(operationGeneration: gen1, expectedModelID: "model-a"),
             "新代际已就绪为 .ready(model-b) 后，迟到的旧代际 gen1 必须判定为已取代"
+        )
+        XCTAssertFalse(
+            coordinator.shouldTeardownOrphanedLoad(operationGeneration: gen1),
+            "新代际已就绪为 .ready(model-b) 后，旧代际 gen1 严禁触发孤儿卸载"
         )
 
         // 2. P1-3: 活跃轮次中无界面推理因内存熔断或取消提前终结事务后，延续守卫必须立即返回 false 阻断无事务裸跑

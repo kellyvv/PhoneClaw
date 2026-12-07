@@ -360,7 +360,7 @@ public enum GuardedSkillRouter {
         }
         let urlPatterns = [
             #"(?i)(?<![a-z0-9])[a-z0-9-]+\.(com|cn|org|net|io|dev|ai|edu|gov|me|app|jp|co)(?![a-z0-9])"#,
-            #"(?<![a-zA-Z0-9_+])(?:~\/|\/[a-z0-9._-]+)"#
+            #"(?<![a-zA-Z0-9_+#])(?:~\/|\/[a-z0-9._-]+)"#
         ]
         return matchesAnyRegex(normalized, patterns: urlPatterns)
     }

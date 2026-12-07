@@ -133,14 +133,25 @@ final class RemoteInferenceService: InferenceService {
 
         // P0：用户可能刚在设置里改了地址 / 模型名，每次 load 重新取。
         // 优先用注入的 resolver (从绑定解析 endpoint/token/model);否则回退 UserDefaults (P0)。
-        if let resolver = endpointResolver, let r = await resolver(modelID) {
+        if let resolver = endpointResolver {
+            let resolved = await resolver(modelID)
             guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
                 throw CancellationError()
             }
-            baseURL = r.url
-            authToken = r.token
-            remoteModelName = r.modelName
+            if let r = resolved {
+                baseURL = r.url
+                authToken = r.token
+                remoteModelName = r.modelName
+            } else {
+                baseURL = RemoteInferenceService.storedEndpoint() ?? baseURL
+                if remoteModelName.isEmpty {
+                    remoteModelName = RemoteInferenceService.storedModelName()
+                }
+            }
         } else {
+            guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+                throw CancellationError()
+            }
             baseURL = RemoteInferenceService.storedEndpoint() ?? baseURL
             if remoteModelName.isEmpty {
                 remoteModelName = RemoteInferenceService.storedModelName()

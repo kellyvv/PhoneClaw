@@ -44,41 +44,51 @@ public enum WebAnswerValidator {
         return summarySectionHeading(for: language) + "\n" + body
     }
 
-    private static let summaryHeadingPrefixRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"^[\s#*_`]*[【\[\(「『]?\s*(?:总结|総結|要約|まとめ|summary)\s*[】\]\)」』]?[\s*_`]*(?:[:：][\s*_`]*)?"#,
+    private static let inlineSummaryHeadingPrefixRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:[\s#*_`]*[【\[\(（「『][\s#*_`]*(?:总结|総結|要約|まとめ|summary)[\s#*_`]*[】\]\)）」』][\s*_`]*(?:[:：][\s*_`]*)?|[\s#*_`]*(?:总结|総結|要約|まとめ|summary)[\s*_`]*[:：][\s*_`]*)"#,
         options: [.caseInsensitive]
     )
 
     private static func normalizedSectionHeading(_ text: String) -> String {
         text.lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"[#*_`\[\]【】「」『』]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"[#*_`\[\]【】\(\)（）「」『』]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 识别首行是否为总结段标题，并在识别成功时返回剥离标题前缀后的同行剩余正文（纯标题行返回空串 `""`，非标题行返回 `nil`）。
+    /// 统一驱动 `isSummarySectionHeading` 与 `strippingLeadingSummaryHeading`，杜绝“判定命中但剥离失败误吞同行正文”或括号变体漏剥。
+    private static func leadingSummaryHeadingRemainder(in line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var candidate = normalizedSectionHeading(trimmed)
+        if candidate.hasSuffix(":") || candidate.hasSuffix("：") {
+            candidate.removeLast()
+            candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if candidate == "总结"
+            || candidate == "総結"
+            || candidate == "要約"
+            || candidate == "まとめ"
+            || candidate == "summary" {
+            return ""
+        }
+
+        guard let regex = inlineSummaryHeadingPrefixRegex else { return nil }
+        let nsLine = trimmed as NSString
+        let fullRange = NSRange(location: 0, length: nsLine.length)
+        guard let match = regex.firstMatch(in: trimmed, range: fullRange),
+              match.range.location == 0,
+              match.range.length > 0 else {
+            return nil
+        }
+        return nsLine.substring(from: match.range.upperBound)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func isSummarySectionHeading(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let normalized = normalizedSectionHeading(trimmed)
-        if normalized == "总结"
-            || normalized == "総結"
-            || normalized == "要約"
-            || normalized == "まとめ"
-            || normalized == "summary"
-            || normalized.hasPrefix("总结：")
-            || normalized.hasPrefix("总结:")
-            || normalized.hasPrefix("総結：")
-            || normalized.hasPrefix("総結:")
-            || normalized.hasPrefix("要約：")
-            || normalized.hasPrefix("要約:")
-            || normalized.hasPrefix("まとめ：")
-            || normalized.hasPrefix("まとめ:")
-            || normalized.hasPrefix("summary:") {
-            return true
-        }
-        // 识别行首带全角/半角方括号的同行总结标签，如 "【まとめ】今天..." / "[Summary] ..."
-        let bracketedPattern = #"^[\s#*_`]*[【\[]\s*(?:总结|総結|要約|まとめ|summary)\s*[】\]]"#
-        return trimmed.range(of: bracketedPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        leadingSummaryHeadingRemainder(in: text) != nil
     }
 
     public static func isSourceSectionHeading(_ text: String) -> Bool {
@@ -342,7 +352,7 @@ public enum WebAnswerValidator {
     }
 
     /// 剥离回答正文首行（及连续重复首行）自动注入或模型自带的“总结 / Summary / まとめ”标题（含加粗/括号与同行冒号前缀），
-    /// 防止标题自身的字符（如日文平假名 `"まとめ"` / `"**まとめ**："` / `"【まとめ】"`）污染正文字数或目标语言一致性校验。
+    /// 防止标题自身的字符（如日文平假名 `"まとめ"` / `"**まとめ**："` / `"【まとめ】"` / `"「まとめ」"`）污染正文字数或目标语言一致性校验。
     public static func strippingLeadingSummaryHeading(_ body: String) -> String {
         var lines = body.components(separatedBy: "\n")
         while true {
@@ -354,22 +364,13 @@ public enum WebAnswerValidator {
                 return ""
             }
             let trimmedFirst = first.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isSummarySectionHeading(trimmedFirst) else {
+            guard let remainder = leadingSummaryHeadingRemainder(in: trimmedFirst) else {
                 break
             }
 
             lines.removeFirst()
-            if let regex = summaryHeadingPrefixRegex {
-                let nsFirst = trimmedFirst as NSString
-                let fullRange = NSRange(location: 0, length: nsFirst.length)
-                if let match = regex.firstMatch(in: trimmedFirst, range: fullRange),
-                   match.range.length > 0 {
-                    let remainder = nsFirst.substring(from: match.range.upperBound)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !remainder.isEmpty, remainder.count < trimmedFirst.count {
-                        lines.insert(remainder, at: 0)
-                    }
-                }
+            if !remainder.isEmpty, remainder.count < trimmedFirst.count {
+                lines.insert(remainder, at: 0)
             }
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)

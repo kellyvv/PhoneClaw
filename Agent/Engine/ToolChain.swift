@@ -978,6 +978,11 @@ extension AgentEngine {
                         )
                     ) else { return }
                 } else {
+                    let fallbackNormalizedDraft = appendSourceCitationIfNeeded(
+                        to: cleaned,
+                        toolName: followUpToolName,
+                        toolResultDetail: toolResultDetail
+                    )
                     let finalAnswer: String
                     let finalToolName: String
                     let finalToolResultSummary: String
@@ -990,13 +995,13 @@ extension AgentEngine {
                         images: images,
                         turnContext: turnContext
                     ) {
-                        guard continueIfCurrentToolChainSession() else { return }
+                        guard continueIfCurrentToolChainSession(draftFallback: fallbackNormalizedDraft) else { return }
                         finalAnswer = retry.answer
                         finalToolName = retry.toolName
                         finalToolResultSummary = retry.toolResultSummary
                         finalToolResultDetail = retry.toolResultDetail
                     } else {
-                        guard continueIfCurrentToolChainSession() else { return }
+                        guard continueIfCurrentToolChainSession(draftFallback: fallbackNormalizedDraft) else { return }
                         finalAnswer = cleaned
                         finalToolName = followUpToolName
                         finalToolResultSummary = canonicalResult.summary

@@ -447,11 +447,12 @@ final class GuardedSkillRouterAdversarialTests: XCTestCase {
         )
         XCTAssertTrue(GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("Why do humans need sleep?"))
 
-        // 2. P2-1: 带斜杠的纯技术术语（TCP/IP、HTTP/2、CI/CD、I/O、C/C++）严禁被误判为本地文件路径而击穿活跃会话 KV 缓存
+        // 2. P2-1: 带斜杠的纯技术术语（TCP/IP、HTTP/2、CI/CD、I/O、C/C++、C#/Java）严禁被误判为本地文件路径而击穿活跃会话 KV 缓存
         let slashTechPrompts = [
             "解释一下 TCP/IP 和 HTTP/2 的区别",
             "什么是 CI/CD 与异步 I/O 模型？",
-            "介绍一下 C/C++ 的内存管理"
+            "介绍一下 C/C++ 的内存管理",
+            "解释一下 C#/Java 与 F#/OCaml 的异步模型区别"
         ]
         for techPrompt in slashTechPrompts {
             XCTAssertTrue(

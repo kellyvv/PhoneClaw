@@ -198,9 +198,17 @@ final class WebGroundedAnswerContractTests: XCTestCase {
         XCTAssertTrue(inlineMismatchResult.shouldRepair)
         XCTAssertTrue(inlineMismatchResult.issues.contains("回答の言語が現在の会話の言語と一致していません。"))
 
-        // P2-2: Markdown 加粗与全角括号变体（"**まとめ**：" / "【まとめ】"）配短纯中文正文（< 20 汉字），
-        // 即使经 appendSourceCitation 规范化后也严禁凭借残留标题平假名蒙混通过日语一致性校验
-        for headingVariant in ["**まとめ**：今天北京晴朗气温二十五度。", "【まとめ】今天北京晴朗气温二十五度。"] {
+        // P2-2: Markdown 加粗、全角括号、圆括号与日文引号变体配短纯中文正文（< 20 汉字），
+        // 即使经 appendSourceCitation 规范化后也严禁凭借残留标题平假名蒙混通过日语一致性校验；
+        // 同时括号内加粗的同行标题（如 "【**总结**】：正文" / "（まとめ）：正文"）严禁在剥离标题时误吞同行正文。
+        for headingVariant in [
+            "**まとめ**：今天北京晴朗气温二十五度。",
+            "【まとめ】今天北京晴朗气温二十五度。",
+            "【**まとめ**】：今天北京晴朗气温二十五度。",
+            "「まとめ」今天北京晴朗气温二十五度。",
+            "『まとめ』今天北京晴朗气温二十五度。",
+            "（まとめ）今天北京晴朗气温二十五度。"
+        ] {
             let normalizedVariant = WebAnswerValidator.appendSourceCitation(
                 to: headingVariant,
                 toolResultDetail: toolDetail,
@@ -217,6 +225,21 @@ final class WebGroundedAnswerContractTests: XCTestCase {
                 "标题变体不得让短纯中文正文绕过日语校验: \(headingVariant), issues=\(variantValidation.issues)"
             )
         }
+
+        XCTAssertEqual(
+            WebAnswerValidator.strippingLeadingSummaryHeading("【**总结**】：今天北京晴朗，最高气温二十五摄氏度，微风适宜出行。"),
+            "今天北京晴朗，最高气温二十五摄氏度，微风适宜出行。",
+            "括号内加粗的同行总结标题在剥离前缀时严禁误删冒号后的有效正文"
+        )
+        XCTAssertEqual(
+            WebAnswerValidator.strippingLeadingSummaryHeading("（まとめ）：今日の東京は晴れで最高気温は25度です。"),
+            "今日の東京は晴れで最高気温は25度です。",
+            "全角圆括号同行总结标题在剥离前缀时必须完整保留同行日文正文"
+        )
+        XCTAssertFalse(
+            WebAnswerValidator.isSummarySectionHeading("总结经验教训在软件工程中非常重要。"),
+            "以“总结”开头的常规正文句子不得被误判为总结段标题"
+        )
     }
 
     // MARK: - 3. 来源过滤、陈旧日期剔除与概念匹配

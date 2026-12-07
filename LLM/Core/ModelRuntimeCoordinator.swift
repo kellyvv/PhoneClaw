@@ -228,11 +228,17 @@ public final class ModelRuntimeCoordinator {
             inference.setPreferredBackend(backend)
             try await inference.load(modelID: modelID)
 
-            // 如果在异步加载期间已被并发 unload() 或新一轮代际编排操作取代，底层引擎所有权已移交新代际（各后端已在并发卸载时自清），严禁旧代际调用 unloadAsync() 误卸新模型。
+            // 如果在异步加载期间已被并发操作取代：
+            // - 若存在新代际接管，严禁调用 unloadAsync() 误卸新模型；
+            // - 仅当协调器已停在 .idle（无新代际接管）且底层后端残留孤儿加载态时才执行回收。
             guard recoveryCoordinator.ownsCompletedLoad(
                 operationGeneration: operationGeneration,
                 expectedModelID: modelID
             ) else {
+                if recoveryCoordinator.shouldTeardownOrphanedLoad(operationGeneration: operationGeneration),
+                   inference.isLoaded {
+                    await inference.unloadAsync()
+                }
                 throw CoordinatorError.invalidStateTransition("Load superseded while in \(sessionState)")
             }
 
@@ -349,6 +355,10 @@ public final class ModelRuntimeCoordinator {
                 operationGeneration: operationGeneration,
                 expectedModelID: modelID
             ) else {
+                if recoveryCoordinator.shouldTeardownOrphanedLoad(operationGeneration: operationGeneration),
+                   inference.isLoaded {
+                    await inference.unloadAsync()
+                }
                 throw CoordinatorError.invalidStateTransition("Backend switch superseded while in \(sessionState)")
             }
 

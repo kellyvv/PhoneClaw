@@ -107,6 +107,14 @@ final class MiniCPMVBackend: InferenceService {
         return true
     }
 
+    nonisolated private func updateInFlightLoadUsesMetalGPU(_ usesMetalGPU: Bool) {
+        loadLifecycleLock.lock()
+        if isLoadInFlight {
+            inFlightLoadUsesMetalGPU = usesMetalGPU
+        }
+        loadLifecycleLock.unlock()
+    }
+
     nonisolated private func isInFlightLoadUsingMetalGPU() -> Bool {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
@@ -257,7 +265,7 @@ final class MiniCPMVBackend: InferenceService {
 
     func load(modelID: String) async throws {
         if loadedModelID == modelID, isLoaded { return }
-        guard !isLoading, tryBeginLoadLifecycle(usesMetalGPU: preferGPU) else {
+        guard !isLoading, tryBeginLoadLifecycle(usesMetalGPU: isLoaded && loadedUsesGPU) else {
             throw CoordinatorError.invalidStateTransition("MiniCPMV model load is already in progress")
         }
         defer {
@@ -295,6 +303,7 @@ final class MiniCPMVBackend: InferenceService {
         // 如果之前有其它模型, 先清掉
         if let old = wrapper {
             await old.cleanup()
+            updateInFlightLoadUsesMetalGPU(false)
         }
         // 切模型后 KV cache 状态完全失效, 重置 tracker
         prefilledSegments = []
@@ -335,6 +344,7 @@ final class MiniCPMVBackend: InferenceService {
         )
 
         do {
+            updateInFlightLoadUsesMetalGPU(targetUseGPU)
             try await w.initialize(with: params)
             if isUnloadRequestedDuringLoad() {
                 await w.cleanup()

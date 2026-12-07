@@ -269,10 +269,9 @@ final class LiteRTBackend: InferenceService {
             throw error
         }
         if !isLoading, isLoaded, loadedModelID == modelID, currentEngineMode == mode { return }
-        let currentlyHoldingMetalGPU = (isLoaded && (loadedBackend == "gpu" || loadedVisionBackend == "gpu"))
-            || preferredBackend == "gpu"
+        let wasHoldingMetalGPU = isLoaded && (loadedBackend == "gpu" || loadedVisionBackend == "gpu")
         guard !isLoading,
-              tryBeginLoadLifecycle(usesMetalGPU: currentlyHoldingMetalGPU) else {
+              tryBeginLoadLifecycle(usesMetalGPU: wasHoldingMetalGPU) else {
             throw CoordinatorError.invalidStateTransition("LiteRT model load is already in progress")
         }
         defer {
@@ -301,6 +300,7 @@ final class LiteRTBackend: InferenceService {
         // 保持 inFlightLoadUsesMetalGPU 全程生效无真空期，且不误置 unloadRequestedDuringLoad。
         if isLoaded {
             teardownLoadedEngineForReload()
+            updateInFlightLoadUsesMetalGPU(false)
             if isUnloadRequestedDuringLoad() || cancelled {
                 throw CancellationError()
             }

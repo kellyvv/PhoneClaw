@@ -1221,6 +1221,7 @@ extension AgentEngine {
 
     func settleAbortedHeadlessTurnIfNeeded(
         for context: GenerationTurnContext?,
+        targetMessageIndex: Int? = nil,
         draftFallback: String? = nil
     ) {
         guard let context,
@@ -1228,9 +1229,21 @@ extension AgentEngine {
               txn.id == context.transactionID else {
             return
         }
-        let placeholderIndex = messages.lastIndex(where: {
-            $0.role == .assistant && $0.content == "▍"
-        })
+        let placeholderIndex: Int? = {
+            if let targetMessageIndex,
+               messages.indices.contains(targetMessageIndex),
+               messages[targetMessageIndex].role == .assistant {
+                return targetMessageIndex
+            }
+            // 仅就地复用位于消息列表末尾的汇总 "▍" 占位符；
+            // 若是 Planner 在插入技能卡片之前的早期 "▍" 占位符（非末尾），保持其原样交由外层自动移除，
+            // 避免把错误横幅插到已执行技能卡片之前或将早期 "▍" 改为空串残留空白气泡。
+            if let lastPlaceholder = messages.lastIndex(where: { $0.role == .assistant && $0.content == "▍" }),
+               lastPlaceholder == messages.count - 1 {
+                return lastPlaceholder
+            }
+            return nil
+        }()
         let preferredDraft = (draftFallback?.isEmpty == false)
             ? draftFallback!
             : lastHeadlessStreamedText
@@ -1245,6 +1258,13 @@ extension AgentEngine {
                     )
                 }
                 settleCancelledMessage(at: placeholderIndex)
+            } else if !preferredDraft.isEmpty {
+                let cleanedDraft = cleanOutput(preferredDraft)
+                    .replacingOccurrences(of: "▍", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanedDraft.isEmpty {
+                    messages.append(ChatMessage(role: .assistant, content: cleanedDraft))
+                }
             }
             return
         }
@@ -1265,9 +1285,16 @@ extension AgentEngine {
                     fallbackErrorDescription: fallbackDesc
                 )
             } else {
-                let errorBanner = "❌ \(fallbackDesc)"
-                if messages.last?.role != .system || messages.last?.content != errorBanner {
-                    messages.append(ChatMessage(role: .system, content: errorBanner))
+                let cleanedDraft = cleanOutput(preferredDraft)
+                    .replacingOccurrences(of: "▍", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanedDraft.isEmpty {
+                    messages.append(ChatMessage(role: .assistant, content: cleanedDraft))
+                } else {
+                    let errorBanner = "❌ \(fallbackDesc)"
+                    if messages.last?.role != .system || messages.last?.content != errorBanner {
+                        messages.append(ChatMessage(role: .system, content: errorBanner))
+                    }
                 }
             }
         }
