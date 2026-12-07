@@ -33,8 +33,11 @@ final class LiteRTBackend: InferenceService {
     var statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
     private(set) var stats = InferenceStats()
     var isLiveSessionActive: Bool { liveModeActive }
-    /// 严格反映当前已驻留内存的底层引擎是否真正占用了本地 Metal GPU（而非仅修改但尚未重载的 `preferredBackend`）。
-    var usesMetalGPU: Bool { isLoaded && (loadedBackend == "gpu" || loadedVisionBackend == "gpu") }
+    /// 严格反映当前已驻留内存或正在加载/多模态升级中的底层引擎是否占用本地 Metal GPU，消除多模态懒升级重载期后台到期漏拆真空。
+    var usesMetalGPU: Bool {
+        (isLoaded && (loadedBackend == "gpu" || loadedVisionBackend == "gpu"))
+            || isInFlightLoadUsingMetalGPU()
+    }
 
     // MARK: - Sampling Config
 
@@ -89,16 +92,32 @@ final class LiteRTBackend: InferenceService {
     private var runtimePoisonedReason: String?
     private let loadLifecycleLock = NSLock()
     private var isLoadInFlight = false
+    private var inFlightLoadUsesMetalGPU = false
     private var unloadRequestedDuringLoad = false
     private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
 
-    nonisolated private func tryBeginLoadLifecycle() -> Bool {
+    nonisolated private func tryBeginLoadLifecycle(usesMetalGPU: Bool) -> Bool {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
         guard !isLoadInFlight else { return false }
         isLoadInFlight = true
+        inFlightLoadUsesMetalGPU = usesMetalGPU
         unloadRequestedDuringLoad = false
         return true
+    }
+
+    nonisolated private func updateInFlightLoadUsesMetalGPU(_ usesMetalGPU: Bool) {
+        loadLifecycleLock.lock()
+        if isLoadInFlight {
+            inFlightLoadUsesMetalGPU = usesMetalGPU
+        }
+        loadLifecycleLock.unlock()
+    }
+
+    nonisolated private func isInFlightLoadUsingMetalGPU() -> Bool {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return isLoadInFlight && inFlightLoadUsesMetalGPU
     }
 
     nonisolated private func requestUnloadDuringLoadIfActive() {
@@ -119,6 +138,7 @@ final class LiteRTBackend: InferenceService {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
         isLoadInFlight = false
+        inFlightLoadUsesMetalGPU = false
         unloadRequestedDuringLoad = false
         let waiters = activeLoadWaiters
         activeLoadWaiters.removeAll()
@@ -166,6 +186,7 @@ final class LiteRTBackend: InferenceService {
     private(set) var lastModelOutput: String = ""
     /// Live 模式是否正在使用 persistent multimodal conversation。
     private(set) var liveModeActive = false
+    private var liveSystemPrompt: String?
     /// 最近一轮 Session benchmark 里的 prefill token 数。
     private(set) var lastKVPrefillTokens: Int = 0
     /// text -> multimodal 后是否等待下次 text 生成时 lazy reopen text session。
@@ -247,14 +268,17 @@ final class LiteRTBackend: InferenceService {
             statusMessage = error.localizedDescription
             throw error
         }
-        guard !isLoading, tryBeginLoadLifecycle() else { return }
-        var loadLifecycleOwned = true
+        if !isLoading, isLoaded, loadedModelID == modelID, currentEngineMode == mode { return }
+        let currentlyHoldingMetalGPU = (isLoaded && (loadedBackend == "gpu" || loadedVisionBackend == "gpu"))
+            || preferredBackend == "gpu"
+        guard !isLoading,
+              tryBeginLoadLifecycle(usesMetalGPU: currentlyHoldingMetalGPU) else {
+            throw CoordinatorError.invalidStateTransition("LiteRT model load is already in progress")
+        }
         defer {
-            if loadLifecycleOwned {
-                let waiters = finishLoadAndTakeWaiters()
-                for waiter in waiters {
-                    waiter.resume()
-                }
+            let waiters = finishLoadAndTakeWaiters()
+            for waiter in waiters {
+                waiter.resume()
             }
         }
 
@@ -273,14 +297,13 @@ final class LiteRTBackend: InferenceService {
             )
         }
 
-        // 如果已加载 (不同模型 或 不同 mode), 先 unload（本轮加载锁尚未正式启动引擎，先摘锁执行旧实例清理后再重开）
+        // 如果已加载 (不同模型 或 不同 mode), 在同一加载生命周期锁内同步销毁旧引擎，
+        // 保持 inFlightLoadUsesMetalGPU 全程生效无真空期，且不误置 unloadRequestedDuringLoad。
         if isLoaded {
-            let earlyWaiters = finishLoadAndTakeWaiters()
-            for waiter in earlyWaiters { waiter.resume() }
-            loadLifecycleOwned = false
-            unload()
-            guard tryBeginLoadLifecycle() else { return }
-            loadLifecycleOwned = true
+            teardownLoadedEngineForReload()
+            if isUnloadRequestedDuringLoad() || cancelled {
+                throw CancellationError()
+            }
         }
 
         guard let modelPath = modelPathResolver(modelID) else {
@@ -321,6 +344,7 @@ final class LiteRTBackend: InferenceService {
                     return (selectedVision, "cpu")
                 }
             }()
+            updateInFlightLoadUsesMetalGPU(targetBackend == "gpu" || visionBackend == "gpu")
 
             let useSpeculativeDecoding = enableSpeculativeDecoding && mode == .textOnly
             let backendLabel = "litert-\(targetBackend)\(useSpeculativeDecoding ? "+mtp" : "")"
@@ -482,26 +506,7 @@ final class LiteRTBackend: InferenceService {
         PCLog.debug("[LiteRT] Runtime isolated after stuck generation: \(reason)")
     }
 
-    func unload() {
-        if runtimePoisonedReason != nil {
-            resetStateAfterRuntimeAbandon(notifyCatalog: false)
-            PCLog.debug("[LiteRT] unload skipped because runtime is isolated")
-            return
-        }
-        // Synchronously destroy the C engine and all its Metal/GPU resources.
-        // This MUST complete before we return, because the caller (reloadModel)
-        // immediately creates a new engine afterwards. If the old engine's
-        // resources are still alive, litert_lm_engine_create will fail —
-        // this was the root cause of CPU→GPU switch failures ("engine_create
-        // returned NULL" on hot switch, but works on cold start).
-        //
-        // Previously this used `Task { @MainActor in engine?.unload() }` +
-        // `engine = nil` — but the Task was fire-and-forget, and engine was
-        // niled before the Task ran, making the unload a no-op. The actual
-        // cleanup only happened in deinit (async, on a DIFFERENT serial queue
-        // than the new engine), creating a race condition.
-        cancelled = true
-        requestUnloadDuringLoadIfActive()
+    private func teardownLoadedEngineForReload() {
         engine?.cancelSessionGeneration()
         engine?.cancelConversation()
         engine?.destroySynchronously()
@@ -509,18 +514,30 @@ final class LiteRTBackend: InferenceService {
 
         kvSessionActive = false
         liveModeActive = false
+        liveSystemPrompt = nil
         lastModelOutput = ""
         pendingTextSessionRestore = false
         sessionGroupManagedMultimodal = false
-        currentEngineMode = .textOnly  // reset 到默认, 下次 load 会重新设置
+        currentEngineMode = .textOnly
         loadedModelID = nil
         loadedBackend = nil
         loadedVisionBackend = nil
         isLoaded = false
         isGenerating = false
-        statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
         onModelUnloaded?()
         PCLog.modelUnloaded()
+    }
+
+    func unload() {
+        if runtimePoisonedReason != nil {
+            resetStateAfterRuntimeAbandon(notifyCatalog: false)
+            PCLog.debug("[LiteRT] unload skipped because runtime is isolated")
+            return
+        }
+        cancelled = true
+        requestUnloadDuringLoadIfActive()
+        teardownLoadedEngineForReload()
+        statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
     }
 
     // MARK: - Engine Mode Switching (Lazy Multimodal Reload)
@@ -624,11 +641,13 @@ final class LiteRTBackend: InferenceService {
             temperature: samplingTemperature,
             maxTokens: Int(maxOutputTokens)
         )
+        liveSystemPrompt = systemPrompt
         liveModeActive = true
         PCLog.debug("[LiteRT] Persistent Live conversation opened")
     }
 
     func exitLiveMode() async {
+        liveSystemPrompt = nil
         guard let engine, isLoaded else {
             liveModeActive = false
             kvSessionActive = false
@@ -1144,6 +1163,22 @@ final class LiteRTBackend: InferenceService {
                     streamError: liveError,
                     memoryAbortError: memoryAbortError
                 )
+                if memoryAbortError != nil, self.liveModeActive {
+                    // 内存熔断后持久化多模态对话 KV 既处于半成品脏态又占满高水位内存，立即关闭并重建干净会话。
+                    engine.closeConversation()
+                    let preservedSystemPrompt = self.liveSystemPrompt
+                    do {
+                        try await engine.openConversation(
+                            systemMessage: preservedSystemPrompt,
+                            temperature: self.samplingTemperature,
+                            maxTokens: Int(self.maxOutputTokens)
+                        )
+                        PCLog.debug("[LiteRT] Reset persistent Live conversation after memory pressure abort")
+                    } catch {
+                        self.liveModeActive = false
+                        PCLog.debug("[LiteRT] Failed to reopen Live conversation after memory pressure abort: \(error)")
+                    }
+                }
 
                 // 翻转 isGenerating BEFORE finish() — 跟 text 路径对齐, 避免 red button lag.
                 let finalLiveFirstTokenTime = firstTokenTime

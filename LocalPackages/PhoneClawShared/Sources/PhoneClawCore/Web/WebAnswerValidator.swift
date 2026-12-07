@@ -44,11 +44,23 @@ public enum WebAnswerValidator {
         return summarySectionHeading(for: language) + "\n" + body
     }
 
-    public static func isSummarySectionHeading(_ text: String) -> Bool {
-        let normalized = text.lowercased()
+    private static let summaryHeadingPrefixRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^[\s#*_`]*[【\[\(「『]?\s*(?:总结|総結|要約|まとめ|summary)\s*[】\]\)」』]?[\s*_`]*(?:[:：][\s*_`]*)?"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func normalizedSectionHeading(_ text: String) -> String {
+        text.lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
-        return normalized == "总结"
+            .replacingOccurrences(of: #"[#*_`\[\]【】「」『』]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func isSummarySectionHeading(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = normalizedSectionHeading(trimmed)
+        if normalized == "总结"
             || normalized == "総結"
             || normalized == "要約"
             || normalized == "まとめ"
@@ -61,13 +73,16 @@ public enum WebAnswerValidator {
             || normalized.hasPrefix("要約:")
             || normalized.hasPrefix("まとめ：")
             || normalized.hasPrefix("まとめ:")
-            || normalized.hasPrefix("summary:")
+            || normalized.hasPrefix("summary:") {
+            return true
+        }
+        // 识别行首带全角/半角方括号的同行总结标签，如 "【まとめ】今天..." / "[Summary] ..."
+        let bracketedPattern = #"^[\s#*_`]*[【\[]\s*(?:总结|総結|要約|まとめ|summary)\s*[】\]]"#
+        return trimmed.range(of: bracketedPattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     public static func isSourceSectionHeading(_ text: String) -> Bool {
-        let normalized = text.lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
+        let normalized = normalizedSectionHeading(text)
         return normalized == "引用网址"
             || normalized == "引用"
             || normalized == "引用链接"
@@ -79,10 +94,15 @@ public enum WebAnswerValidator {
             || normalized == "sources"
             || normalized == "references"
             || normalized.hasPrefix("引用网址：")
+            || normalized.hasPrefix("引用网址:")
             || normalized.hasPrefix("引用：")
+            || normalized.hasPrefix("引用:")
             || normalized.hasPrefix("引用链接：")
+            || normalized.hasPrefix("引用链接:")
             || normalized.hasPrefix("参考来源：")
+            || normalized.hasPrefix("参考来源:")
             || normalized.hasPrefix("参考链接：")
+            || normalized.hasPrefix("参考链接:")
             || normalized.hasPrefix("出典：")
             || normalized.hasPrefix("出典:")
             || normalized.hasPrefix("参照元：")
@@ -303,13 +323,11 @@ public enum WebAnswerValidator {
     }
 
     public static func webAnswerLooksUnstructured(_ body: String) -> Bool {
-        var lines = body
+        let stripped = strippingLeadingSummaryHeading(body)
+        let lines = stripped
             .components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        if let first = lines.first, isSummarySectionHeading(first) {
-            lines.removeFirst()
-        }
         guard lines.count == 1, let onlyLine = lines.first else {
             return false
         }
@@ -323,32 +341,36 @@ public enum WebAnswerValidator {
         return onlyLine.count > 120 || sentenceCount >= 3
     }
 
-    /// 剥离回答正文首行自动注入或模型自带的“总结 / Summary / まとめ”标题（含同行冒号前缀），
-    /// 防止标题自身的字符（如日文平假名 `"まとめ"`）污染正文字数或目标语言一致性校验。
+    /// 剥离回答正文首行（及连续重复首行）自动注入或模型自带的“总结 / Summary / まとめ”标题（含加粗/括号与同行冒号前缀），
+    /// 防止标题自身的字符（如日文平假名 `"まとめ"` / `"**まとめ**："` / `"【まとめ】"`）污染正文字数或目标语言一致性校验。
     public static func strippingLeadingSummaryHeading(_ body: String) -> String {
         var lines = body.components(separatedBy: "\n")
-        while let first = lines.first,
-              first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.removeFirst()
-        }
-        guard let first = lines.first else {
-            return ""
-        }
-        let trimmedFirst = first.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isSummarySectionHeading(trimmedFirst) else {
-            return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        let strippedHeading = trimmedFirst.trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
-        if let colonIndex = strippedHeading.firstIndex(where: { $0 == ":" || $0 == "：" }) {
-            let inlineRemainder = strippedHeading[strippedHeading.index(after: colonIndex)...]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            lines.removeFirst()
-            if !inlineRemainder.isEmpty {
-                lines.insert(inlineRemainder, at: 0)
+        while true {
+            while let first = lines.first,
+                  first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.removeFirst()
             }
-        } else {
+            guard let first = lines.first else {
+                return ""
+            }
+            let trimmedFirst = first.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSummarySectionHeading(trimmedFirst) else {
+                break
+            }
+
             lines.removeFirst()
+            if let regex = summaryHeadingPrefixRegex {
+                let nsFirst = trimmedFirst as NSString
+                let fullRange = NSRange(location: 0, length: nsFirst.length)
+                if let match = regex.firstMatch(in: trimmedFirst, range: fullRange),
+                   match.range.length > 0 {
+                    let remainder = nsFirst.substring(from: match.range.upperBound)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !remainder.isEmpty, remainder.count < trimmedFirst.count {
+                        lines.insert(remainder, at: 0)
+                    }
+                }
+            }
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }

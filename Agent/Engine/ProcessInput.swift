@@ -1202,6 +1202,77 @@ extension AgentEngine {
             && coordinator.currentTransaction?.id == context.transactionID
     }
 
+    func isActiveTurnContinuationValid(
+        _ context: GenerationTurnContext?,
+        expectedSessionID: UUID
+    ) -> Bool {
+        guard sessionStore.currentSessionID == expectedSessionID else {
+            return false
+        }
+        guard let context else {
+            return true
+        }
+        return coordinator.isTurnContinuationValid(
+            transactionID: context.transactionID,
+            activeTurnTransactionID: activeTurnContext?.transactionID,
+            isCurrentSession: sessionStore.currentSessionID == context.sessionID
+        )
+    }
+
+    func settleAbortedHeadlessTurnIfNeeded(
+        for context: GenerationTurnContext?,
+        draftFallback: String? = nil
+    ) {
+        guard let context,
+              let txn = coordinator.currentTransaction,
+              txn.id == context.transactionID else {
+            return
+        }
+        let placeholderIndex = messages.lastIndex(where: {
+            $0.role == .assistant && $0.content == "▍"
+        })
+        let preferredDraft = (draftFallback?.isEmpty == false)
+            ? draftFallback!
+            : lastHeadlessStreamedText
+
+        if txn.state == .cancelling || txn.terminationReason == .userCancelled {
+            if let placeholderIndex {
+                if !preferredDraft.isEmpty {
+                    messages[placeholderIndex].update(
+                        role: .assistant,
+                        content: preferredDraft,
+                        skillName: messages[placeholderIndex].skillName
+                    )
+                }
+                settleCancelledMessage(at: placeholderIndex)
+            }
+            return
+        }
+
+        if txn.terminationReason == .memoryPressure {
+            let floorMB = catalog.availableModels
+                .first(where: { $0.id == config.selectedModelID })?
+                .runtimeProfile.headroomFloorMB ?? MLXModelProfiles.gemma4_e2b.headroomFloorMB
+            let fallbackDesc = lastHeadlessAbortDescription
+                ?? LiteRTMemoryGuardError.headroomExhausted(
+                    availableMB: MemoryStats.headroomMB,
+                    floorMB: floorMB
+                ).localizedDescription
+            if let placeholderIndex {
+                _ = settleMemoryAbortedMessage(
+                    at: placeholderIndex,
+                    streamedBuffer: preferredDraft,
+                    fallbackErrorDescription: fallbackDesc
+                )
+            } else {
+                let errorBanner = "❌ \(fallbackDesc)"
+                if messages.last?.role != .system || messages.last?.content != errorBanner {
+                    messages.append(ChatMessage(role: .system, content: errorBanner))
+                }
+            }
+        }
+    }
+
     func isCurrentTurnTransactionOwner(_ context: GenerationTurnContext) -> Bool {
         coordinator.currentTransaction?.id == context.transactionID
             && (activeTurnContext == nil || activeTurnContext?.transactionID == context.transactionID)

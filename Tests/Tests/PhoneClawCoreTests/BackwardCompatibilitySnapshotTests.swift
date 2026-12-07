@@ -871,5 +871,168 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
             2_000,
             "Range 续传剩余 1,000 字节时需同时容纳临时下载文件与 .part 追加增长，峰值磁盘空间预检必须为 2,000 字节"
         )
+
+        // 即使磁盘上同时残留非空 .resume 文件，只要已有非空 .part (offset > 0)，实际传输仍走 Range 追加合并，预算仍须为 2,000 字节
+        let staleResumeURL = try await spaceStore.resumeDataURL(for: "range-budget-asset", relativePath: "weights.litertlm")
+        try Data("STALE_RESUME_DATA".utf8).write(to: staleResumeURL)
+        let rangeWithStaleResumeRequired = try await downloader.estimatedRequiredDiskBytes(for: rangeAsset)
+        XCTAssertEqual(
+            rangeWithStaleResumeRequired,
+            2_000,
+            ".part 与残留 .resume 并存时仍须计入 Range 追加合并临时空间"
+        )
+    }
+
+    func testGatewayUsageOverflowPrimaryChoiceFilteringOriginStrictnessAndConcurrentBindingStore() async throws {
+        let decoder = JSONDecoder()
+
+        // 1. P1-2: 64 位平台 Double(Int.max) == 2^63 (9223372036854775808.0) 及省略 total_tokens 时的超大整数相加严禁触发运行时溢出陷阱崩溃
+        let floatBoundaryChunkJSON = """
+        {
+          "choices": [{"index": 0, "delta": {"content": "边界存活"}}],
+          "usage": {
+            "prompt_tokens": 9223372036854775808.0,
+            "completion_tokens": 12.6
+          }
+        }
+        """
+        let boundaryChunk = try decoder.decode(GatewayChatCompletionChunk.self, from: Data(floatBoundaryChunkJSON.utf8))
+        XCTAssertEqual(boundaryChunk.primaryDeltaContent, "边界存活")
+        XCTAssertEqual(boundaryChunk.usage?.promptTokens, 0)
+        XCTAssertEqual(boundaryChunk.usage?.completionTokens, 13)
+        XCTAssertEqual(boundaryChunk.usage?.totalTokens, 13)
+
+        let saturatingSumJSON = """
+        {
+          "prompt_tokens": \(Int.max - 5),
+          "completion_tokens": 100
+        }
+        """
+        let saturatedUsage = try decoder.decode(GatewayChatUsage.self, from: Data(saturatingSumJSON.utf8))
+        XCTAssertEqual(saturatedUsage.totalTokens, Int.max, "省略 total_tokens 时超大 token 求和必须饱和至 Int.max 而不溢出闪退")
+        XCTAssertEqual(GatewayChatUsage(promptTokens: Int.max, completionTokens: Int.max).totalTokens, Int.max)
+
+        // 2. P1-6: 同帧多候选与分帧单独下发 index: 1 次候选帧均严禁混入主候选文本流
+        let multiChoiceJSON = """
+        {
+          "choices": [
+            {"index": 1, "delta": {"content": "次候选污染"}},
+            {"index": 0, "delta": {"content": "主候选正文"}}
+          ]
+        }
+        """
+        let multiChunk = try decoder.decode(GatewayChatCompletionChunk.self, from: Data(multiChoiceJSON.utf8))
+        XCTAssertEqual(multiChunk.primaryDeltaContent, "主候选正文")
+
+        let secondaryOnlyJSON = """
+        {
+          "choices": [
+            {"index": 1, "delta": {"content": "分帧次候选"}}
+          ]
+        }
+        """
+        let secondaryOnlyChunk = try decoder.decode(GatewayChatCompletionChunk.self, from: Data(secondaryOnlyJSON.utf8))
+        XCTAssertEqual(secondaryOnlyChunk.primaryDeltaContent, "", "仅含 index > 0 的分帧次候选必须被丢弃，严禁回退 choices.first 混入正文")
+
+        // 3. P2-4: Origin 头严禁附带 path / query / fragment，而 Referer 头允许合法本地路径与查询参数
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "http://localhost:5173/pair", referer: nil))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "http://127.0.0.1:5173?x=1", referer: nil))
+        XCTAssertFalse(PairOriginPolicy.allows(origin: "http://127.0.0.1:5173#frag", referer: nil))
+        XCTAssertTrue(PairOriginPolicy.allows(origin: "http://127.0.0.1:5173", referer: "http://localhost:5173/pair?step=1"))
+
+        // 4. P1-8: BindingStore 并发 save 零更新丢失，且锁屏解锁瞬间多路并发自愈回写空密钥绝不误删钥匙串真令牌
+        let suiteName = "ai.phoneclaw.tests.concurrent-bindings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class ThreadSafeMockCredentialStore: CredentialStoring, @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [String: String] = [:]
+            private var transientLocked = false
+
+            func setTransientLocked(_ locked: Bool) {
+                lock.lock()
+                transientLocked = locked
+                lock.unlock()
+            }
+
+            func load(service: String, account: String) -> String? {
+                if case .value(let secret) = loadResult(service: service, account: account) {
+                    return secret
+                }
+                return nil
+            }
+
+            func loadResult(service: String, account: String) -> KeychainLoadResult {
+                lock.lock()
+                defer { lock.unlock() }
+                if transientLocked {
+                    return .transientError(-25308)
+                }
+                if let value = storage["\(service)::\(account)"] {
+                    return .value(value)
+                }
+                return .itemNotFound
+            }
+
+            func save(_ value: String, service: String, account: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if transientLocked { return false }
+                storage["\(service)::\(account)"] = value
+                return true
+            }
+
+            @discardableResult
+            func delete(service: String, account: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                storage.removeValue(forKey: "\(service)::\(account)")
+                return true
+            }
+        }
+
+        let credStore = ThreadSafeMockCredentialStore()
+        let bindingStore = BindingStore(defaults: defaults, credentialStore: credStore)
+
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 0..<16 {
+                group.addTask {
+                    bindingStore.save(
+                        MacBinding(
+                            macID: "mac-\(idx)",
+                            name: "Mac \(idx)",
+                            secret: "secret-\(idx)",
+                            boundAt: Date(timeIntervalSince1970: 1_700_000_000),
+                            endpoint: "http://192.168.1.\(10 + idx):8787"
+                        )
+                    )
+                }
+            }
+        }
+        XCTAssertEqual(bindingStore.all().count, 16, "并发 save 不同设备严禁因读改写交错丢失任何绑定记录")
+
+        // 模拟锁屏期间读出空 secret 快照，随后钥匙串刚解锁瞬间 8 路协程并发回写端点更新
+        credStore.setTransientLocked(true)
+        let lockedSnapshots = bindingStore.all()
+        let targetLocked = try XCTUnwrap(lockedSnapshots.first(where: { $0.macID == "mac-0" }))
+        XCTAssertEqual(targetLocked.secret, "")
+
+        credStore.setTransientLocked(false)
+        await withTaskGroup(of: Void.self) { group in
+            for portOffset in 0..<8 {
+                group.addTask {
+                    var healed = targetLocked
+                    healed.endpoint = "http://192.168.1.99:\(8800 + portOffset)"
+                    bindingStore.save(healed)
+                }
+            }
+        }
+        XCTAssertEqual(
+            bindingStore.binding(macID: "mac-0")?.secret,
+            "secret-0",
+            "解锁瞬间多路并发回写锁屏期空 secret 快照时，严禁因内部 all() 抹除瞬态标记而误删钥匙串真实凭证"
+        )
     }
 }

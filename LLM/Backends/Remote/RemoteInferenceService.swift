@@ -69,7 +69,22 @@ final class RemoteInferenceService: InferenceService {
     // MARK: - Internals
 
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private let loadLifecycleLock = NSLock()
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
     @ObservationIgnored private let session: URLSession
+
+    nonisolated private func bumpLoadGeneration() -> UInt64 {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        loadGeneration &+= 1
+        return loadGeneration
+    }
+
+    nonisolated private func isCurrentLoadGeneration(_ generation: UInt64) -> Bool {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return loadGeneration == generation
+    }
     private static let defaultRemoteContextBudgetTokens = 8192
 
     // MARK: - Init
@@ -108,12 +123,20 @@ final class RemoteInferenceService: InferenceService {
 
     /// 远程模型没有「加载」概念 —— 刷新配置 + 确认网关可达即视为已加载。
     func load(modelID: String) async throws {
+        let generation = bumpLoadGeneration()
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if isCurrentLoadGeneration(generation) {
+                isLoading = false
+            }
+        }
 
         // P0：用户可能刚在设置里改了地址 / 模型名，每次 load 重新取。
         // 优先用注入的 resolver (从绑定解析 endpoint/token/model);否则回退 UserDefaults (P0)。
         if let resolver = endpointResolver, let r = await resolver(modelID) {
+            guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+                throw CancellationError()
+            }
             baseURL = r.url
             authToken = r.token
             remoteModelName = r.modelName
@@ -123,18 +146,29 @@ final class RemoteInferenceService: InferenceService {
                 remoteModelName = RemoteInferenceService.storedModelName()
             }
         }
+        guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+            throw CancellationError()
+        }
         guard let baseURL else {
             throw RemoteInferenceError.notConfigured
         }
         statusMessage = tr("正在连接 Mac · \(remoteModelName)", "Connecting to Mac · \(remoteModelName)", "Mac に接続中 · \(remoteModelName)")
         try await pingReachable(baseURL)
+        guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+            throw CancellationError()
+        }
         try await prepareRemoteModelIfSupported(baseURL)
+        guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+            throw CancellationError()
+        }
         isLoaded = true
         statusMessage = tr("已连接 Mac · \(remoteModelName)", "Connected to Mac · \(remoteModelName)", "Mac に接続済み · \(remoteModelName)")
         PCLog.debug("[Remote] loaded \(baseURL.absoluteString) model=\(remoteModelName)")
     }
 
     func unload() {
+        _ = bumpLoadGeneration()
+        isLoading = false
         isGenerating = false
         isLoaded = false
         statusMessage = ""
@@ -146,6 +180,7 @@ final class RemoteInferenceService: InferenceService {
     }
 
     func unloadAsync() async {
+        _ = bumpLoadGeneration()
         let runningTask = await MainActor.run { () -> Task<Void, Never>? in
             let task = self.streamTask
             self.streamTask = nil
@@ -154,6 +189,7 @@ final class RemoteInferenceService: InferenceService {
         }
         await runningTask?.value
         await MainActor.run {
+            self.isLoading = false
             self.isGenerating = false
             self.isLoaded = false
             self.statusMessage = ""
@@ -161,6 +197,7 @@ final class RemoteInferenceService: InferenceService {
     }
 
     func cancel() {
+        _ = bumpLoadGeneration()
         isGenerating = false
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -273,7 +310,7 @@ final class RemoteInferenceService: InferenceService {
                         if payload == "[DONE]" { break }
                         guard let data = payload.data(using: .utf8),
                               let chunk = try? decoder.decode(GatewayChatCompletionChunk.self, from: data) else { continue }
-                        let content = chunk.choices?.compactMap { $0.delta?.content }.joined() ?? ""
+                        let content = chunk.primaryDeltaContent
                         guard !content.isEmpty else { continue }
                         if ttftMs == nil { ttftMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000 }
                         chunkCount += 1
@@ -518,8 +555,7 @@ struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor {
                 continue
             }
 
-            let primaryChoice = chunk.choices?.first(where: { ($0.index ?? 0) == 0 }) ?? chunk.choices?.first
-            let content = primaryChoice?.delta?.content ?? ""
+            let content = chunk.primaryDeltaContent
             if !content.isEmpty {
                 await channel.send(.response(action: .appendText(
                     content,

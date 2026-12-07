@@ -578,10 +578,6 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         statusCode: Int?
     ) throws {
         let workspace = try validateColdContextPaths(context)
-        if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
-            try? FileManager.default.removeItem(at: location)
-            throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
-        }
         try FileManager.default.createDirectory(
             at: context.partialFileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -592,6 +588,10 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 throw DownloadFailure.invalidResponse("Missing HTTP status for cold range rehydration")
             }
             if statusCode == 200 {
+                if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
+                    try? FileManager.default.removeItem(at: location)
+                    throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
+                }
                 try? FileManager.default.removeItem(at: context.partialFileURL)
                 do {
                     try FileManager.default.moveItem(at: location, to: context.partialFileURL)
@@ -612,8 +612,17 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 }
                 try appendColdDownloadedFile(location, to: context.partialFileURL)
                 try? FileManager.default.removeItem(at: location)
+                if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: context.partialFileURL) {
+                    try? FileManager.default.removeItem(at: context.partialFileURL)
+                    try? FileManager.default.removeItem(at: context.resumeDataFileURL)
+                    throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
+                }
             }
         } else {
+            if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
+                try? FileManager.default.removeItem(at: location)
+                throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
+            }
             try? FileManager.default.removeItem(at: context.partialFileURL)
             do {
                 try FileManager.default.moveItem(at: location, to: context.partialFileURL)

@@ -428,4 +428,80 @@ final class GatewayBackwardCompatibilityTests: XCTestCase {
             )
         }
     }
+
+    func testMacGatewayMonotonicHydrationCooldownSurvivesClockChangesAndRecoversAfterUnlock() throws {
+        let suiteName = "ai.phoneclaw.gateway.tests.mono-cooldown.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class SimulatedMonotonicClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: TimeInterval
+
+            init(_ initial: TimeInterval) {
+                self.current = initial
+            }
+
+            func now() -> TimeInterval {
+                lock.lock()
+                defer { lock.unlock() }
+                return current
+            }
+
+            func set(_ value: TimeInterval) {
+                lock.lock()
+                current = value
+                lock.unlock()
+            }
+        }
+
+        let macID = "mac-mono-\(UUID().uuidString)"
+        let deviceID = "device-iphone-mono-01"
+        let secretToken = "tok-mono-cooldown-998877"
+        let defaultsKey = "PhoneClaw.gateway.pairedDevices.\(macID)"
+        let clock = SimulatedMonotonicClock(5_000.0)
+
+        let mockKeychain = InMemoryCredentialStore()
+        try KeychainCredentialStore.withTestingBackend(mockKeychain) {
+            XCTAssertTrue(
+                mockKeychain.save(
+                    secretToken,
+                    service: KeychainServiceNames.gatewayPairedDevices,
+                    account: "\(macID)::\(deviceID)"
+                )
+            )
+            let persisted = [
+                PairedDevice(id: deviceID, name: "iPhone Mono", pairedAt: Date(timeIntervalSinceReferenceDate: 766800000))
+            ]
+            defaults.set(try JSONEncoder().encode(persisted), forKey: defaultsKey)
+
+            mockKeychain.simulatedLoadError = errSecInteractionNotAllowed
+            let gateway = MacGateway(
+                port: 18090,
+                macID: macID,
+                name: "Test Mac Mono",
+                providers: [EchoProvider(id: "echo")],
+                defaultProviderID: "echo",
+                defaults: defaults,
+                monotonicClock: { clock.now() }
+            )
+
+            // 1. 锁屏期间首次鉴权失败，记录冷却起点 t = 5000.0
+            XCTAssertFalse(gateway.markDeviceSeenIfAuthorized(token: secretToken))
+
+            // 2. 钥匙串刚解锁，在 0.2 秒冷却窗口内仍受节流保护
+            mockKeychain.simulatedLoadError = nil
+            clock.set(5_000.2)
+            XCTAssertFalse(gateway.markDeviceSeenIfAuthorized(token: secretToken))
+
+            // 3. 即使发生极端时钟异常回退（例如模拟回退 3600 秒），也绝不能锁死 1 小时无法鉴权
+            clock.set(1_400.0)
+            XCTAssertTrue(
+                gateway.markDeviceSeenIfAuthorized(token: secretToken),
+                "即使时钟读数异常回退，解锁后的合法配对设备也严禁被持续 401 锁死"
+            )
+            XCTAssertEqual(gateway.pairedDevicesSnapshot().first?.token, secretToken)
+        }
+    }
 }

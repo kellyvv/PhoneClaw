@@ -562,6 +562,35 @@ public final class GenerationRecoveryCoordinator {
         return .unloaded
     }
 
+    /// 校验异步加载或后端切换完成时本轮操作是否仍持有当前生命周期代际归属。
+    /// 若已被并发 `unload()` 或新代际 `load` / `switchBackend` 取代，底层引擎所有权已移交新代际，
+    /// 旧代际必须立即中止退出而严禁调用 `backend.unloadAsync()` 误卸新代际实例。
+    public func ownsCompletedLoad(operationGeneration: UInt64, expectedModelID: String) -> Bool {
+        guard lifecycleGeneration == operationGeneration,
+              case .loading(let loadingModelID, _) = sessionState,
+              loadingModelID == expectedModelID else {
+            return false
+        }
+        return true
+    }
+
+    /// 校验多步工具链、技能规划器或历史产物跟进会话在无界面推理返回后是否仍处于未终结的活跃事务内。
+    /// 一旦无界面流因内存熔断或用户取消提前终结了事务（`isTerminal == true` 或 `activeTurnTransactionID` 已清空），立即返回 `false` 阻断无事务裸跑。
+    public func isTurnContinuationValid(
+        transactionID: UUID,
+        activeTurnTransactionID: UUID?,
+        isCurrentSession: Bool
+    ) -> Bool {
+        guard isCurrentSession,
+              activeTurnTransactionID == transactionID,
+              let currentTransaction,
+              currentTransaction.id == transactionID,
+              !currentTransaction.isTerminal else {
+            return false
+        }
+        return true
+    }
+
     private func waitForInFlightUnload() async -> GenerationUnloadResult {
         guard case .unloading = sessionState else {
             return sessionState == .idle ? .unloaded : .noActiveRuntime
@@ -765,12 +794,17 @@ public final class BackgroundGPUContinuationGate: @unchecked Sendable {
         let waitersToResume: [CheckedContinuation<Bool, Never>]
 
         lock.lock()
-        activeTask = task
-        grantedGPU = sessionActive && pendingRequestGrantsGPU && supportsBackgroundGPU
-        activeTaskGrantsGPU = grantedGPU
         keepRunning = sessionActive
-        reqID = pendingRequestIdentifier ?? fallbackIdentifier
-        pendingRequestIdentifier = reqID
+        grantedGPU = sessionActive && pendingRequestGrantsGPU && supportsBackgroundGPU
+        if sessionActive {
+            activeTask = task
+            activeTaskGrantsGPU = grantedGPU
+            reqID = pendingRequestIdentifier ?? fallbackIdentifier
+            pendingRequestIdentifier = reqID
+        } else {
+            reqID = pendingRequestIdentifier ?? fallbackIdentifier
+            pendingRequestIdentifier = nil
+        }
         pendingRequestGrantsGPU = false
         waitersToResume = Array(launchWaiters.values)
         launchWaiters.removeAll()

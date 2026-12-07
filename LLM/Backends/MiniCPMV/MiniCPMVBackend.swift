@@ -64,8 +64,8 @@ final class MiniCPMVBackend: InferenceService {
     var statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込み待ち...")
     private(set) var stats = InferenceStats()
     var isLiveSessionActive: Bool { isLiveMode }
-    /// 反映当前已加载的 MTMD 上下文是否实际启用了本地 Metal GPU（而非仅修改但尚未重载的 `preferGPU`）。
-    var usesMetalGPU: Bool { isLoaded && loadedUsesGPU }
+    /// 反映当前已加载或正在加载的 MTMD 上下文是否实际启用了本地 Metal GPU。
+    var usesMetalGPU: Bool { (isLoaded && loadedUsesGPU) || isInFlightLoadUsingMetalGPU() }
 
     // MARK: Sampling (per InferenceService)
     //
@@ -93,16 +93,24 @@ final class MiniCPMVBackend: InferenceService {
     @ObservationIgnored private var preferGPU: Bool = true
     @ObservationIgnored private let loadLifecycleLock = NSLock()
     @ObservationIgnored private var isLoadInFlight = false
+    @ObservationIgnored private var inFlightLoadUsesMetalGPU = false
     @ObservationIgnored private var unloadRequestedDuringLoad = false
     @ObservationIgnored private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
 
-    nonisolated private func tryBeginLoadLifecycle() -> Bool {
+    nonisolated private func tryBeginLoadLifecycle(usesMetalGPU: Bool) -> Bool {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
         guard !isLoadInFlight else { return false }
         isLoadInFlight = true
+        inFlightLoadUsesMetalGPU = usesMetalGPU
         unloadRequestedDuringLoad = false
         return true
+    }
+
+    nonisolated private func isInFlightLoadUsingMetalGPU() -> Bool {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return isLoadInFlight && inFlightLoadUsesMetalGPU
     }
 
     nonisolated private func requestUnloadDuringLoadIfActive() {
@@ -123,6 +131,7 @@ final class MiniCPMVBackend: InferenceService {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
         isLoadInFlight = false
+        inFlightLoadUsesMetalGPU = false
         unloadRequestedDuringLoad = false
         let waiters = activeLoadWaiters
         activeLoadWaiters.removeAll()
@@ -248,7 +257,9 @@ final class MiniCPMVBackend: InferenceService {
 
     func load(modelID: String) async throws {
         if loadedModelID == modelID, isLoaded { return }
-        guard !isLoading, tryBeginLoadLifecycle() else { return }
+        guard !isLoading, tryBeginLoadLifecycle(usesMetalGPU: preferGPU) else {
+            throw CoordinatorError.invalidStateTransition("MiniCPMV model load is already in progress")
+        }
         defer {
             let waiters = finishLoadAndTakeWaiters()
             for waiter in waiters {
@@ -1240,6 +1251,7 @@ final class MiniCPMVBackend: InferenceService {
             // 置 true, onTermination 见到 true 就跳过 — 避免双重 close-text 让
             // 第二份 prefill_text 排在下一笔事务的 prefill 之后, 撞 ctx。
             var closeTextHandled = false
+            var memoryAbortTask: Task<Void, Never>?
 
             func signalDone() {
                 doneLock.lock()
@@ -1288,7 +1300,9 @@ final class MiniCPMVBackend: InferenceService {
                                 availableMB: currentHeadroom,
                                 floorMB: headroomFloor
                             )
-                            Task { @MainActor [weak self] in
+                            // 挂载到 state.memoryAbortTask 由 runLiveTransactionBody 统一 await 收尾，
+                            // 严禁逃逸出 liveTxTail 串行门控污染下一笔 Live 事务，同时彻底清理脏 KV 释放内存。
+                            state.memoryAbortTask = Task { @MainActor [weak self] in
                                 guard let self else {
                                     Self.cleanupTempFiles(tempFilesCopy)
                                     continuation.finish(throwing: abortError)
@@ -1297,7 +1311,7 @@ final class MiniCPMVBackend: InferenceService {
                                 }
                                 if let activeWrapper = self.wrapper {
                                     await activeWrapper.stopGenerationAndWait()
-                                    try? await activeWrapper.addTextInBackground(" ", role: "assistant")
+                                    await activeWrapper.cleanKVCacheInBackground()
                                 }
                                 self.isGenerating = false
                                 self.stats.ttftMs = finalTtftMs
@@ -1468,8 +1482,12 @@ final class MiniCPMVBackend: InferenceService {
         }
 
         // 等事务完成。三条路径汇合: token.isEnd / onTermination / Task.isCancelled。
-        // AsyncStream 的迭代器在 Task 被 cancel 时会返回 nil 让 for-await 退出。
+        // AsyncStream 的迭代器在 Task 被 cancel 时会返回 nil 让 for-await 退出；
+        // 若存在在途内存熔断收尾任务，必须在此显式 await 完成，确保不会在新事务取消旧 liveTxTail 时逃逸门控。
         for await _ in doneStream { break }
+        if let abortTask = state.memoryAbortTask {
+            await abortTask.value
+        }
 
         // 兜底: 如果是 cancel-drain 在 cmtmd_loop 运行中走到这里, sink 不会
         // emit isEnd, onTermination 也不一定触发 (consumer 还在等流, 没主动取消)。

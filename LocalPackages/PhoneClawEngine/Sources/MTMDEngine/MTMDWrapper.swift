@@ -166,13 +166,13 @@ public class MTMDWrapper: ObservableObject {
             }
         }
 
-        // 若初始化挂起期间被并发 reset() 打断，立即异步释放刚创建的上下文并抛取消错误
+        // 若初始化挂起期间被并发 reset() 打断，仅当底层指针仍为本轮刚创建的上下文时才释放，严禁误释放新代际上下文或双重释放
         guard contextGeneration == initGeneration else {
-            if createdCtx != nil {
+            if let createdCtx {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     contextQueue.async {
-                        if let stale = box.pointer {
-                            cmtmd_free(stale)
+                        if box.pointer == createdCtx {
+                            cmtmd_free(createdCtx)
                             box.pointer = nil
                         }
                         continuation.resume()

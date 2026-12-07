@@ -146,10 +146,18 @@ public struct GatewayHTTPRequest: Sendable, Equatable {
 
 public enum PairOriginPolicy: Sendable {
     public static func allows(origin: String?, referer: String?) -> Bool {
-        isAllowedLoopbackOrigin(origin) && isAllowedLoopbackOrigin(referer)
+        isAllowedLoopbackOrigin(origin) && isAllowedLoopbackReferer(referer)
     }
 
     public static func isAllowedLoopbackOrigin(_ value: String?) -> Bool {
+        isAllowedLoopbackURLHeader(value, allowPathAndQuery: false)
+    }
+
+    public static func isAllowedLoopbackReferer(_ value: String?) -> Bool {
+        isAllowedLoopbackURLHeader(value, allowPathAndQuery: true)
+    }
+
+    private static func isAllowedLoopbackURLHeader(_ value: String?, allowPathAndQuery: Bool) -> Bool {
         guard let value else { return true }
         if value.isEmpty { return true }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -162,6 +170,13 @@ public enum PairOriginPolicy: Sendable {
               let rawHost = components.host?.lowercased(),
               !rawHost.isEmpty else {
             return false
+        }
+        if !allowPathAndQuery {
+            guard components.path.isEmpty,
+                  components.query == nil,
+                  components.fragment == nil else {
+                return false
+            }
         }
         let host: String
         if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") {
@@ -414,6 +429,11 @@ public struct GatewayChatCompletionChunk: Codable, Equatable, Sendable {
         // 容错解码 usage：即使非标上游网关返回了非对象或异常类型的 usage，也绝不连带丢弃同帧 choices 正文。
         self.usage = (try? container.decodeIfPresent(GatewayChatUsage.self, forKey: .usage)) ?? nil
     }
+
+    /// 严格提取主候选（`index == 0` 或省略 `index`）的增量文本，绝不拼接或回退放行 `index > 0` 的次候选帧。
+    public var primaryDeltaContent: String {
+        choices?.first(where: { ($0.index ?? 0) == 0 })?.delta?.content ?? ""
+    }
 }
 
 public struct GatewayChatUsage: Codable, Equatable, Sendable {
@@ -424,7 +444,7 @@ public struct GatewayChatUsage: Codable, Equatable, Sendable {
     public init(promptTokens: Int = 0, completionTokens: Int = 0, totalTokens: Int? = nil) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
-        self.totalTokens = totalTokens ?? (promptTokens + completionTokens)
+        self.totalTokens = totalTokens ?? Self.saturatingNonNegativeSum(promptTokens, completionTokens)
     }
 
     public enum CodingKeys: String, CodingKey {
@@ -437,10 +457,18 @@ public struct GatewayChatUsage: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let prompt = Self.decodeLenientTokenCount(from: container, forKey: .promptTokens) ?? 0
         let completion = Self.decodeLenientTokenCount(from: container, forKey: .completionTokens) ?? 0
-        let total = Self.decodeLenientTokenCount(from: container, forKey: .totalTokens) ?? (prompt + completion)
+        let total = Self.decodeLenientTokenCount(from: container, forKey: .totalTokens)
+            ?? Self.saturatingNonNegativeSum(prompt, completion)
         self.promptTokens = prompt
         self.completionTokens = completion
         self.totalTokens = total
+    }
+
+    private static func saturatingNonNegativeSum(_ lhs: Int, _ rhs: Int) -> Int {
+        let clampedLHS = max(0, lhs)
+        let clampedRHS = max(0, rhs)
+        let (sum, overflow) = clampedLHS.addingReportingOverflow(clampedRHS)
+        return overflow ? Int.max : sum
     }
 
     private static func decodeLenientTokenCount(
@@ -453,8 +481,8 @@ public struct GatewayChatUsage: Codable, Equatable, Sendable {
         if let doubleValue = try? container.decodeIfPresent(Double.self, forKey: key),
            doubleValue.isFinite,
            doubleValue >= 0,
-           doubleValue <= Double(Int.max) {
-            return Int(doubleValue.rounded())
+           let exactValue = Int(exactly: doubleValue.rounded()) {
+            return max(0, exactValue)
         }
         return nil
     }

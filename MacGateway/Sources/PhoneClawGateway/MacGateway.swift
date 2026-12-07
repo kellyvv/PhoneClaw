@@ -59,14 +59,16 @@ final class MacGateway {
     private let lock = NSLock()
     private var paired: [PairedDevice]
     private var transientlyUnhydratedDeviceIDs: Set<String>
-    private var lastTransientHydrationRetryAt: CFAbsoluteTime = 0
+    private var lastTransientHydrationRetryAt: TimeInterval?
     private let pairedDefaults: UserDefaults
+    private let monotonicClock: @Sendable () -> TimeInterval
     private static let transientHydrationRetryCooldown: TimeInterval = 1.0
 
     init(
         port: UInt16, macID: String, name: String,
         providers: [GatewayProvider], defaultProviderID: String,
         defaults: UserDefaults = .standard,
+        monotonicClock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onPairRequest: (@Sendable (String) async -> Bool)? = nil,
         onPairedChanged: (@Sendable () -> Void)? = nil,
         onRuntimeEvent: (@Sendable (String) -> Void)? = nil
@@ -74,6 +76,7 @@ final class MacGateway {
         self.port = port; self.macID = macID; self.name = name
         self.providers = providers; self.defaultProviderID = defaultProviderID
         self.pairedDefaults = defaults
+        self.monotonicClock = monotonicClock
         self.onPairRequest = onPairRequest
         self.onPairedChanged = onPairedChanged
         self.onRuntimeEvent = onRuntimeEvent
@@ -307,14 +310,15 @@ final class MacGateway {
 
     /// 在锁外按需水合因锁屏瞬态错误尚未读入内存的已配对设备令牌，杜绝持全局锁执行同步钥匙串 IPC 及对 `.itemNotFound` 僵尸项无限重试。
     private func hydrateTransientDevicesOutsideLock(allowThrottleBypass: Bool = false) {
-        let nowMono = CFAbsoluteTimeGetCurrent()
+        let nowMono = monotonicClock()
         let pendingIDs: [String] = {
             lock.lock()
             defer { lock.unlock() }
             guard !transientlyUnhydratedDeviceIDs.isEmpty else { return [] }
             if !allowThrottleBypass,
-               lastTransientHydrationRetryAt > 0,
-               (nowMono - lastTransientHydrationRetryAt) < Self.transientHydrationRetryCooldown {
+               let lastRetryAt = lastTransientHydrationRetryAt,
+               nowMono >= lastRetryAt,
+               (nowMono - lastRetryAt) < Self.transientHydrationRetryCooldown {
                 return []
             }
             return paired
@@ -355,9 +359,9 @@ final class MacGateway {
             }
         }
         if encounteredTransientFailure {
-            lastTransientHydrationRetryAt = CFAbsoluteTimeGetCurrent()
+            lastTransientHydrationRetryAt = monotonicClock()
         } else {
-            lastTransientHydrationRetryAt = 0
+            lastTransientHydrationRetryAt = nil
         }
         lock.unlock()
     }

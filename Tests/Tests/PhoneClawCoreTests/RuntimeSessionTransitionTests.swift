@@ -604,6 +604,83 @@ final class RuntimeSessionTransitionTests: XCTestCase {
             ["stale_completed", "teardown_started", "gpu_unloaded", "set_task_completed"],
             "到期回调必须严格遵守 teardown_started -> gpu_unloaded -> set_task_completed 顺序"
         )
+
+        // 4. 会话已结束 (!sessionActive) 时系统迟到唤醒 markTaskLaunched 严禁把无效任务写入 currentActiveTask
+        _ = gate.endSession()
+        let lateInactiveTask = FakeTaskToken()
+        let inactiveLaunch = gate.markTaskLaunched(
+            lateInactiveTask,
+            fallbackIdentifier: "com.phoneclaw.liveland",
+            supportsBackgroundGPU: true
+        )
+        XCTAssertFalse(inactiveLaunch.keepRunning)
+        XCTAssertFalse(inactiveLaunch.grantedGPU)
+        XCTAssertNil(gate.currentActiveTask, "非活跃会话下的迟到任务唤醒严禁短暂污染 currentActiveTask")
+    }
+
+    @MainActor
+    func testSupersededLoadGenerationLosesOwnershipAndTurnContinuationStopsAfterHeadlessAbort() async {
+        let backend = MockControllableGenerationBackend()
+        let coordinator = GenerationRecoveryCoordinator(backend: backend, terminationTimeout: 1.0)
+
+        // 1. P1-1: 代际 1 load(model-a) 期间被 unload() (代际 2) 打断，紧接着代际 3 load(model-b) 接管并进入 .ready(model-b)
+        let gen1 = coordinator.bumpLifecycleGeneration()
+        coordinator.transitionSessionState(
+            to: .loading(modelID: "model-a", phase: .loadingWeights),
+            lastKnownBackend: "cpu"
+        )
+        XCTAssertTrue(coordinator.ownsCompletedLoad(operationGeneration: gen1, expectedModelID: "model-a"))
+
+        _ = await coordinator.unload()
+        XCTAssertEqual(coordinator.sessionState, .idle)
+
+        let gen3 = coordinator.bumpLifecycleGeneration()
+        coordinator.transitionSessionState(
+            to: .loading(modelID: "model-b", phase: .loadingWeights),
+            lastKnownBackend: "gpu"
+        )
+        XCTAssertFalse(
+            coordinator.ownsCompletedLoad(operationGeneration: gen1, expectedModelID: "model-a"),
+            "旧代际 gen1 在新代际 gen3 加载期间恢复时必须丧失归属，严禁卸载新代际引擎"
+        )
+        XCTAssertTrue(coordinator.ownsCompletedLoad(operationGeneration: gen3, expectedModelID: "model-b"))
+
+        coordinator.setReady(modelID: "model-b", backend: "gpu")
+        XCTAssertFalse(
+            coordinator.ownsCompletedLoad(operationGeneration: gen1, expectedModelID: "model-a"),
+            "新代际已就绪为 .ready(model-b) 后，迟到的旧代际 gen1 必须判定为已取代"
+        )
+
+        // 2. P1-3: 活跃轮次中无界面推理因内存熔断或取消提前终结事务后，延续守卫必须立即返回 false 阻断无事务裸跑
+        let txn = coordinator.beginGeneration(modelID: "model-b")
+        txn.begin()
+        XCTAssertTrue(
+            coordinator.isTurnContinuationValid(
+                transactionID: txn.id,
+                activeTurnTransactionID: txn.id,
+                isCurrentSession: true
+            )
+        )
+
+        // 模拟无界面 streamLLM 触发内存熔断 finishTurn：事务标记为 .memoryPressure 终态且 activeTurnContext 清空
+        txn.markTerminated(reason: .memoryPressure)
+        _ = coordinator.completeGeneration()
+        XCTAssertFalse(
+            coordinator.isTurnContinuationValid(
+                transactionID: txn.id,
+                activeTurnTransactionID: nil,
+                isCurrentSession: true
+            ),
+            "无界面流内存熔断结束事务并清空 activeTurnContext 后，工具链与规划器守卫必须阻断继续裸跑"
+        )
+        XCTAssertFalse(
+            coordinator.isTurnContinuationValid(
+                transactionID: txn.id,
+                activeTurnTransactionID: txn.id,
+                isCurrentSession: true
+            ),
+            "即使局部仍持有旧 transactionID，只要事务已进入终态也必须拒绝继续执行"
+        )
     }
 }
 

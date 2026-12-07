@@ -977,6 +977,7 @@ class LiveModeEngine {
             cameraOff: cameraOffNote
         )
 
+        var memoryGuardStatusOverride: String?
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -1074,9 +1075,8 @@ class LiveModeEngine {
             print("[Live] ⏱ LLM timeout (15s)")
         } catch let memoryError as LiteRTMemoryGuardError {
             print("[Live] ⚠️ LLM aborted by memory guard: \(memoryError.localizedDescription)")
-            if rawBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                statusMessage = memoryError.localizedDescription
-            }
+            memoryGuardStatusOverride = memoryError.localizedDescription
+            statusMessage = memoryError.localizedDescription
         } catch {
             print("[Live] ❌ LLM error: \(error)")
         }
@@ -1101,7 +1101,7 @@ class LiveModeEngine {
 
             turnPhase = .listening
             state = .listening
-            statusMessage = liveStrings.listeningPrompt
+            statusMessage = memoryGuardStatusOverride ?? liveStrings.listeningPrompt
             scheduleIncompleteTurnFollowUp(type: incompleteType, transcript: transcript, generation: gen)
             print("[Live] 👂 Listening...")
             return
@@ -1116,9 +1116,21 @@ class LiveModeEngine {
             print(metrics.summary())
             return
         }
+        if let memoryGuardStatusOverride, lastReply.isEmpty {
+            currentTurnMetrics = nil
+            print(metrics.summary())
+            turnPhase = .listening
+            state = .listening
+            statusMessage = memoryGuardStatusOverride
+            inputLevel = 0
+            print("[Live] 👂 Listening (memory guard notice retained)...")
+            return
+        }
         turnPhase = .speaking
         state = .speaking
-        statusMessage = liveStrings.speaking
+        if memoryGuardStatusOverride == nil {
+            statusMessage = liveStrings.speaking
+        }
         await ttsQueue?.waitUntilDone()
 
         // Sync TTS timestamp from shared metrics (set by enqueueForPlayback)
@@ -1140,7 +1152,7 @@ class LiveModeEngine {
         lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
         turnPhase = .listening
         state = .listening
-        statusMessage = liveStrings.listeningPrompt
+        statusMessage = memoryGuardStatusOverride ?? liveStrings.listeningPrompt
         inputLevel = 0
         print("[Live] 👂 Listening...")
     }

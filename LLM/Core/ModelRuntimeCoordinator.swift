@@ -228,11 +228,11 @@ public final class ModelRuntimeCoordinator {
             inference.setPreferredBackend(backend)
             try await inference.load(modelID: modelID)
 
-            // 如果在异步加载期间已被并发 unload() 或新一轮编排操作取代，立即回收新实例且不触碰当前状态。
-            guard recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
-                  case .loading(let loadingModelID, _) = sessionState,
-                  loadingModelID == modelID else {
-                await inference.unloadAsync()
+            // 如果在异步加载期间已被并发 unload() 或新一轮代际编排操作取代，底层引擎所有权已移交新代际（各后端已在并发卸载时自清），严禁旧代际调用 unloadAsync() 误卸新模型。
+            guard recoveryCoordinator.ownsCompletedLoad(
+                operationGeneration: operationGeneration,
+                expectedModelID: modelID
+            ) else {
                 throw CoordinatorError.invalidStateTransition("Load superseded while in \(sessionState)")
             }
 
@@ -254,9 +254,10 @@ public final class ModelRuntimeCoordinator {
             log.info("load(\(modelID, privacy: .public)) → ready")
         } catch {
             // 仅当操作代际未变且仍处于本轮 .loading 态时迁移至 .failed，绝不覆盖并发 unload 的 .unloading / .idle 状态。
-            if recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
-               case .loading(let loadingModelID, _) = sessionState,
-               loadingModelID == modelID {
+            if recoveryCoordinator.ownsCompletedLoad(
+                operationGeneration: operationGeneration,
+                expectedModelID: modelID
+            ) {
                 let runtimeError = RuntimeError.from(error, backend: backend)
                 transition(to: .failed(runtimeError))
             }
@@ -344,10 +345,10 @@ public final class ModelRuntimeCoordinator {
             inference.setPreferredBackend(newBackend)
             try await inference.load(modelID: modelID)
 
-            guard recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
-                  case .loading(let loadingModelID, _) = sessionState,
-                  loadingModelID == modelID else {
-                await inference.unloadAsync()
+            guard recoveryCoordinator.ownsCompletedLoad(
+                operationGeneration: operationGeneration,
+                expectedModelID: modelID
+            ) else {
                 throw CoordinatorError.invalidStateTransition("Backend switch superseded while in \(sessionState)")
             }
 
@@ -362,9 +363,10 @@ public final class ModelRuntimeCoordinator {
             log.info("switchBackend → ready on \(newBackend, privacy: .public)")
         } catch {
             // Switch failed — 仅在本代际仍处于 .loading 时迁移至 .failed
-            if recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
-               case .loading(let loadingModelID, _) = sessionState,
-               loadingModelID == modelID {
+            if recoveryCoordinator.ownsCompletedLoad(
+                operationGeneration: operationGeneration,
+                expectedModelID: modelID
+            ) {
                 let category: RuntimeError.ErrorCategory = (error as? CoordinatorError) == .backgroundGPUExecutionDisallowed
                     ? .backendNotAvailable
                     : .engineCreationFailed
@@ -473,6 +475,19 @@ public final class ModelRuntimeCoordinator {
             log.warning("recoverStuckGenerationIfBackendIdle cancelled while backend is still generating; leaving txn=\(txn.id.uuidString.prefix(8), privacy: .public) active")
         }
         return txn
+    }
+
+    /// 校验指定事务在当前会话与活跃轮次上下文中是否仍处于未终结的可延续状态。
+    public func isTurnContinuationValid(
+        transactionID: UUID,
+        activeTurnTransactionID: UUID?,
+        isCurrentSession: Bool
+    ) -> Bool {
+        recoveryCoordinator.isTurnContinuationValid(
+            transactionID: transactionID,
+            activeTurnTransactionID: activeTurnTransactionID,
+            isCurrentSession: isCurrentSession
+        )
     }
 
     /// 当前 transaction 完成后，回到 ready。

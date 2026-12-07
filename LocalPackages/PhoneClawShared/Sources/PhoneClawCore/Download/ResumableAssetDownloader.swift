@@ -905,9 +905,10 @@ public actor ResumableAssetDownloader {
                 let hasResumeData = fileSize(resumeDataURL) > 0
                 let recordedResumeBytes = hasResumeData ? max(0, manifestEntries[file.relativePath]?.downloadedBytes ?? 0) : 0
                 alreadyOnDisk = min(expected, max(max(0, partialBytes), recordedResumeBytes))
-                // 当已有非空 .part 分片且未走 URLSession resumeData 时，transfer 先将剩余字节写入临时文件，
-                // 再由 appendDownloadedFile 追加进 .part 后才删除临时文件，因此该文件合并瞬间需额外占用一份 remaining 临时空间。
-                usesRangeAppendMerge = partialBytes > 0 && !hasResumeData
+                // 当已有非空 .part 分片时（无论磁盘是否残留旧 resumeData，offset > 0 路径均走 Range 续传），
+                // transfer 先将剩余字节写入临时文件，再由 appendDownloadedFile 追加进 .part 后才删除临时文件，
+                // 因此该文件合并瞬间需额外占用一份 remaining 临时空间。
+                usesRangeAppendMerge = partialBytes > 0
             }
             let remaining = max(0, expected - alreadyOnDisk)
             required += remaining
@@ -1030,7 +1031,7 @@ private final class ProgressPersistenceThrottler: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingSnapshot: DownloadProgressSnapshot?
     private var pendingManifest: DownloadManifest?
-    private var lastPersistedAt: CFAbsoluteTime = 0
+    private var lastPersistedAt: TimeInterval?
     private var workerTask: Task<Void, Never>?
     private var isStopped = false
 
@@ -1102,14 +1103,20 @@ private final class ProgressPersistenceThrottler: @unchecked Sendable {
         var waitSeconds: TimeInterval = 0
 
         if let candidateManifest = pendingManifest {
-            let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = now - lastPersistedAt
-            if lastPersistedAt == 0 || elapsed >= minimumPersistInterval {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let previous = lastPersistedAt, now >= previous {
+                let elapsed = now - previous
+                if elapsed >= minimumPersistInterval {
+                    manifestToPersist = candidateManifest
+                    pendingManifest = nil
+                    lastPersistedAt = now
+                } else {
+                    waitSeconds = min(minimumPersistInterval, max(0, minimumPersistInterval - elapsed))
+                }
+            } else {
                 manifestToPersist = candidateManifest
                 pendingManifest = nil
                 lastPersistedAt = now
-            } else {
-                waitSeconds = minimumPersistInterval - elapsed
             }
         }
 

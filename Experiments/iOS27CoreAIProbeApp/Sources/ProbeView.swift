@@ -597,7 +597,7 @@ struct ProbeView: View {
             self.reason = reason
         }
 
-        #if canImport(FoundationModels) && canImport(CoreAI)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         @available(iOS 27.0, *)
         init(_ route: GuidedSkillRoute) {
             self.action = route.action

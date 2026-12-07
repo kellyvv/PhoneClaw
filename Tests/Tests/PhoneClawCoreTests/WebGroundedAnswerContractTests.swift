@@ -197,6 +197,26 @@ final class WebGroundedAnswerContractTests: XCTestCase {
         )
         XCTAssertTrue(inlineMismatchResult.shouldRepair)
         XCTAssertTrue(inlineMismatchResult.issues.contains("回答の言語が現在の会話の言語と一致していません。"))
+
+        // P2-2: Markdown 加粗与全角括号变体（"**まとめ**：" / "【まとめ】"）配短纯中文正文（< 20 汉字），
+        // 即使经 appendSourceCitation 规范化后也严禁凭借残留标题平假名蒙混通过日语一致性校验
+        for headingVariant in ["**まとめ**：今天北京晴朗气温二十五度。", "【まとめ】今天北京晴朗气温二十五度。"] {
+            let normalizedVariant = WebAnswerValidator.appendSourceCitation(
+                to: headingVariant,
+                toolResultDetail: toolDetail,
+                language: .ja
+            )
+            let variantValidation = WebAnswerValidator.validateGroundedWebAnswer(
+                normalizedVariant,
+                toolName: "web-search",
+                toolResultDetail: toolDetail,
+                language: .ja
+            )
+            XCTAssertTrue(
+                variantValidation.issues.contains("回答の言語が現在の会話の言語と一致していません。"),
+                "标题变体不得让短纯中文正文绕过日语校验: \(headingVariant), issues=\(variantValidation.issues)"
+            )
+        }
     }
 
     // MARK: - 3. 来源过滤、陈旧日期剔除与概念匹配

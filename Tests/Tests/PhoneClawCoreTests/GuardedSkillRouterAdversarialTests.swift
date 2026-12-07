@@ -415,4 +415,53 @@ final class GuardedSkillRouterAdversarialTests: XCTestCase {
             "儒略历与公历历史概念对比在第 2 层亦不得误路由至个人日历技能"
         )
     }
+
+    func testCompoundScienceSearchIsNotShortCircuitedAndSlashTechTermsPreserveKV() {
+        let allSkills: Set<String> = [
+            "calendar", "reminders", "contacts", "clipboard",
+            "translate", "health", "web-search", "web-fetch"
+        ]
+
+        // 1. P1-7: 以泛指生物科普开头但后接联网搜索/动作请求的复合指令，严禁被第 2 层提前短路为 .answerDirectly 或跳过意图探针
+        let compoundPrompts = [
+            "为什么人需要睡眠？请搜索相关论文",
+            "人为什么需要运动，帮我查一下最新指南",
+            "Why do humans need sleep? Please search recent papers"
+        ]
+        for prompt in compoundPrompts {
+            XCTAssertNotEqual(
+                GuardedSkillRouter.route(for: prompt, enabledSkillIDs: allSkills)?.action,
+                .answerDirectly,
+                "复合动作指令严禁被生物科普前缀提前短路为直答: \(prompt)"
+            )
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "复合动作指令在活跃会话中严禁跳过意图探针: \(prompt)"
+            )
+        }
+
+        // 正向保持：纯单句生物科普仍走直答并跳过探针保护 KV
+        XCTAssertEqual(
+            GuardedSkillRouter.route(for: "为什么人需要睡眠？", enabledSkillIDs: allSkills)?.action,
+            .answerDirectly
+        )
+        XCTAssertTrue(GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("Why do humans need sleep?"))
+
+        // 2. P2-1: 带斜杠的纯技术术语（TCP/IP、HTTP/2、CI/CD、I/O、C/C++）严禁被误判为本地文件路径而击穿活跃会话 KV 缓存
+        let slashTechPrompts = [
+            "解释一下 TCP/IP 和 HTTP/2 的区别",
+            "什么是 CI/CD 与异步 I/O 模型？",
+            "介绍一下 C/C++ 的内存管理"
+        ]
+        for techPrompt in slashTechPrompts {
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(techPrompt),
+                "含斜杠的纯技术概念问句应保护活跃会话 KV 缓存: \(techPrompt)"
+            )
+        }
+
+        // 真实 Unix 路径引用仍不跳过意图探针
+        XCTAssertFalse(GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("查看 /etc/hosts 内容"))
+        XCTAssertFalse(GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("打开 ~/Desktop 目录"))
+    }
 }

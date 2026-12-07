@@ -360,7 +360,7 @@ public enum GuardedSkillRouter {
         }
         let urlPatterns = [
             #"(?i)(?<![a-z0-9])[a-z0-9-]+\.(com|cn|org|net|io|dev|ai|edu|gov|me|app|jp|co)(?![a-z0-9])"#,
-            #"(?:~\/|\/[a-z0-9._-]+)"#
+            #"(?<![a-zA-Z0-9_+])(?:~\/|\/[a-z0-9._-]+)"#
         ]
         return matchesAnyRegex(normalized, patterns: urlPatterns)
     }
@@ -388,6 +388,9 @@ public enum GuardedSkillRouter {
     private static func isGenericScientificHealthConceptQuery(_ normalized: String) -> Bool {
         let personalOrDeviceInstanceSignals = [
             "我", "咱们", "my", "mine", "me",
+            "帮我", "替我", "请帮", "搜索", "搜尋", "查找", "查询", "查詢", "查一下", "查看", "打开", "打開",
+            "安排", "创建", "創建", "添加", "新建", "预约", "預約", "删除", "刪除", "保存", "复制", "複製", "粘贴", "貼上", "翻译", "翻譯",
+            "论文", "論文", "文献", "文獻",
             "今天", "昨晚", "昨天", "明天", "本周", "本週", "这周", "這週", "上周", "上週", "本月",
             "最近", "最新", "现在", "現在", "当前", "當前", "目前", "实时", "即時",
             "数据", "數據", "记录", "記錄", "情况", "情況", "报告", "報告", "统计", "統計",
@@ -401,19 +404,20 @@ public enum GuardedSkillRouter {
             "today", "yesterday", "last night", "tonight", "this week", "last week", "this month",
             "recent", "recently", "latest", "current", "currently",
             "data", "log", "record", "records", "stats", "summary", "check", "show", "how many", "how much",
-            "clipboard", "pasteboard", "reminder", "reminders", "calendar", "schedule", "meeting", "contact", "contacts",
+            "search", "lookup", "find", "open", "schedule", "book", "remind", "create", "delete", "save", "copy", "paste", "translate", "paper", "papers",
+            "clipboard", "pasteboard", "reminder", "reminders", "calendar", "meeting", "contact", "contacts",
             "note", "notes", "memo", "recording", "recordings", "photo", "photos", "bluetooth", "alarm",
-            "今日", "昨日", "昨夜", "今週", "先週", "最近", "データ", "記録", "メモ", "予定", "連絡先", "リマインダー"
+            "今日", "昨日", "昨夜", "今週", "先週", "最近", "データ", "記録", "メモ", "予定", "連絡先", "リマインダー", "検索", "調べて", "開いて"
         ]
         if containsAny(normalized, personalOrDeviceInstanceSignals) || containsURLOrDomainReference(normalized) {
             return false
         }
-        // 必须显式具备泛指生物主语（严禁设为可选 ?）且聚焦生理/健康概念词，杜绝无界 .* 吞入“会议”的“会”等业务词。
+        // 必须显式具备句首与句尾锚点、泛指生物主语且不跨越分句标点，严禁把“为什么人需要睡眠？请搜索相关论文”等复合指令短路为纯科普。
         let genericSciencePatterns = [
-            #"^(?:为什么|為什麼)(?:人|人类|人類|动物|動物|婴儿|嬰兒|大人|小孩|哺乳动物)(?:需要|要|会|會|每天要|必须要)[^?？]{0,16}(?:睡眠|睡觉|睡覺|做梦|做夢|运动|運動|锻炼|鍛煉|心率|心跳|血压|血壓|卡路里|新陈代谢|呼吸)"#,
-            #"(?:人|人类|人類|动物|動物)(?:为什么|為什麼)(?:需要|要|会|會)[^?？]{0,16}(?:睡眠|睡觉|睡覺|做梦|做夢|运动|運動|锻炼|鍛煉|心跳|呼吸)"#,
-            #"^(?:why do|why does)\s+(?:people|humans|animals|babies|mammals|adults|children)\s+(?:need|require|have)\s+(?:to\s+)?(?:sleep|exercise|dream|workout|breathe)"#,
-            #"^why is\s+(?:sleep|exercise|heart rate|blood pressure)\s+important"#
+            #"^(?:为什么|為什麼)(?:人|人类|人類|动物|動物|婴儿|嬰兒|大人|小孩|哺乳动物)(?:需要|要|会|會|每天要|必须要)[^?？,，。；;!！\n]{0,16}(?:睡眠|睡觉|睡覺|做梦|做夢|运动|運動|锻炼|鍛煉|心率|心跳|血压|血壓|卡路里|新陈代谢|呼吸)(?:吗|呢|呀|啊)?[?？.。!！\s]*$"#,
+            #"^(?:人|人类|人類|动物|動物)(?:为什么|為什麼)(?:需要|要|会|會)[^?？,，。；;!！\n]{0,16}(?:睡眠|睡觉|睡覺|做梦|做夢|运动|運動|锻炼|鍛煉|心跳|呼吸)(?:吗|呢|呀|啊)?[?？.。!！\s]*$"#,
+            #"^(?:why do|why does)\s+(?:people|humans|animals|babies|mammals|adults|children)\s+(?:need|require|have)\s+(?:to\s+)?(?:sleep|exercise|dream|workout|breathe)(?:\s+every\s+day)?[?？.。!！\s]*$"#,
+            #"^why is\s+(?:sleep|exercise|heart rate|blood pressure)\s+important(?:\s+for\s+(?:humans|people|health))?[?？.。!！\s]*$"#
         ]
         return matchesAnyRegex(normalized, patterns: genericSciencePatterns)
     }
@@ -730,24 +734,30 @@ public enum GuardedSkillRouter {
         }
 
         let scrubbedCalendar = strippingHistoricalCalendarCompounds(text)
-        if isGenericScientificHealthConceptQuery(scrubbedCalendar) {
-            return true
-        }
-
-        return !containsAny(scrubbedCalendar, [
+        if containsAny(scrubbedCalendar, [
             "安排", "创建", "添加", "新建", "预约", "约会", "日程", "提醒", "待办",
             "联系人", "通讯录", "电话", "手机", "号码", "邮箱", "邮件",
-            "健康", "步数", "心率", "睡眠", "卡路里", "血压", "血氧", "体重",
             "剪贴板", "粘贴板", "剪切板", "备忘录", "笔记", "便签", "录音", "相册", "照片", "文件",
             "天氣", "新聞", "熱搜", "股價", "匯率", "備忘錄", "筆記", "錄音",
             "天气", "新闻", "热搜", "股价", "汇率", "油价", "金价", "实时", "最新", "最近", "目前", "今天", "昨天", "明天", "本周",
             "网页", "网站", "首页",
             "我的", "帮我", "替我", "查看", "查询", "查一下", "搜索", "打开", "删除", "保存", "复制", "粘贴",
             "schedule", "book", "remind", "contact", "contacts", "phone", "email",
-            "health", "steps", "heart rate", "sleep", "clipboard", "pasteboard", "recording", "recordings", "voice memo",
+            "clipboard", "pasteboard", "recording", "recordings", "voice memo",
             "weather", "news", "latest", "recent", "today", "this week",
             "my", "mine", "what is in", "what's in", "what is on", "what's on",
             "search", "lookup", "check", "open", "delete", "save", "copy", "paste"
+        ]) {
+            return false
+        }
+
+        if isGenericScientificHealthConceptQuery(scrubbedCalendar) {
+            return true
+        }
+
+        return !containsAny(scrubbedCalendar, [
+            "健康", "步数", "心率", "睡眠", "卡路里", "血压", "血氧", "体重",
+            "health", "steps", "heart rate", "sleep"
         ])
     }
 

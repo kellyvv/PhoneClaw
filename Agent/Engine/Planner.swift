@@ -289,6 +289,7 @@ extension AgentEngine {
                 log("[Agent] planner abandoned after task cancellation")
                 if sessionStore.currentSessionID == planningSessionID {
                     markSkillsDone(Array(loadedDisplayNames.values))
+                    settleAbortedHeadlessTurnIfNeeded(for: turnContext)
                 }
                 abandonTurnIfOwner(turnContext, reason: "planner_task_cancelled")
                 return false
@@ -296,6 +297,13 @@ extension AgentEngine {
             guard sessionStore.currentSessionID == planningSessionID else {
                 log("[Agent] planner abandoned after session change")
                 abandonTurnIfOwner(turnContext, reason: "planner_session_changed")
+                return false
+            }
+            guard isActiveTurnContinuationValid(turnContext, expectedSessionID: planningSessionID) else {
+                log("[Agent] planner abandoned after turn transaction ended or superseded")
+                markSkillsDone(Array(loadedDisplayNames.values))
+                settleAbortedHeadlessTurnIfNeeded(for: turnContext)
+                abandonTurnIfOwner(turnContext, reason: "planner_turn_inactive")
                 return false
             }
             return true
@@ -472,6 +480,7 @@ extension AgentEngine {
             log("[Agent] planner prompt chars=\(planningPrompt.count), candidateSkills=\(remainingSkillIds.count), pass=\(planningPass)")
 
             guard let rawPlan = await streamLLM(prompt: planningPrompt, images: images, turnContext: turnContext) else {
+                guard continueIfCurrentPlanningSession() else { return true }
                 let message = completedSteps.isEmpty
                     ? tr(
                         "⚠️ 无法生成执行计划，请重试。",
@@ -606,6 +615,12 @@ extension AgentEngine {
                     guard continueIfCurrentPlanningSession() else { return true }
 
                     guard let rawOutput = await streamLLM(prompt: contentPrompt, images: images, turnContext: turnContext) else {
+                        guard continueIfCurrentPlanningSession() else {
+                            if messages.indices.contains(cardIndex) {
+                                messages[cardIndex].update(role: .system, content: "done", skillName: displayName)
+                            }
+                            return true
+                        }
                         guard updatePlannerMessageStateIfCurrent(
                             at: cardIndex,
                             role: .system,
@@ -669,6 +684,7 @@ extension AgentEngine {
                     )
 
                     guard let rawArguments = await streamLLM(prompt: argumentsPrompt, images: images, turnContext: turnContext) else {
+                        guard continueIfCurrentPlanningSession() else { return true }
                         finishPlanning(with: tr(
                             "⚠️ 无法提取步骤参数，请重试。",
                             "⚠️ Could not extract step parameters. Please retry.",

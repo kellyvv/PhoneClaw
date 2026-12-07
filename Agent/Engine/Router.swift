@@ -491,6 +491,10 @@ extension AgentEngine {
                 abandonTurnIfOwner(turnContext, reason: "prior_context_session_changed")
                 return
             }
+            guard isActiveTurnContinuationValid(turnContext, expectedSessionID: contextSessionID) else {
+                abandonTurnIfOwner(turnContext, reason: "prior_context_turn_inactive")
+                return
+            }
             if messages.indices.contains(msgIndex) {
                 messages[msgIndex].update(content: fallbackReplyForPriorContextArtifact(artifact))
             }
@@ -498,8 +502,8 @@ extension AgentEngine {
             finishTurn(context: turnContext)
             return
         }
-        guard sessionStore.currentSessionID == contextSessionID else {
-            abandonTurnIfOwner(turnContext, reason: "prior_context_session_changed")
+        guard isActiveTurnContinuationValid(turnContext, expectedSessionID: contextSessionID) else {
+            abandonTurnIfOwner(turnContext, reason: "prior_context_turn_inactive")
             return
         }
 

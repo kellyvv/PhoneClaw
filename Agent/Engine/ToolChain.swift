@@ -201,11 +201,12 @@ extension AgentEngine {
             sessionStore.currentSessionID == toolChainSessionID
         }
 
-        func continueIfCurrentToolChainSession() -> Bool {
+        func continueIfCurrentToolChainSession(draftFallback: String? = nil) -> Bool {
             guard !Task.isCancelled else {
                 log("[Agent] tool chain abandoned after task cancellation")
                 if isCurrentToolChainSession() {
                     markCurrentTurnPendingSkillsDone()
+                    settleAbortedHeadlessTurnIfNeeded(for: turnContext, draftFallback: draftFallback)
                 }
                 abandonTurnIfOwner(turnContext, reason: "tool_chain_task_cancelled")
                 return false
@@ -213,6 +214,13 @@ extension AgentEngine {
             guard isCurrentToolChainSession() else {
                 log("[Agent] tool chain abandoned after session change")
                 abandonTurnIfOwner(turnContext, reason: "tool_chain_session_changed")
+                return false
+            }
+            guard isActiveTurnContinuationValid(turnContext, expectedSessionID: toolChainSessionID) else {
+                log("[Agent] tool chain abandoned after turn transaction ended or superseded")
+                markCurrentTurnPendingSkillsDone()
+                settleAbortedHeadlessTurnIfNeeded(for: turnContext, draftFallback: draftFallback)
+                abandonTurnIfOwner(turnContext, reason: "tool_chain_turn_inactive")
                 return false
             }
             return true
@@ -1003,7 +1011,7 @@ extension AgentEngine {
                         images: images,
                         turnContext: turnContext
                     )
-                    guard continueIfCurrentToolChainSession() else { return }
+                    guard continueIfCurrentToolChainSession(draftFallback: finalizedAnswer) else { return }
                     guard updateMessageContentIfCurrent(at: followUpIndex, content: finalizedAnswer) else { return }
                 }
                 finishTurnIfCurrentToolChainSession()

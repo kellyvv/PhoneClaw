@@ -134,6 +134,16 @@ final class LiveLandVoiceRuntime {
     func prepareForAppBackground() {
         guard isRunning, let agentEngine else { return }
         isAppInBackground = true
+        if preLiveLandBackend == nil {
+            switch agentEngine.coordinator.sessionState {
+            case .ready(_, let backend) where backend == "gpu":
+                preLiveLandBackend = "gpu"
+            default:
+                if agentEngine.inference.usesMetalGPU {
+                    preLiveLandBackend = "gpu"
+                }
+            }
+        }
         if backgroundContinuation.supportsBackgroundGPU {
             backgroundContinuation.begin(title: "PhoneClaw LiveLand", subtitle: "Listening")
         }
@@ -680,6 +690,14 @@ final class LiveLandVoiceRuntime {
         agentEngine.coordinator.isBackgroundGPUContinuationActive = hasActiveGPU
         guard !hasActiveGPU else { return true }
 
+        if case .unloading = agentEngine.coordinator.sessionState {
+            _ = await agentEngine.coordinator.unload()
+            guard isRunning, isAppInBackground else { return !isAppInBackground }
+        } else if case .failed = agentEngine.coordinator.sessionState {
+            try? await agentEngine.coordinator.recover(option: .switchBackend("cpu"))
+            guard isRunning, isAppInBackground else { return !isAppInBackground }
+        }
+
         switch agentEngine.coordinator.sessionState {
         case .ready(_, let backend):
             guard backend == "gpu" else {
@@ -728,6 +746,11 @@ final class LiveLandVoiceRuntime {
         guard let agentEngine else {
             preLiveLandBackend = nil
             return
+        }
+        if case .unloading = agentEngine.coordinator.sessionState {
+            _ = await agentEngine.coordinator.unload()
+        } else if case .failed = agentEngine.coordinator.sessionState {
+            try? await agentEngine.coordinator.recover(option: .switchBackend(backend))
         }
         switch agentEngine.coordinator.sessionState {
         case .ready(_, let currentBackend):
