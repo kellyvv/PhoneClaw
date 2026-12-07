@@ -1,4 +1,72 @@
 import Foundation
+import os
+
+// MARK: - 后台持续语音活跃会话注册表
+
+/// 跨平台线程安全的后台语音活跃会话注册表。
+/// 仅由持有持续实时语音链路的引擎（如 `LiveAudioIO`）在启动/停止时成对注册与释放，
+/// 供运行时协调器精确判定后台 Metal GPU 推理豁免，彻底杜绝前台按住说话录音污染全局音频类别判断。
+public final class BackgroundVoiceActivityRegistry: @unchecked Sendable {
+    public static let shared = BackgroundVoiceActivityRegistry()
+
+    private struct RegistryState {
+        var activeAudioPipelines: Set<UUID> = []
+        var backgroundGPUExemptSessions: Set<UUID> = []
+    }
+
+    private let stateLock = OSAllocatedUnfairLock(initialState: RegistryState())
+
+    public init() {}
+
+    /// 注册活跃语音会话。
+    /// - Parameters:
+    ///   - id: 会话唯一标识。
+    ///   - grantsBackgroundGPUExemption: 是否授予持续后台 Metal GPU 推理豁免（全双工 `Live` 语音传 `true`；灵动岛纯采集 `.inputOnlyMeasurement` 传 `false`，其后台 GPU 仅受 `BGContinuedProcessingTask(.gpu)` 续期控制）。
+    public func acquireSession(id: UUID, grantsBackgroundGPUExemption: Bool = true) {
+        stateLock.withLock { state in
+            _ = state.activeAudioPipelines.insert(id)
+            if grantsBackgroundGPUExemption {
+                _ = state.backgroundGPUExemptSessions.insert(id)
+            } else {
+                _ = state.backgroundGPUExemptSessions.remove(id)
+            }
+        }
+    }
+
+    public func releaseSession(id: UUID) {
+        stateLock.withLock { state in
+            _ = state.activeAudioPipelines.remove(id)
+            _ = state.backgroundGPUExemptSessions.remove(id)
+        }
+    }
+
+    /// 是否存在任何活跃语音引擎管线（用于保护全局 `AVAudioSession` 不被误切回 `.ambient`）。
+    public var hasActiveVoiceSession: Bool {
+        stateLock.withLock { state in
+            !state.activeAudioPipelines.isEmpty
+        }
+    }
+
+    /// 是否存在授予持续后台 Metal GPU 豁免的全双工实时语音会话。
+    public var hasActiveBackgroundGPUVoiceSession: Bool {
+        stateLock.withLock { state in
+            !state.backgroundGPUExemptSessions.isEmpty
+        }
+    }
+
+    public var activeSessionCount: Int {
+        stateLock.withLock { state in
+            state.activeAudioPipelines.count
+        }
+    }
+
+    public func resetForTesting() {
+        stateLock.withLock { state in
+            state.activeAudioPipelines.removeAll()
+            state.backgroundGPUExemptSessions.removeAll()
+        }
+    }
+}
 
 // MARK: - 跨平台运行时会话契约、生成恢复协调与会话保存纯逻辑
 
@@ -251,7 +319,8 @@ public final class GenerationRecoveryCoordinator {
         guard let txn = currentTransaction, txn.isTerminal else {
             return false
         }
-        guard case .generating(let modelID, _) = sessionState else {
+        guard case .generating(let modelID, let activeTxnID) = sessionState,
+              activeTxnID == txn.id else {
             return false
         }
         setSessionState(.ready(modelID: modelID, backend: lastKnownBackend))
@@ -271,6 +340,9 @@ public final class GenerationRecoveryCoordinator {
         if backend.isGenerating {
             backend.cancel()
             let terminationResult = await txn.waitForTerminationResult(timeout: terminationTimeout)
+            guard currentTransaction?.id == txn.id else {
+                return txn
+            }
             switch terminationResult {
             case .terminated:
                 break
@@ -280,6 +352,9 @@ public final class GenerationRecoveryCoordinator {
                     break
                 }
                 let timeoutResult = await waitOneMoreWindowIfStillPrefilling(txn)
+                guard currentTransaction?.id == txn.id else {
+                    return txn
+                }
                 if timeoutResult == .terminated {
                     break
                 }
@@ -310,10 +385,17 @@ public final class GenerationRecoveryCoordinator {
             txn.markTerminated(reason: .error(reason))
         }
 
+        guard currentTransaction?.id == txn.id else {
+            return txn
+        }
         if txn.didBeginStreaming {
             await backend.resetKVSession()
         }
-        if case .generating(let modelID, _) = sessionState {
+        guard currentTransaction?.id == txn.id else {
+            return txn
+        }
+        if case .generating(let modelID, let activeTxnID) = sessionState,
+           activeTxnID == txn.id {
             setSessionState(.ready(modelID: modelID, backend: lastKnownBackend))
         }
         return txn
@@ -324,6 +406,7 @@ public final class GenerationRecoveryCoordinator {
         guard let txn = currentTransaction else { return .noActiveTransaction }
 
         if txn.isTerminal {
+            guard currentTransaction?.id == txn.id else { return .completed }
             await backend.resetKVSession()
         } else {
             let didBeginStreaming = txn.didBeginStreaming
@@ -336,6 +419,9 @@ public final class GenerationRecoveryCoordinator {
             if needsStreamWait {
                 backend.cancel()
                 let terminationResult = await txn.waitForTerminationResult(timeout: terminationTimeout)
+                guard currentTransaction?.id == txn.id else {
+                    return .completed
+                }
                 switch terminationResult {
                 case .terminated:
                     break
@@ -345,6 +431,9 @@ public final class GenerationRecoveryCoordinator {
                         break
                     }
                     let timeoutResult = await waitOneMoreWindowIfStillPrefilling(txn)
+                    guard currentTransaction?.id == txn.id else {
+                        return .completed
+                    }
                     if timeoutResult == .terminated {
                         break
                     }
@@ -372,16 +461,23 @@ public final class GenerationRecoveryCoordinator {
                     return .deferred
                 }
 
+                guard currentTransaction?.id == txn.id else {
+                    return .completed
+                }
                 await backend.resetKVSession()
             } else {
                 txn.markTerminated(reason: .userCancelled)
-                if didBeginStreaming {
+                if didBeginStreaming, currentTransaction?.id == txn.id {
                     await backend.resetKVSession()
                 }
             }
         }
 
-        if case .generating(let modelID, _) = sessionState {
+        guard currentTransaction?.id == txn.id else {
+            return .completed
+        }
+        if case .generating(let modelID, let activeTxnID) = sessionState,
+           activeTxnID == txn.id {
             setSessionState(.ready(modelID: modelID, backend: lastKnownBackend))
         }
         return .completed
@@ -391,21 +487,47 @@ public final class GenerationRecoveryCoordinator {
     public func unload() async -> GenerationUnloadResult {
         switch sessionState {
         case .idle:
+            currentTransaction = nil
             return .noActiveRuntime
+        case .unloading:
+            return .deferred(.deferred)
         case .generating:
             let cancelResult = await cancelCurrentGeneration()
             guard cancelResult.canStartNewRuntime else {
                 return .deferred(cancelResult)
             }
+            if sessionState == .idle {
+                currentTransaction = nil
+                return .noActiveRuntime
+            }
+        case .loading, .switching:
+            backend.cancel()
         default:
             break
         }
 
-        if let modelID = sessionState.activeModelID {
+        let unloadingModelID: String? = {
+            if let activeID = sessionState.activeModelID {
+                return activeID
+            }
+            switch sessionState {
+            case .loading(let modelID, _):
+                return modelID
+            case .switching(_, let target):
+                return target.modelID
+            default:
+                return nil
+            }
+        }()
+
+        if let modelID = unloadingModelID {
             setSessionState(.unloading(modelID: modelID))
         }
         await backend.unloadAsync()
-        setSessionState(.idle)
+        currentTransaction = nil
+        if sessionState != .idle {
+            setSessionState(.idle)
+        }
         return .unloaded
     }
 
@@ -426,16 +548,15 @@ public final class GenerationRecoveryCoordinator {
     }
 
     private func abandonTimedOutGeneration(_ txn: GenerationTransaction, message: String) async {
+        guard currentTransaction?.id == txn.id else { return }
         let runtimeError = RuntimeError(
             message: message,
             category: .other,
             recoveryOptions: []
         )
-        if currentTransaction?.id == txn.id {
-            currentTransaction = nil
-            onStateDidChange?(sessionState, nil)
-        }
-        if case .generating = sessionState {
+        currentTransaction = nil
+        onStateDidChange?(sessionState, nil)
+        if case .generating(_, let activeTxnID) = sessionState, activeTxnID == txn.id {
             setSessionState(.failed(runtimeError))
         }
         await backend.abandonActiveRuntime(reason: message)

@@ -67,6 +67,7 @@ final class LiveLandVoiceRuntime {
         skillPromptHaptics.prepare()
 
         backgroundContinuation.end(success: true)
+        agentEngine.coordinator.isBackgroundGPUContinuationActive = false
         await liveActivity.startSession(headline: "LiveLand", entryPoint: "liveLand")
         hasLiveActivitySession = true
         observeLiveActivityDismissal()
@@ -108,12 +109,18 @@ final class LiveLandVoiceRuntime {
     func prepareForAppBackground() {
         guard isRunning, let agentEngine else { return }
         isAppInBackground = true
+        if backgroundContinuation.supportsBackgroundGPU {
+            backgroundContinuation.begin(title: "PhoneClaw LiveLand", subtitle: "Listening")
+        }
+        agentEngine.coordinator.isBackgroundGPUContinuationActive = backgroundContinuation.isGPUContinuationActive
         startBackgroundRuntimePreparation(agentEngine: agentEngine)
     }
 
     func restoreRuntimeForForeground() async {
         guard isRunning else { return }
         isAppInBackground = false
+        backgroundContinuation.end(success: true)
+        agentEngine?.coordinator.isBackgroundGPUContinuationActive = false
         let preparationTask = backgroundPreparationTask
         backgroundPreparationTask = nil
         if let preparationTask {
@@ -146,6 +153,7 @@ final class LiveLandVoiceRuntime {
         }
         hasLiveActivitySession = false
         backgroundContinuation.end(success: true)
+        engine?.coordinator.isBackgroundGPUContinuationActive = false
         if let preparationTask {
             _ = await preparationTask.value
         }
@@ -604,6 +612,7 @@ final class LiveLandVoiceRuntime {
             audioIO = nil
         }
         backgroundContinuation.end(success: false)
+        agentEngine?.coordinator.isBackgroundGPUContinuationActive = false
         if let preparationTask {
             _ = await preparationTask.value
         }
@@ -623,13 +632,18 @@ final class LiveLandVoiceRuntime {
 
     private func ensureRuntimeReadyForLiveLandAgent(agentEngine: AgentEngine) async -> Bool {
         if let backgroundPreparationTask {
-            return await backgroundPreparationTask.value
+            let prepared = await backgroundPreparationTask.value
+            // 若在后台期间系统已收回 BGContinuedProcessingTask(.gpu) 续期，不能沿用旧的 true 缓存跳过 CPU 降级
+            if !isAppInBackground || backgroundContinuation.isGPUContinuationActive {
+                return prepared
+            }
+            self.backgroundPreparationTask = nil
         }
         return await prepareRuntimeForBackgroundLiveLand(agentEngine: agentEngine)
     }
 
     private func prepareRuntimeForBackgroundLiveLand(agentEngine: AgentEngine) async -> Bool {
-        guard !backgroundContinuation.supportsBackgroundGPU else { return true }
+        guard !backgroundContinuation.isGPUContinuationActive else { return true }
         guard case .ready(_, let backend) = agentEngine.coordinator.sessionState else { return true }
         guard backend == "gpu" else {
             print("[LiveLand] background GPU unavailable; LiveLand runtime already backend=\(backend)")

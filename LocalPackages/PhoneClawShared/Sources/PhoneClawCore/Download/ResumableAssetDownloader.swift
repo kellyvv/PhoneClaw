@@ -26,31 +26,29 @@ public actor ResumableAssetDownloader {
         guard !asset.files.isEmpty else {
             throw DownloadFailure.invalidResponse("Download asset has no files")
         }
+        guard DownloadPathSecurity.isValidAssetID(asset.id) else {
+            throw DownloadFailure.fileSystem("Invalid download asset ID: \(asset.id)")
+        }
+        try validateAssetSecurity(asset)
 
         try fileManager.createDirectory(at: asset.destinationDirectory, withIntermediateDirectories: true)
-        try await preflightDiskSpace(for: asset)
-
         var manifest = try await readManifestOrRestart(assetID: asset.id)
             ?? freshManifest(for: asset, now: Date())
+        try await preflightDiskSpace(for: asset, manifest: manifest)
+
         let totalBytes = totalExpectedBytes(for: asset)
         var completedFiles = 0
         var completedBytes: Int64 = 0
 
         for file in asset.files {
-            let finalURL = asset.destinationDirectory.appendingPathComponent(file.relativePath, isDirectory: false)
-            if fileManager.fileExists(atPath: finalURL.path) {
-                let size = fileSize(finalURL)
-                let isUsable: Bool
-                if let expected = file.expectedSize {
-                    isUsable = size >= expected * 9 / 10
-                } else {
-                    isUsable = size > 0
-                }
-                if isUsable {
-                    completedFiles += 1
-                    completedBytes += size
-                    continue
-                }
+            let finalURL = try DownloadPathSecurity.containedFileURL(
+                in: asset.destinationDirectory,
+                relativePath: file.relativePath
+            )
+            if isCompletedDestinationFileUsable(finalURL, expectedSize: file.expectedSize) {
+                completedFiles += 1
+                completedBytes += fileSize(finalURL)
+                continue
             }
 
             let result = try await downloadFile(
@@ -106,8 +104,12 @@ public actor ResumableAssetDownloader {
         totalBytes: Int64?
     ) async throws -> (manifest: DownloadManifest, bytesWritten: Int64) {
         let partialURL = try await manifestStore.partialFileURL(for: asset.id, relativePath: file.relativePath)
-        let finalURL = asset.destinationDirectory.appendingPathComponent(file.relativePath, isDirectory: false)
+        let finalURL = try DownloadPathSecurity.containedFileURL(
+            in: asset.destinationDirectory,
+            relativePath: file.relativePath
+        )
         try fileManager.createDirectory(at: finalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try DownloadPathSecurity.assertContained(finalURL, within: asset.destinationDirectory, label: file.relativePath)
 
         var currentManifest = manifest
         if let recovered = try await finalizeRecoveredPartialIfComplete(
@@ -297,6 +299,12 @@ public actor ResumableAssetDownloader {
             expectedBytes: knownExpectedBytes
         )
         let manifestURL = try await manifestStore.manifestURL(for: asset.id)
+        let progressThrottler = ProgressPersistenceThrottler(
+            assetID: asset.id,
+            manifestStore: manifestStore,
+            observer: observer,
+            minimumPersistInterval: 0.25
+        )
         let handle = backgroundSession.start(
             request: request,
             resumeData: resumeData,
@@ -311,7 +319,7 @@ public actor ResumableAssetDownloader {
                 rangeOffset: offset,
                 usesResumeData: usingResumeData
             )
-        ) { [observer, manifestStore] bytesWritten, totalBytesExpected in
+        ) { bytesWritten, totalBytesExpected in
             let expectedBytes: Int64? = {
                 if totalBytesExpected > 0 {
                     if usingResumeData {
@@ -338,44 +346,42 @@ public actor ResumableAssetDownloader {
             let downloadedBytes = progress.downloadedBytes
             let bytesPerSecond = progress.bytesPerSecond
 
-            Task {
-                let updated = updatedManifestForProgress(
-                    manifest,
-                    asset: asset,
+            let updated = updatedManifestForProgress(
+                manifest,
+                asset: asset,
+                file: file,
+                source: source,
+                downloadedBytes: downloadedBytes,
+                expectedBytes: expectedBytes,
+                metadata: metadata
+            )
+            let snapshot = DownloadProgressSnapshot(
+                assetID: asset.id,
+                completedFileCount: completedFiles,
+                totalFileCount: asset.files.count,
+                downloadedBytes: completedBytes + downloadedBytes,
+                totalBytes: adjustedTotalBytes(
+                    configuredTotalBytes: totalBytes,
+                    completedBytes: completedBytes,
                     file: file,
-                    source: source,
-                    downloadedBytes: downloadedBytes,
-                    expectedBytes: expectedBytes,
-                    metadata: metadata
-                )
-                try? await manifestStore.writeManifest(updated, for: asset.id)
-                await observer.onProgress(
-                    DownloadProgressSnapshot(
-                        assetID: asset.id,
-                        completedFileCount: completedFiles,
-                        totalFileCount: asset.files.count,
-                        downloadedBytes: completedBytes + downloadedBytes,
-                        totalBytes: adjustedTotalBytes(
-                            configuredTotalBytes: totalBytes,
-                            completedBytes: completedBytes,
-                            file: file,
-                            expectedBytes: expectedBytes
-                        ),
-                        bytesPerSecond: bytesPerSecond,
-                        activeFilePath: file.relativePath,
-                        activeSourceLabel: source.label,
-                        phase: .downloading,
-                        updatedAt: Date()
-                    )
-                )
-            }
+                    expectedBytes: expectedBytes
+                ),
+                bytesPerSecond: bytesPerSecond,
+                activeFilePath: file.relativePath,
+                activeSourceLabel: source.label,
+                phase: .downloading,
+                updatedAt: Date()
+            )
+            progressThrottler.enqueue(manifest: updated, snapshot: snapshot)
         }
 
         let result: BackgroundDownloadResult
         do {
             result = try await handle.wait()
+            await progressThrottler.stop()
             try? fileManager.removeItem(at: resumeDataURL)
         } catch let error as BackgroundDownloadError {
+            await progressThrottler.stop()
             if let resumeData = error.resumeData {
                 try? resumeData.write(to: resumeDataURL, options: [.atomic])
             }
@@ -383,6 +389,9 @@ public actor ResumableAssetDownloader {
                 throw CancellationError()
             }
             throw error.underlyingError ?? error
+        } catch {
+            await progressThrottler.stop()
+            throw error
         }
 
         let httpResponse = result.response
@@ -789,18 +798,72 @@ public actor ResumableAssetDownloader {
         }
     }
 
-    private func preflightDiskSpace(for asset: DownloadAsset) async throws {
-        let required = try await remainingExpectedBytes(for: asset)
+    private func validateAssetSecurity(_ asset: DownloadAsset) throws {
+        for file in asset.files {
+            guard DownloadPathSecurity.isValidRelativePath(file.relativePath) else {
+                throw DownloadFailure.fileSystem("Invalid relative download path: \(file.relativePath)")
+            }
+            if let localViolation = DownloadPathSecurity.nativeBinaryViolationReason(forPath: file.relativePath) {
+                throw DownloadFailure.invalidResponse(
+                    "DownloadAsset[\(asset.id)] rejected native binary or unsafe path '\(file.relativePath)': \(localViolation)"
+                )
+            }
+            for source in file.sources {
+                let remotePath = source.url.path
+                if !remotePath.isEmpty, remotePath != "/",
+                   let remoteViolation = DownloadPathSecurity.nativeBinaryViolationReason(
+                       forPath: remotePath,
+                       allowLeadingSlash: true
+                   ) {
+                    throw DownloadFailure.invalidResponse(
+                        "DownloadAsset[\(asset.id)] rejected native binary source '\(source.url.absoluteString)': \(remoteViolation)"
+                    )
+                }
+            }
+        }
+    }
+
+    private func isCompletedDestinationFileUsable(_ finalURL: URL, expectedSize: Int64?) -> Bool {
+        guard fileManager.fileExists(atPath: finalURL.path) else { return false }
+        let size = fileSize(finalURL)
+        if let expectedSize {
+            return size >= expectedSize * 9 / 10
+        }
+        return size > 0
+    }
+
+    private func preflightDiskSpace(for asset: DownloadAsset, manifest: DownloadManifest?) async throws {
+        let required = try await remainingExpectedBytes(for: asset, manifest: manifest)
         guard required > 0 else { return }
         try DownloadPreflight.validateDiskSpace(requiredBytes: required, at: asset.destinationDirectory)
     }
 
-    private func remainingExpectedBytes(for asset: DownloadAsset) async throws -> Int64 {
+    private func remainingExpectedBytes(for asset: DownloadAsset, manifest: DownloadManifest?) async throws -> Int64 {
+        let manifestEntries = Dictionary(uniqueKeysWithValues: (manifest?.files ?? []).map { ($0.relativePath, $0) })
         var required: Int64 = 0
         for file in asset.files {
             guard let expected = file.expectedSize, expected > 0 else { continue }
+            let finalURL = try DownloadPathSecurity.containedFileURL(
+                in: asset.destinationDirectory,
+                relativePath: file.relativePath
+            )
+            if isCompletedDestinationFileUsable(finalURL, expectedSize: expected) {
+                continue
+            }
+
             let partialURL = try await manifestStore.partialFileURL(for: asset.id, relativePath: file.relativePath)
-            let remaining = max(0, expected - fileSize(partialURL))
+            let partialBytes = fileSize(partialURL)
+            let alreadyOnDisk: Int64
+            if partialBytes > expected {
+                // 超出期望大小的异常脏分片会在续传计划中重置重下，不计入可复用空间。
+                alreadyOnDisk = 0
+            } else {
+                let resumeDataURL = try await manifestStore.resumeDataURL(for: asset.id, relativePath: file.relativePath)
+                let hasResumeData = fileSize(resumeDataURL) > 0
+                let recordedResumeBytes = hasResumeData ? max(0, manifestEntries[file.relativePath]?.downloadedBytes ?? 0) : 0
+                alreadyOnDisk = min(expected, max(max(0, partialBytes), recordedResumeBytes))
+            }
+            let remaining = max(0, expected - alreadyOnDisk)
             required += remaining
         }
         return required
@@ -869,6 +932,9 @@ public actor ResumableAssetDownloader {
 
     private func fileSize(_ url: URL) -> Int64 {
         guard let attrs = try? fileManager.attributesOfItem(atPath: url.path) else { return 0 }
+        if let number = attrs[.size] as? NSNumber {
+            return number.int64Value
+        }
         return (attrs[.size] as? Int64) ?? 0
     }
 
@@ -899,5 +965,127 @@ public actor ResumableAssetDownloader {
             return true
         }
         return false
+    }
+}
+
+/// 单传输串行进度协调器：将高频网络包回调合并为单条异步流水线，并对 Manifest 写盘实施时间窗口节流。
+private final class ProgressPersistenceThrottler: @unchecked Sendable {
+    private let assetID: String
+    private let manifestStore: DownloadManifestStore
+    private let observer: any DownloadObserver
+    private let minimumPersistInterval: TimeInterval
+
+    private let lock = NSLock()
+    private var pendingSnapshot: DownloadProgressSnapshot?
+    private var pendingManifest: DownloadManifest?
+    private var lastPersistedAt: CFAbsoluteTime = 0
+    private var workerTask: Task<Void, Never>?
+    private var isStopped = false
+
+    init(
+        assetID: String,
+        manifestStore: DownloadManifestStore,
+        observer: any DownloadObserver,
+        minimumPersistInterval: TimeInterval
+    ) {
+        self.assetID = assetID
+        self.manifestStore = manifestStore
+        self.observer = observer
+        self.minimumPersistInterval = minimumPersistInterval
+    }
+
+    func enqueue(manifest: DownloadManifest, snapshot: DownloadProgressSnapshot) {
+        lock.lock()
+        guard !isStopped else {
+            lock.unlock()
+            return
+        }
+        pendingSnapshot = snapshot
+        pendingManifest = manifest
+        if workerTask == nil {
+            workerTask = Task { [weak self] in
+                await self?.drainLoop()
+            }
+        }
+        lock.unlock()
+    }
+
+    func stop() async {
+        let runningWorker = takeRunningWorkerAndStop()
+        await runningWorker?.value
+    }
+
+    private func takeRunningWorkerAndStop() -> Task<Void, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        isStopped = true
+        pendingManifest = nil
+        pendingSnapshot = nil
+        let task = workerTask
+        task?.cancel()
+        return task
+    }
+
+    private enum DrainBatch {
+        case exit
+        case work(snapshot: DownloadProgressSnapshot?, manifest: DownloadManifest?, waitSeconds: TimeInterval)
+    }
+
+    private func takeNextDrainBatch() -> DrainBatch {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if isStopped || Task.isCancelled {
+            workerTask = nil
+            return .exit
+        }
+        let snapshotToEmit = pendingSnapshot
+        pendingSnapshot = nil
+
+        var manifestToPersist: DownloadManifest?
+        var waitSeconds: TimeInterval = 0
+
+        if let candidateManifest = pendingManifest {
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - lastPersistedAt
+            if lastPersistedAt == 0 || elapsed >= minimumPersistInterval {
+                manifestToPersist = candidateManifest
+                pendingManifest = nil
+                lastPersistedAt = now
+            } else {
+                waitSeconds = minimumPersistInterval - elapsed
+            }
+        }
+
+        if snapshotToEmit == nil && manifestToPersist == nil && waitSeconds <= 0 {
+            workerTask = nil
+            return .exit
+        }
+        return .work(snapshot: snapshotToEmit, manifest: manifestToPersist, waitSeconds: waitSeconds)
+    }
+
+    private func drainLoop() async {
+        while true {
+            guard case let .work(snapshotToEmit, manifestToPersist, waitSeconds) = takeNextDrainBatch() else {
+                return
+            }
+
+            if let manifestToPersist, !isCurrentlyStopped() {
+                try? await manifestStore.writeManifest(manifestToPersist, for: assetID)
+            }
+            if let snapshotToEmit, !isCurrentlyStopped() {
+                await observer.onProgress(snapshotToEmit)
+            }
+            if waitSeconds > 0, !isCurrentlyStopped() {
+                let ns = UInt64(max(1_000_000, waitSeconds * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: ns)
+            }
+        }
+    }
+
+    private func isCurrentlyStopped() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isStopped || Task.isCancelled
     }
 }

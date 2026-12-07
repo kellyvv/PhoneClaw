@@ -214,12 +214,18 @@ public enum GuardedSkillRouter {
             return true
         }
 
-        // 4. 明确的纯百科定义/原理解释问句（排除私有/时间/实时/命令动词后直接认定无工具线索，避免实体或单字误杀）
+        // 4. 优先放行携带明确设备实体词、个人状态词或时间/实时动态信号词的查询，
+        //    防止 "剪贴板内容是什么"、"本周步数是什么情况"、"Explain latest OpenAI release" 被下方静态百科短路绕过
+        if containsPriorityDevicePersonalOrRealtimeCue(normalized) {
+            return true
+        }
+
+        // 5. 明确的纯百科定义/原理解释问句（排除私有/时间/实时/命令动词后直接认定无工具线索，避免泛化名词或单字误杀）
         if isPureEncyclopedicDefinitionOrExplanationQuery(normalized) {
             return false
         }
 
-        // 5. 设备与系统实体词（含简中、繁中、日文与英文单复数、实时状态词）
+        // 6. 设备与系统实体词（含简中、繁中、日文与英文单复数、实时状态词）
         if containsAny(normalized, [
             "日程", "日历", "行程", "会议", "开会", "约会", "行事曆", "會議", "約會",
             "提醒", "待办", "闹钟", "倒计时", "事项", "待辦", "鬧鐘", "計時器", "倒數計時", "事項",
@@ -251,7 +257,7 @@ public enum GuardedSkillRouter {
             return true
         }
 
-        // 6. 明确多字动作、控制指令与内容变换动词（含简中、繁中、日文口语及英文词形变体）
+        // 7. 明确多字动作、控制指令与内容变换动词（含简中、繁中、日文口语及英文词形变体）
         if containsAny(normalized, [
             "查看", "查询", "查一查", "查一下", "查查", "查下", "查詢", "檢視",
             "搜索", "搜一下", "搜一搜", "搜搜", "查找", "找一下", "找找", "搜尋", "尋找",
@@ -289,7 +295,7 @@ public enum GuardedSkillRouter {
             return true
         }
 
-        // 7. 时间词与正则时间表达（避免孤立的 "点" / "周" 误杀 "讲详细点" / "周期"）
+        // 8. 时间词与正则时间表达（避免孤立的 "点" / "周" 误杀 "讲详细点" / "周期"）
         if containsAny(normalized, [
             "今天", "明天", "后天", "大后天", "昨天", "前天",
             "後天", "大後天", "明早", "今早",
@@ -318,7 +324,7 @@ public enum GuardedSkillRouter {
             return true
         }
 
-        // 8. 单字动作指令兜底（排除明确纯百科复词及评价表达后，命中单字动作一律放行）
+        // 9. 单字动作指令兜底（排除明确纯百科复词及评价表达后，命中单字动作一律放行）
         let scrubbedForSingleChar = strippingBenignKnowledgeCompounds(from: normalized)
         let singleCharActionVerbs = ["查", "看", "搜", "找", "建", "加", "删", "刪", "改", "记", "記", "存", "写", "寫", "发", "發"]
         if singleCharActionVerbs.contains(where: { scrubbedForSingleChar.contains($0) }) {
@@ -328,7 +334,94 @@ public enum GuardedSkillRouter {
         return false
     }
 
+    /// 识别形如「什么是剪贴板？」「what is a clipboard?」的纯名词概念定义问句（不含个人、时间、容器内容或实时限定词）。
+    private static func isBareConceptNounDefinition(_ normalized: String) -> Bool {
+        let stripped = strippingTrailingPunctuation(normalized)
+        let instanceQualifiers = [
+            "我", "内容", "內容", "里", "裡", "中", "上",
+            "今天", "明天", "昨天", "本周", "本週", "这周", "這週", "上周", "下周",
+            "最新", "最近", "现在", "現在", "当前", "當前", "实时", "即時",
+            "多少", "几", "幾", "情况", "情況",
+            "my", "mine", "me", "today", "tomorrow", "yesterday", "this", "last", "next",
+            "latest", "recent", "current", "currently", "in ", "on ", "of "
+        ]
+        if containsAny(stripped, instanceQualifiers) {
+            return false
+        }
+        let zhPrefixes = ["什么是", "什麼是", "什么叫", "什麼叫", "啥是"]
+        for prefix in zhPrefixes where stripped.hasPrefix(prefix) {
+            let noun = stripped.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !noun.isEmpty && noun.count <= 6 {
+                return true
+            }
+        }
+        if matchesAnyRegex(stripped, patterns: [#"^(?:what is|define)\s+an?\s+[a-z][a-z ]{1,24}$"#]) {
+            return true
+        }
+        return false
+    }
+
+    /// 高优先级设备实体词、个人健康状态词、日程提醒联系人词及时间/实时动态信号词（中/英/日三语）。
+    /// 必须在纯百科概念解释短路与第 2 层 directAnswerRequest 之前优先识别并放行。
+    private static func containsPriorityDevicePersonalOrRealtimeCue(_ normalized: String) -> Bool {
+        if isBareConceptNounDefinition(normalized) {
+            return false
+        }
+        if containsAny(normalized, [
+            // 剪贴板（简/繁/英/日）
+            "剪贴板", "粘贴板", "剪切板", "剪貼板", "剪貼簿", "貼上板",
+            "clipboard", "pasteboard",
+            "クリップボード",
+            // 个人健康状态词（简/繁/英/日）
+            "步数", "步數", "心率", "睡眠", "卡路里", "血压", "血壓", "血氧", "体重", "體重", "健康数据", "健康數據",
+            "steps", "step count", "heart rate", "sleep", "calories", "blood pressure", "blood oxygen", "body weight", "workout", "workouts",
+            "歩数", "心拍数", "睡眠", "カロリー", "血圧", "体重",
+            // 日程、日历、会议、提醒、待办（简/繁/英/日）
+            "日程", "日历", "日曆", "行事曆", "行程", "会议", "會議", "开会", "開會", "约会", "約會", "安排",
+            "提醒", "待办", "待辦", "闹钟", "鬧鐘", "倒计时", "倒數計時",
+            "calendar", "schedule", "meeting", "meetings", "appointment", "appointments",
+            "reminder", "reminders", "todo", "todos", "alarm", "alarms",
+            "予定", "スケジュール", "カレンダー", "リマインダー", "リマインド", "アラーム",
+            // 联系人、电话、号码、邮箱（简/繁/英/日）
+            "联系人", "聯絡人", "通讯录", "通訊錄", "电话", "電話", "手机号", "手機號", "号码", "號碼", "联系方式", "聯繫方式", "邮箱", "郵箱",
+            "contact", "contacts", "phone", "phones", "mobile", "email", "emails",
+            "連絡先", "電話番号", "電話", "番号", "メールアドレス", "メール",
+            // 时间、实时性与新闻行情动态信号词（简/繁/英/日）
+            "本周", "本週", "这周", "這週", "上周", "上週", "下周", "下週",
+            "本月", "上个月", "下个月", "上個月", "下個月",
+            "今天", "昨天", "明天", "后天", "後天", "前天", "今晚", "今早", "明早",
+            "最近", "最新", "实时", "即時", "当前", "當前", "现在", "現在", "近期", "刚刚", "刚才", "剛才",
+            "天气", "天氣", "新闻", "新聞", "热搜", "熱搜", "股价", "股價", "汇率", "匯率",
+            "this week", "last week", "next week", "this month", "last month", "next month",
+            "today", "yesterday", "tomorrow", "tonight",
+            "latest", "recent", "recently", "currently", "right now", "breaking", "up-to-date",
+            "weather", "news", "exchange rate", "exchange rates", "stock price", "stock prices", "current time", "current date", "release notes",
+            "今週", "先週", "来週", "今月", "先月", "来月",
+            "今日", "昨日", "明日", "明後日", "一昨日", "今夜", "今朝",
+            "最近", "最新", "現在", "リアルタイム", "速報",
+            "天気", "ニュース", "株価", "為替", "現在時刻"
+        ]) {
+            return true
+        }
+
+        // 单独处理英文 "current"（排除物理专有名词 electric/alternating/direct/eddy/ocean current 后命中实时修饰词）
+        let scrubbedPhysicsCurrent = normalized
+            .replacingOccurrences(of: "electric current", with: " ")
+            .replacingOccurrences(of: "alternating current", with: " ")
+            .replacingOccurrences(of: "direct current", with: " ")
+            .replacingOccurrences(of: "eddy current", with: " ")
+            .replacingOccurrences(of: "ocean current", with: " ")
+        if containsAsWord("current", in: scrubbedPhysicsCurrent) {
+            return true
+        }
+
+        return false
+    }
+
     private static func isPureEncyclopedicDefinitionOrExplanationQuery(_ normalized: String) -> Bool {
+        if containsPriorityDevicePersonalOrRealtimeCue(normalized) {
+            return false
+        }
         let privateOrDirectiveExclusions = [
             "我的", "我这", "我上", "我今", "我明", "我昨", "我刚", "我剛",
             "帮我", "替我", "给我", "叫我", "喊我", "幫我", "替我", "給我",
@@ -337,15 +430,17 @@ public enum GuardedSkillRouter {
             "里的", "中的", "里面的", "上的", "裡的", "裡面的",
             "没响", "沒響", "没反应", "沒反應", "打不开", "打不開", "连不上", "連不上",
             "用不了", "失败", "失敗", "报错", "報錯",
-            "今天", "明天", "昨天", "后天", "後天", "现在", "現在", "当前", "當前", "最新", "实时", "即時",
+            "今天", "明天", "昨天", "后天", "後天", "本周", "本週", "这周", "這週", "上周", "下周",
+            "现在", "現在", "当前", "當前", "最新", "最近", "实时", "即時",
             "天气", "天氣", "新闻", "新聞", "热搜", "熱搜", "股价", "股價", "汇率", "匯率",
-            "今日", "明日", "昨日", "天気", "ニュース", "為替", "株価", "現在時刻",
+            "今日", "明日", "昨日", "今週", "先週", "来週", "最新", "最近", "現在", "天気", "ニュース", "為替", "株価", "現在時刻",
             "打开", "打開", "开启", "開啟", "关闭", "關閉", "删除", "刪除", "删掉", "刪掉",
             "移除", "清空", "新建", "创建", "建立", "新增", "添加", "修改", "更改", "改成",
             "发送", "發送", "传送", "傳送", "保存", "儲存", "记到", "記到", "存到", "复制", "複製",
             "粘贴", "貼上", "播放", "拨打", "撥打", "设置", "設定", "安排", "预约", "預約",
             "调暗", "調暗", "调亮", "調亮", "翻译", "翻譯", "怎么说", "怎麼說",
-            "my", "mine", "me", "today", "tomorrow", "yesterday", "weather", "news",
+            "my", "mine", "me", "today", "tomorrow", "yesterday", "this week", "last week", "next week",
+            "latest", "recent", "recently", "currently", "weather", "news",
             "exchange rate", "exchange rates", "stock price", "stock prices", "current time", "current date", "timezone", "time zone",
             "what is in", "what's in", "what is on", "what's on", "what are in", "what are on",
             "what is the", "what's the", "what are the", "in the", "on the",
@@ -546,11 +641,31 @@ public enum GuardedSkillRouter {
             return false
         }
 
-        return !translateRequest(text)
-            && !containsAny(text, [
-                "安排", "创建", "添加", "新建", "预约", "约会", "日程", "提醒",
-                "待办", "schedule", "book", "remind"
-            ])
+        if translateRequest(text)
+            || contactsRouteReason(for: text) != nil
+            || calendarRouteReason(for: text) != nil
+            || reminderRequest(text)
+            || containsPriorityDevicePersonalOrRealtimeCue(text) {
+            return false
+        }
+
+        if text.contains("http://") || text.contains("https://") || text.contains("www.") {
+            return false
+        }
+
+        return !containsAny(text, [
+            "安排", "创建", "添加", "新建", "预约", "约会", "日程", "提醒", "待办",
+            "联系人", "通讯录", "电话", "手机", "号码", "邮箱", "邮件",
+            "健康", "步数", "心率", "睡眠", "卡路里", "血压", "血氧", "体重",
+            "剪贴板", "粘贴板", "剪切板", "备忘录", "笔记",
+            "天气", "新闻", "热搜", "股价", "汇率", "实时", "最新", "最近", "今天", "昨天", "明天", "本周",
+            "我的", "帮我", "替我", "查看", "查询", "查一下", "搜索", "打开", "删除", "保存", "复制", "粘贴",
+            "schedule", "book", "remind", "contact", "contacts", "phone", "email",
+            "health", "steps", "heart rate", "sleep", "clipboard", "pasteboard",
+            "weather", "news", "latest", "recent", "today", "this week",
+            "my", "mine", "what is in", "what's in", "what is on", "what's on",
+            "search", "lookup", "check", "open", "delete", "save", "copy", "paste"
+        ])
     }
 
     private static func contactsRouteReason(for text: String) -> String? {

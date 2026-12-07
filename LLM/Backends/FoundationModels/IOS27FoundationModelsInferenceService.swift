@@ -2,7 +2,7 @@ import Foundation
 import CoreImage
 import PhoneClawCore
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 import FoundationModels
 
 @available(iOS 27.0, macOS 27.0, *)
@@ -651,6 +651,99 @@ private enum FoundationModelsInferenceError: LocalizedError {
                 "Apple Foundation Models unavailable: \(reason)"
             )
         }
+    }
+}
+#elseif canImport(FoundationModels)
+// 标准 Xcode 26 SDK 兼容回退：SDK 可导入初代 FoundationModels，但尚无 iOS 27 / macOS 27 新增符号（如 ContextOptions、LanguageModelSession.Profile 等）。
+// 保留相同类型签名与 InferenceService 协议实现，确保 Xcode 26 与 Xcode 27 双 SDK 均零错误编译通过。
+@available(iOS 27.0, macOS 27.0, *)
+@Observable
+final class FoundationModelsInferenceService: InferenceService {
+    private(set) var isLoaded = false
+    private(set) var isLoading = false
+    private(set) var isGenerating = false
+    var statusMessage = ""
+    private(set) var stats = InferenceStats()
+
+    var samplingTopK: Int = 64
+    var samplingTopP: Float = 0.95
+    var samplingTemperature: Float = 0.7
+    var maxOutputTokens: Int = 1024
+
+    var activeCapabilities: ModelCapabilities? {
+        nil
+    }
+
+    init() {
+        stats.backend = "foundation-models"
+        statusMessage = tr(
+            "当前 SDK 不包含 iOS 27 Foundation Models 支持",
+            "Current SDK does not include iOS 27 Foundation Models support",
+            "現在の SDK には iOS 27 Foundation Models サポートが含まれていません"
+        )
+    }
+
+    func load(modelID: String) async throws {
+        _ = modelID
+        throw ModelBackendError.modelNotLoaded
+    }
+
+    func unload() {
+        isLoaded = false
+        isGenerating = false
+        statusMessage = ""
+    }
+
+    func cancel() {
+        isGenerating = false
+    }
+
+    func enterLiveMode(systemPrompt: String?) async throws {
+        _ = systemPrompt
+        throw ModelBackendError.modelNotLoaded
+    }
+
+    func exitLiveMode() async {}
+
+    func generate(prompt: String) -> AsyncThrowingStream<String, Error> {
+        _ = prompt
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generate(prompt: String, runtimeToolScope: RuntimeToolScope) -> AsyncThrowingStream<String, Error> {
+        _ = prompt
+        _ = runtimeToolScope
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generateRaw(text: String, images: [CIImage]) -> AsyncThrowingStream<String, Error> {
+        _ = text
+        _ = images
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generateMultimodal(
+        images: [CIImage],
+        audios: [AudioInput],
+        prompt: String,
+        systemPrompt: String
+    ) -> AsyncThrowingStream<String, Error> {
+        _ = images
+        _ = audios
+        _ = prompt
+        _ = systemPrompt
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generateLive(
+        prompt: String,
+        images: [CIImage],
+        audios: [AudioInput]
+    ) -> AsyncThrowingStream<String, Error> {
+        _ = prompt
+        _ = images
+        _ = audios
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
     }
 }
 #endif

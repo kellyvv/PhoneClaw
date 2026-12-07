@@ -4,7 +4,7 @@ import Foundation
 import BackgroundTasks
 #endif
 
-final class LiveLandBackgroundContinuation {
+final class LiveLandBackgroundContinuation: @unchecked Sendable {
     static let shared = LiveLandBackgroundContinuation()
 
     static let taskIdentifier = "com.kellyvv.phoneclaw.liveland-continuation"
@@ -17,8 +17,23 @@ final class LiveLandBackgroundContinuation {
     private var activeRequestIdentifier: String?
     private var activeTitle = "PhoneClaw LiveLand"
     private var activeSubtitle = "Listening"
+    private var _onExpiration: (@Sendable () -> Void)?
 
     private init() {}
+
+    /// 系统到期回收后台续期任务时触发的回调（在 `expire(task:)` 完成状态复位后通知宿主协调器）。
+    var onExpiration: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onExpiration
+        }
+        set {
+            lock.lock()
+            _onExpiration = newValue
+            lock.unlock()
+        }
+    }
 
     var supportsBackgroundGPU: Bool {
         #if canImport(BackgroundTasks)
@@ -27,6 +42,14 @@ final class LiveLandBackgroundContinuation {
         }
         #endif
         return false
+    }
+
+    /// 当前是否持有合法且活跃的后台 GPU 续期任务或已提交的后台 GPU 请求。
+    var isGPUContinuationActive: Bool {
+        guard supportsBackgroundGPU else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionActive && (activeTask != nil || activeRequestIdentifier != nil)
     }
 
     func register() {
@@ -73,6 +96,11 @@ final class LiveLandBackgroundContinuation {
         lock.unlock()
 
         guard canSubmit else {
+            lock.lock()
+            if activeTask == nil, activeRequestIdentifier == nil {
+                sessionActive = false
+            }
+            lock.unlock()
             print("[LiveLandBackground] submit skipped: no registered launch handler")
             return
         }
@@ -109,6 +137,9 @@ final class LiveLandBackgroundContinuation {
             if activeRequestIdentifier == requestIdentifier {
                 activeRequestIdentifier = nil
             }
+            if activeTask == nil, activeRequestIdentifier == nil {
+                sessionActive = false
+            }
             lock.unlock()
             print("[LiveLandBackground] submit failed: \(error)")
         }
@@ -127,8 +158,6 @@ final class LiveLandBackgroundContinuation {
     }
 
     func end(success: Bool) {
-        #if canImport(BackgroundTasks)
-        guard #available(iOS 26.0, *) else { return }
         lock.lock()
         sessionActive = false
         let task = activeTask
@@ -136,6 +165,9 @@ final class LiveLandBackgroundContinuation {
         activeRequestIdentifier = nil
         let title = activeTitle
         lock.unlock()
+
+        #if canImport(BackgroundTasks)
+        guard #available(iOS 26.0, *) else { return }
 
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
 
@@ -145,6 +177,9 @@ final class LiveLandBackgroundContinuation {
         task.updateTitle(title, subtitle: success ? "Ended" : "Stopped")
         task.setTaskCompleted(success: success)
         print("[LiveLandBackground] completed success=\(success)")
+        #else
+        _ = task
+        _ = title
         #endif
     }
 
@@ -179,6 +214,10 @@ final class LiveLandBackgroundContinuation {
     @available(iOS 26.0, *)
     private func expire(task: BGContinuedProcessingTask) {
         complete(task: task, success: false, reason: "expired_by_system")
+        lock.lock()
+        let callback = _onExpiration
+        lock.unlock()
+        callback?()
     }
 
     @available(iOS 26.0, *)

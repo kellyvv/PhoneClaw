@@ -8,6 +8,7 @@ import PhoneClawCore
 
 class SkillRegistry {
     static let disabledSkillIDsDefaultsKey = DisabledSkillDefaultsStore.defaultDisabledSkillIDsKey
+    static let enabledSkillIDsDefaultsKey = DisabledSkillDefaultsStore.defaultEnabledSkillIDsKey
 
     private static var didLogSuccessfulValidation = false
 
@@ -29,7 +30,8 @@ class SkillRegistry {
         self.disabledSkillStore = DisabledSkillDefaultsStore(
             userDefaults: userDefaults,
             defaultsKey: Self.disabledSkillIDsDefaultsKey,
-            aliases: Self.skillAliases
+            aliases: Self.skillAliases,
+            enabledDefaultsKey: Self.enabledSkillIDsDefaultsKey
         )
 
         if let overridesDirectory {
@@ -90,10 +92,12 @@ class SkillRegistry {
         return discoverSkills()
     }
 
-    /// 根据工具名反查 skill id
+    /// 根据工具名反查 skill id（按技能 ID 字典序排序后确定性匹配）
     func findSkillId(forTool toolName: String) -> String? {
-        for (id, def) in skills where def.metadata.allowedTools.contains(toolName) {
-            return id
+        for id in skills.keys.sorted() {
+            if let def = skills[id], def.metadata.allowedTools.contains(toolName) {
+                return id
+            }
         }
         return nil
     }
@@ -125,7 +129,7 @@ class SkillRegistry {
     /// 核心注册 API。传入一个 SkillDefinition 就注册进 registry。
     ///
     /// 来源无感知: bundle / 下载 / import / in-app 创建 都走同一个入口，
-    /// 并统一按 `!definition.metadata.disabled && !disabledSkillIDs.contains(canonicalID)` 计算启用态。
+    /// 并统一通过 `disabledSkillStore.isSkillEnabled`（优先遵从用户显式开关偏好，未操作时回退 `metadata.disabled`）计算启用态。
     func register(_ definition: SkillDefinition) {
         let canonicalID = canonicalSkillId(for: definition.id)
         var resolvedDefinition = definition
@@ -189,7 +193,8 @@ class SkillRegistry {
     private func validateRegisteredSkills() {
         let registry = ToolRegistry.shared
         var hadError = false
-        for (id, def) in skills {
+        for id in skills.keys.sorted() {
+            guard let def = skills[id] else { continue }
             for toolName in def.metadata.allowedTools {
                 if registry.find(name: toolName) == nil {
                     print("[SkillRegistry] ⚠️ skill '\(id)' 的 allowed-tools 引用了未注册的工具 '\(toolName)'")

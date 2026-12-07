@@ -154,11 +154,29 @@ extension AgentEngine {
 
     func markSkillsDone(_ displayNames: [String]) {
         guard !displayNames.isEmpty else { return }
+        let nameSet = Set(displayNames)
         for index in messages.indices {
             guard messages[index].role == .system,
                   let skillName = messages[index].skillName,
-                  displayNames.contains(skillName),
-                  messages[index].content == "identified" || messages[index].content == "loaded" else {
+                  nameSet.contains(skillName),
+                  messages[index].content == "identified"
+                    || messages[index].content == "loaded"
+                    || messages[index].content.hasPrefix("executing:") else {
+                continue
+            }
+            messages[index].update(role: .system, content: "done", skillName: skillName)
+        }
+    }
+
+    func markCurrentTurnPendingSkillsDone() {
+        let startIndex = messages.lastIndex(where: { $0.role == .user }) ?? 0
+        guard startIndex < messages.endIndex else { return }
+        for index in startIndex..<messages.endIndex {
+            guard messages[index].role == .system,
+                  let skillName = messages[index].skillName,
+                  messages[index].content == "identified"
+                    || messages[index].content == "loaded"
+                    || messages[index].content.hasPrefix("executing:") else {
                 continue
             }
             messages[index].update(role: .system, content: "done", skillName: skillName)
@@ -186,6 +204,9 @@ extension AgentEngine {
         func continueIfCurrentToolChainSession() -> Bool {
             guard !Task.isCancelled else {
                 log("[Agent] tool chain abandoned after task cancellation")
+                if isCurrentToolChainSession() {
+                    markCurrentTurnPendingSkillsDone()
+                }
                 abandonTurnIfOwner(turnContext, reason: "tool_chain_task_cancelled")
                 return false
             }
@@ -199,6 +220,7 @@ extension AgentEngine {
 
         func finishTurnIfCurrentToolChainSession() {
             guard continueIfCurrentToolChainSession() else { return }
+            markCurrentTurnPendingSkillsDone()
             finishTurn(context: turnContext)
         }
 
@@ -391,7 +413,9 @@ extension AgentEngine {
         // ── load_skill ──
         if call.name == "load_skill" {
             let allCalls = parseAllToolCalls(fullText)
-            let loadSkillCalls = allCalls.filter { $0.name == "load_skill" }
+            let loadSkillCalls = allCalls.filter {
+                canonicalToolName($0.name, arguments: $0.arguments) == "load_skill"
+            }
 
             var allInstructions = ""
             var loadedDisplayNames: [String] = []
@@ -431,6 +455,7 @@ extension AgentEngine {
             }
 
             guard !allInstructions.isEmpty else {
+                markSkillsDone(loadedDisplayNames)
                 finishTurnIfCurrentToolChainSession()
                 return
             }
@@ -450,6 +475,9 @@ extension AgentEngine {
                     sessionID: toolChainSessionID,
                     turnContext: turnContext
                 )
+                if isCurrentToolChainSession() {
+                    markSkillsDone(loadedDisplayNames)
+                }
                 return
             }
 
@@ -476,6 +504,9 @@ extension AgentEngine {
                     sessionID: toolChainSessionID,
                     turnContext: turnContext
                 )
+                if isCurrentToolChainSession() {
+                    markSkillsDone(loadedDisplayNames)
+                }
                 return
 
             case .needsClarification(let clarification):
@@ -516,6 +547,7 @@ extension AgentEngine {
             let followUpIndex = messages.count - 1
 
             guard let nextText = await streamLLM(prompt: followUpPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext) else {
+                markSkillsDone(loadedDisplayNames)
                 finishTurnIfCurrentToolChainSession()
                 return
             }
@@ -530,6 +562,9 @@ extension AgentEngine {
                     sessionID: toolChainSessionID,
                     turnContext: turnContext
                 )
+                if isCurrentToolChainSession() {
+                    markSkillsDone(loadedDisplayNames)
+                }
             } else {
                 let cleaned = cleanOutput(nextText)
                 if cleaned.isEmpty
@@ -546,6 +581,7 @@ extension AgentEngine {
                     )
 
                     guard let retryText = await streamLLM(prompt: retryPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext) else {
+                        markSkillsDone(loadedDisplayNames)
                         finishTurnIfCurrentToolChainSession()
                         return
                     }
@@ -564,6 +600,9 @@ extension AgentEngine {
                             sessionID: toolChainSessionID,
                             turnContext: turnContext
                         )
+                        if isCurrentToolChainSession() {
+                            markSkillsDone(loadedDisplayNames)
+                        }
                     } else {
                         let retryCleaned = cleanOutput(retryText)
                         let loadedSkillName = loadedDisplayNames.joined(separator: ", ").isEmpty
@@ -641,15 +680,11 @@ extension AgentEngine {
             return
         }
 
-        let preparedInvocation = ToolSideEffectGate.prepareInvocation(
-            canonicalToolName: canonicalToolName(
-                call.name,
-                arguments: call.arguments,
-                preferredSkillId: ownerSkillId
-            ),
-            arguments: call.arguments,
-            skillDefinition: skillRegistry.getDefinition(ownerSkillId),
+        let preparedInvocation = prepareValidatedToolInvocation(
+            skillId: ownerSkillId,
             displayName: displayName,
+            toolName: call.name,
+            arguments: call.arguments,
             userQuestion: userQuestion
         )
         let canonicalCallName = preparedInvocation.canonicalToolName
@@ -670,13 +705,13 @@ extension AgentEngine {
         guard updateMessageStateIfCurrent(
             at: cardIndex,
             role: .system,
-            content: "executing:\(call.name)",
+            content: "executing:\(canonicalCallName)",
             skillName: displayName
         ) else { return }
         await publishSkillActivityEvent(
             skillID: ownerSkillId,
             skillName: displayName,
-            toolName: call.name,
+            toolName: canonicalCallName,
             phase: .executing
         )
         guard continueIfCurrentToolChainSession() else { return }
@@ -703,14 +738,19 @@ extension AgentEngine {
             }
 
             guard let executed = try await executeTracedToolCall(
-                toolName: call.name,
+                toolName: canonicalCallName,
                 arguments: executionArguments,
                 shouldContinue: { continueIfCurrentToolChainSession() }
-            ) else { return }
+            ) else {
+                if isCurrentToolChainSession() {
+                    markCurrentTurnPendingSkillsDone()
+                }
+                return
+            }
             var canonicalResult = executed.result
             var toolResultDetail = executed.detail
 
-            if call.name == "web-fetch",
+            if canonicalCallName == "web-fetch",
                webFetchResultNeedsSourceFallback(toolResultDetail, userQuestion: userQuestion),
                let fallbackResult = await fallbackWebFetchFromRecentSearch(excluding: executionArguments["url"] as? String, userQuestion: userQuestion) {
                 guard continueIfCurrentToolChainSession() else { return }
@@ -727,11 +767,11 @@ extension AgentEngine {
             ) else { return }
             toolResultDetail = finalizeExecutedToolResultDetail(
                 toolResultDetail,
-                toolName: call.name,
+                toolName: canonicalCallName,
                 arguments: executionArguments
             )
-            messages.append(ChatMessage(role: .skillResult, content: toolResultDetail, skillName: call.name, skillResultKind: .toolExecution))
-            log("[Agent] Tool \(call.name) round \(round) done")
+            messages.append(ChatMessage(role: .skillResult, content: toolResultDetail, skillName: canonicalCallName, skillResultKind: .toolExecution))
+            log("[Agent] Tool \(canonicalCallName) round \(round) done")
 
             if !canonicalResult.success {
                 messages.append(ChatMessage(role: .assistant, content: canonicalResult.summary))
@@ -739,8 +779,8 @@ extension AgentEngine {
                 return
             }
 
-            var followUpToolName = call.name
-            if call.name == "web-search", webSearchResultNeedsFetch(toolResultDetail) {
+            var followUpToolName = canonicalCallName
+            if canonicalCallName == "web-search", webSearchResultNeedsFetch(toolResultDetail) {
                 if let fetchedResult = await automaticWebFetchFromSearchResult(toolResultDetail, userQuestion: userQuestion) {
                     guard continueIfCurrentToolChainSession() else { return }
                     canonicalResult = fetchedResult
@@ -852,15 +892,22 @@ extension AgentEngine {
                 ? await streamLLM(prompt: selectedFollowUpPrompt, images: images, turnContext: turnContext)
                 : await streamLLM(prompt: selectedFollowUpPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext)
             guard let nextText = nextTextResult else {
-                guard updateMessageStateIfCurrent(
-                    at: followUpIndex,
-                    role: .assistant,
-                    content: fallbackReplyForEmptyToolFollowUp(
-                        toolName: followUpToolName,
-                        toolResultSummary: canonicalResult.summary,
-                        toolResultDetail: toolResultDetail
-                    )
-                ) else { return }
+                let existingPartial = messages.indices.contains(followUpIndex)
+                    ? messages[followUpIndex].content
+                        .replacingOccurrences(of: "▍", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                if existingPartial.isEmpty, messages.indices.contains(followUpIndex), messages[followUpIndex].role == .assistant {
+                    guard updateMessageStateIfCurrent(
+                        at: followUpIndex,
+                        role: .assistant,
+                        content: fallbackReplyForEmptyToolFollowUp(
+                            toolName: followUpToolName,
+                            toolResultSummary: canonicalResult.summary,
+                            toolResultDetail: toolResultDetail
+                        )
+                    ) else { return }
+                }
                 finishTurnIfCurrentToolChainSession()
                 return
             }

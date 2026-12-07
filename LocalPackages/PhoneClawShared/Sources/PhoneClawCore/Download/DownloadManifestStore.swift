@@ -20,42 +20,57 @@ public actor DownloadManifestStore {
     }
 
     public func workspaceDirectory(for assetID: String) throws -> URL {
-        let url = try workspaceRootDirectory()
-            .appendingPathComponent(sanitizedAssetID(assetID), isDirectory: true)
+        let validID = try validatedAssetID(assetID)
+        let workspaceRoot = try workspaceRootDirectory()
+        let url = workspaceRoot.appendingPathComponent(validID, isDirectory: true)
+        try DownloadPathSecurity.assertContained(url, within: workspaceRoot, label: assetID)
         try ensureDirectory(url, excludedFromBackup: true)
+        try DownloadPathSecurity.assertContained(url, within: workspaceRoot, label: assetID)
         return url
     }
 
     public func manifestURL(for assetID: String) throws -> URL {
-        try workspaceDirectory(for: assetID)
-            .appendingPathComponent(Self.manifestFileName, isDirectory: false)
+        let workspace = try workspaceDirectory(for: assetID)
+        let url = workspace.appendingPathComponent(Self.manifestFileName, isDirectory: false)
+        try DownloadPathSecurity.assertContained(url, within: workspace, label: Self.manifestFileName)
+        return url
     }
 
     public func partialFileURL(for assetID: String, relativePath: String) throws -> URL {
-        let url = try workspaceDirectory(for: assetID)
-            .appendingPathComponent(relativePath, isDirectory: false)
-            .appendingPathExtension("part")
+        let workspace = try workspaceDirectory(for: assetID)
+        let url = try DownloadPathSecurity.containedFileURL(
+            in: workspace,
+            relativePath: relativePath,
+            appendingExtension: "part"
+        )
         try ensureDirectory(url.deletingLastPathComponent(), excludedFromBackup: true)
+        try DownloadPathSecurity.assertContained(url, within: workspace, label: relativePath)
         return url
     }
 
     public func resumeDataURL(for assetID: String, relativePath: String) throws -> URL {
-        let url = try workspaceDirectory(for: assetID)
-            .appendingPathComponent(relativePath, isDirectory: false)
-            .appendingPathExtension("resumeData")
+        let workspace = try workspaceDirectory(for: assetID)
+        let url = try DownloadPathSecurity.containedFileURL(
+            in: workspace,
+            relativePath: relativePath,
+            appendingExtension: "resumeData"
+        )
         try ensureDirectory(url.deletingLastPathComponent(), excludedFromBackup: true)
+        try DownloadPathSecurity.assertContained(url, within: workspace, label: relativePath)
         return url
     }
 
     public func stagingDirectory(for assetID: String) throws -> URL {
-        let url = try workspaceDirectory(for: assetID)
-            .appendingPathComponent("staging", isDirectory: true)
+        let workspace = try workspaceDirectory(for: assetID)
+        let url = workspace.appendingPathComponent("staging", isDirectory: true)
+        try DownloadPathSecurity.assertContained(url, within: workspace, label: "staging")
         try ensureDirectory(url, excludedFromBackup: true)
+        try DownloadPathSecurity.assertContained(url, within: workspace, label: "staging")
         return url
     }
 
     public func readManifest(for assetID: String) throws -> DownloadManifest? {
-        let url = rawManifestURL(for: assetID)
+        let url = try rawManifestURL(for: assetID)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
 
         do {
@@ -65,6 +80,9 @@ public actor DownloadManifestStore {
                 throw DownloadFailure.manifestCorrupt(
                     "schema v\(manifest.schemaVersion) > v\(DownloadManifest.currentSchemaVersion)"
                 )
+            }
+            for file in manifest.files where !DownloadPathSecurity.isValidRelativePath(file.relativePath) {
+                throw DownloadFailure.manifestCorrupt("invalid relative path in manifest: \(file.relativePath)")
             }
             return manifest
         } catch let failure as DownloadFailure {
@@ -114,7 +132,10 @@ public actor DownloadManifestStore {
     }
 
     public func purge(assetID: String) throws {
-        let url = try workspaceDirectory(for: assetID)
+        let validID = try validatedAssetID(assetID)
+        let workspaceRoot = try workspaceRootDirectory()
+        let url = workspaceRoot.appendingPathComponent(validID, isDirectory: true)
+        try DownloadPathSecurity.assertContained(url, within: workspaceRoot, label: assetID)
         if fileManager.fileExists(atPath: url.path) {
             try fileManager.removeItem(at: url)
         }
@@ -151,20 +172,27 @@ public actor DownloadManifestStore {
         try mutableURL.setResourceValues(values)
     }
 
-    private func rawWorkspaceDirectory(for assetID: String) -> URL {
-        rootDirectory
-            .appendingPathComponent(Self.workspaceDirectoryName, isDirectory: true)
-            .appendingPathComponent(sanitizedAssetID(assetID), isDirectory: true)
+    private func rawWorkspaceDirectory(for assetID: String) throws -> URL {
+        let validID = try validatedAssetID(assetID)
+        let workspaceRoot = rootDirectory.appendingPathComponent(Self.workspaceDirectoryName, isDirectory: true)
+        let url = workspaceRoot.appendingPathComponent(validID, isDirectory: true)
+        try DownloadPathSecurity.assertContained(url, within: workspaceRoot, label: assetID)
+        return url
     }
 
-    private func rawManifestURL(for assetID: String) -> URL {
-        rawWorkspaceDirectory(for: assetID)
-            .appendingPathComponent(Self.manifestFileName, isDirectory: false)
+    private func rawManifestURL(for assetID: String) throws -> URL {
+        let workspace = try rawWorkspaceDirectory(for: assetID)
+        let url = workspace.appendingPathComponent(Self.manifestFileName, isDirectory: false)
+        try DownloadPathSecurity.assertContained(url, within: workspace, label: Self.manifestFileName)
+        return url
     }
 
     private func fileSize(at url: URL) -> Int64 {
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path) else {
             return 0
+        }
+        if let number = attributes[.size] as? NSNumber {
+            return number.int64Value
         }
         return (attributes[.size] as? Int64) ?? 0
     }
@@ -195,13 +223,30 @@ public actor DownloadManifestStore {
         }
     }
 
+    private func validatedAssetID(_ assetID: String) throws -> String {
+        guard DownloadPathSecurity.isValidAssetID(assetID) else {
+            throw DownloadFailure.fileSystem("Invalid download asset ID: \(assetID)")
+        }
+        return assetID
+    }
+
     private func sanitizedAssetID(_ assetID: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        if DownloadPathSecurity.isValidAssetID(assetID) {
+            return assetID
+        }
         let scalars = assetID.unicodeScalars.map { scalar -> String in
-            allowed.contains(scalar) ? String(scalar) : "_"
+            let v = scalar.value
+            let isDigit = v >= 0x30 && v <= 0x39
+            let isUpper = v >= 0x41 && v <= 0x5A
+            let isLower = v >= 0x61 && v <= 0x7A
+            let isSymbol = v == 0x2E || v == 0x5F || v == 0x2D
+            return (isDigit || isUpper || isLower || isSymbol) ? String(scalar) : "_"
         }
         let sanitized = scalars.joined()
-        return sanitized.isEmpty ? "asset" : sanitized
+        if sanitized.isEmpty || sanitized == "." || sanitized == ".." || sanitized.allSatisfy({ $0 == "." }) {
+            return "_invalid_asset_"
+        }
+        return sanitized
     }
 }
 

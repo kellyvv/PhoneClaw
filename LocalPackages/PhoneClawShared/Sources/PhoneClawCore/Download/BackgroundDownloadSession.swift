@@ -85,7 +85,9 @@ public struct BackgroundDownloadTaskContext: Codable, Sendable, Equatable {
         let encoded = String(taskDescription.dropFirst(prefix.count))
         guard let data = Data(base64Encoded: encoded),
               let context = try? JSONDecoder().decode(Self.self, from: data),
-              context.schemaVersion == 1 else {
+              context.schemaVersion == 1,
+              DownloadPathSecurity.isValidAssetID(context.assetID),
+              DownloadPathSecurity.isValidRelativePath(context.relativePath) else {
             return nil
         }
         return context
@@ -228,11 +230,31 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
     }
 
     internal func cancel(taskIdentifier: Int) {
-        let transfer = stateQueue.sync {
-            transfers[taskIdentifier]
+        let (transfer, staleFileURL): (BackgroundTransfer?, URL?) = stateQueue.sync {
+            guard let transfer = transfers[taskIdentifier] else {
+                return (nil, nil)
+            }
+            transfer.isTerminated = true
+            let fileURL = transfer.fileURL
+            transfer.fileURL = nil
+            return (transfer, fileURL)
         }
-        transfer?.task.cancel { resumeData in
-            transfer?.resultBox.finish(.failure(BackgroundDownloadError.cancelled(resumeData: resumeData)))
+        if let staleFileURL {
+            try? FileManager.default.removeItem(at: staleFileURL)
+        }
+        guard let transfer else { return }
+        transfer.task.cancel { [weak self] resumeData in
+            let lateFileURL: URL? = self?.stateQueue.sync {
+                _ = self?.transfers.removeValue(forKey: taskIdentifier)
+                let url = transfer.fileURL
+                transfer.fileURL = nil
+                transfer.isTerminated = true
+                return url
+            }
+            if let lateFileURL {
+                try? FileManager.default.removeItem(at: lateFileURL)
+            }
+            transfer.resultBox.finish(.failure(BackgroundDownloadError.cancelled(resumeData: resumeData)))
         }
     }
 
@@ -243,8 +265,11 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        let transfer = stateQueue.sync {
-            transfers[downloadTask.taskIdentifier]
+        let transfer: BackgroundTransfer? = stateQueue.sync {
+            guard let transfer = transfers[downloadTask.taskIdentifier], !transfer.isTerminated else {
+                return nil
+            }
+            return transfer
         }
         transfer?.progress(totalBytesWritten, totalBytesExpectedToWrite)
     }
@@ -254,8 +279,11 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        let transfer = stateQueue.sync {
-            transfers[downloadTask.taskIdentifier]
+        let (transfer, isAlreadyTerminated): (BackgroundTransfer?, Bool) = stateQueue.sync {
+            guard let transfer = transfers[downloadTask.taskIdentifier] else {
+                return (nil, false)
+            }
+            return (transfer, transfer.isTerminated)
         }
         guard let transfer else {
             guard storeColdDownloadedFile(from: location, for: downloadTask) else {
@@ -267,6 +295,10 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
             }
             return
         }
+        if isAlreadyTerminated {
+            try? FileManager.default.removeItem(at: location)
+            return
+        }
 
         do {
             let destination = try makeTemporaryDownloadURL()
@@ -276,10 +308,27 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
             } catch {
                 try FileManager.default.copyItem(at: location, to: destination)
             }
-            stateQueue.sync {
+            let fileURLToDiscard: URL? = stateQueue.sync {
+                guard transfers[downloadTask.taskIdentifier] === transfer, !transfer.isTerminated else {
+                    return destination
+                }
+                let previous = transfer.fileURL
                 transfer.fileURL = destination
+                return previous
+            }
+            if let fileURLToDiscard {
+                try? FileManager.default.removeItem(at: fileURLToDiscard)
             }
         } catch {
+            let orphanURL: URL? = stateQueue.sync {
+                transfer.isTerminated = true
+                let url = transfer.fileURL
+                transfer.fileURL = nil
+                return url
+            }
+            if let orphanURL {
+                try? FileManager.default.removeItem(at: orphanURL)
+            }
             transfer.resultBox.finish(.failure(BackgroundDownloadError.failed(error, resumeData: nil)))
         }
     }
@@ -289,8 +338,15 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        let transfer = stateQueue.sync {
-            transfers.removeValue(forKey: task.taskIdentifier)
+        let (transfer, downloadedFileURL, wasTerminated): (BackgroundTransfer?, URL?, Bool) = stateQueue.sync {
+            guard let transfer = transfers.removeValue(forKey: task.taskIdentifier) else {
+                return (nil, nil, false)
+            }
+            let terminated = transfer.isTerminated
+            let url = transfer.fileURL
+            transfer.fileURL = nil
+            transfer.isTerminated = true
+            return (transfer, url, terminated)
         }
         guard let transfer else {
             handleColdTaskCompletion(task: task, error: error)
@@ -298,6 +354,9 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         }
 
         if let error {
+            if let downloadedFileURL {
+                try? FileManager.default.removeItem(at: downloadedFileURL)
+            }
             let nsError = error as NSError
             let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
@@ -308,15 +367,31 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
             return
         }
 
+        if wasTerminated {
+            if let downloadedFileURL {
+                try? FileManager.default.removeItem(at: downloadedFileURL)
+            }
+            transfer.resultBox.finish(.failure(BackgroundDownloadError.cancelled(resumeData: nil)))
+            return
+        }
+
         guard let response = task.response as? HTTPURLResponse else {
+            if let downloadedFileURL {
+                try? FileManager.default.removeItem(at: downloadedFileURL)
+            }
             transfer.resultBox.finish(.failure(BackgroundDownloadError.invalidResponse))
             return
         }
-        guard transfer.fileURL != nil else {
+        guard let downloadedFileURL else {
             transfer.resultBox.finish(.failure(BackgroundDownloadError.missingDownloadedFile))
             return
         }
-        transfer.resultBox.finish(.success(BackgroundDownloadResult(fileURL: transfer.fileURL, response: response)))
+        let delivered = transfer.resultBox.finish(
+            .success(BackgroundDownloadResult(fileURL: downloadedFileURL, response: response))
+        )
+        if !delivered {
+            try? FileManager.default.removeItem(at: downloadedFileURL)
+        }
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -379,6 +454,10 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         context: BackgroundDownloadTaskContext,
         statusCode: Int?
     ) throws {
+        guard DownloadPathSecurity.isValidAssetID(context.assetID),
+              DownloadPathSecurity.isValidRelativePath(context.relativePath) else {
+            throw DownloadFailure.fileSystem("Invalid cold rehydration task context paths")
+        }
         try FileManager.default.createDirectory(
             at: context.partialFileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -505,13 +584,19 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 }
 
                 for file in manifest.files where file.state != .complete {
-                    guard file.metadata?.sourceURL == sourceURL else { continue }
-                    let partialURL = assetDirectory
-                        .appendingPathComponent(file.relativePath, isDirectory: false)
-                        .appendingPathExtension("part")
-                    let resumeDataURL = assetDirectory
-                        .appendingPathComponent(file.relativePath, isDirectory: false)
-                        .appendingPathExtension("resumeData")
+                    guard file.metadata?.sourceURL == sourceURL,
+                          DownloadPathSecurity.isValidAssetID(manifest.assetID),
+                          DownloadPathSecurity.isValidRelativePath(file.relativePath),
+                          let partialURL = try? DownloadPathSecurity.containedFileURL(
+                              in: assetDirectory,
+                              relativePath: file.relativePath,
+                              appendingExtension: "part"
+                          ),
+                          let resumeDataURL = try? DownloadPathSecurity.containedFileURL(
+                              in: assetDirectory,
+                              relativePath: file.relativePath,
+                              appendingExtension: "resumeData"
+                          ) else { continue }
                     return BackgroundDownloadTaskContext(
                         assetID: manifest.assetID,
                         relativePath: file.relativePath,
@@ -583,13 +668,16 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
 
     private func fileSize(_ url: URL) -> Int64 {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return 0 }
+        if let number = attrs[.size] as? NSNumber {
+            return number.int64Value
+        }
         return (attrs[.size] as? Int64) ?? 0
     }
 }
 
-final class BackgroundDownloadTaskHandle {
+final class BackgroundDownloadTaskHandle: @unchecked Sendable {
     private let taskIdentifier: Int
-    private unowned let session: BackgroundDownloadSession
+    private weak var session: BackgroundDownloadSession?
     private let resultBox: BackgroundDownloadResultBox
 
     internal init(
@@ -605,8 +693,12 @@ final class BackgroundDownloadTaskHandle {
     func wait() async throws -> BackgroundDownloadResult {
         try await withTaskCancellationHandler {
             try await resultBox.wait()
-        } onCancel: {
-            session.cancel(taskIdentifier: taskIdentifier)
+        } onCancel: { [weak session, resultBox, taskIdentifier] in
+            if let session {
+                session.cancel(taskIdentifier: taskIdentifier)
+            } else {
+                resultBox.finish(.failure(BackgroundDownloadError.cancelled(resumeData: nil)))
+            }
         }
     }
 }
@@ -615,7 +707,10 @@ private final class BackgroundTransfer {
     let task: URLSessionDownloadTask
     let resultBox: BackgroundDownloadResultBox
     let progress: @Sendable (_ bytesWritten: Int64, _ totalBytesExpected: Int64) -> Void
+    /// 仅允许在 BackgroundDownloadSession.stateQueue 队列锁内读写。
     var fileURL: URL?
+    /// 仅允许在 BackgroundDownloadSession.stateQueue 队列锁内读写。
+    var isTerminated = false
 
     init(
         task: URLSessionDownloadTask,
@@ -628,7 +723,7 @@ private final class BackgroundTransfer {
     }
 }
 
-final class BackgroundDownloadResultBox {
+final class BackgroundDownloadResultBox: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<BackgroundDownloadResult, Error>?
     private var result: Result<BackgroundDownloadResult, Error>?
@@ -650,12 +745,13 @@ final class BackgroundDownloadResultBox {
         }
     }
 
-    func finish(_ result: Result<BackgroundDownloadResult, Error>) {
+    @discardableResult
+    func finish(_ result: Result<BackgroundDownloadResult, Error>) -> Bool {
         var continuationToResume: CheckedContinuation<BackgroundDownloadResult, Error>?
         lock.lock()
         guard self.result == nil else {
             lock.unlock()
-            return
+            return false
         }
         self.result = result
         continuationToResume = continuation
@@ -663,5 +759,6 @@ final class BackgroundDownloadResultBox {
         lock.unlock()
 
         continuationToResume?.resume(with: result)
+        return true
     }
 }

@@ -237,7 +237,6 @@ PhoneClaw is a mobile-native Agent framework for phones, on-device models, and e
 
 - macOS + Xcode 16 or later
 - iOS 17.0 or later
-- CocoaPods
 - A real device with a developer account (Apple ID)
 
 Model recommendation:
@@ -252,7 +251,7 @@ Model recommendation:
 
 Recommended install: [TestFlight](https://testflight.apple.com/join/YuUSwq78). After installing, download a model in `Model Settings`, then enable the Skills you need.
 
-Building from source requires macOS + Xcode 16, iOS 17+, CocoaPods, a real device, and an Apple ID.
+Building from source requires macOS + Xcode 16+, iOS 17+, a real device, and an Apple ID (all dependencies are resolved automatically via Swift Package Manager).
 
 ### 1. Clone the repository
 
@@ -261,10 +260,10 @@ git clone https://github.com/kellyvv/phoneclaw.git
 cd phoneclaw
 ```
 
-### 2. Install dependencies
+### 2. Open the project (SwiftPM resolves dependencies automatically)
 
 ```bash
-pod install
+open PhoneClaw.xcodeproj
 ```
 
 ### 3. Optional: pre-download a model locally
@@ -335,13 +334,9 @@ hf download csukuangfj/vits-zh-hf-keqing \
 
 After downloading, add `Models/sherpa-asr-zh` and `Models/vits-zh-hf-keqing` as folder references to `Copy Bundle Resources` in Xcode. LIVE mode can also use system speech as a fallback.
 
-### 4. Open the workspace
+### 4. Verify package resolution in Xcode
 
-```bash
-open PhoneClaw.xcworkspace
-```
-
-> Always open `.xcworkspace`.
+When you open `PhoneClaw.xcodeproj` for the first time, Xcode automatically resolves local and remote Swift Packages.
 
 ### 5. Configure signing and run
 

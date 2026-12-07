@@ -38,38 +38,46 @@ public final class BindingStore {
     }
 
     public func all() -> [MacBinding] {
-        guard let data = defaults.data(forKey: Self.defaultsKey),
-              let list = try? JSONDecoder().decode([MacBinding].self, from: data) else {
+        guard let list = rawStoredBindings() else {
             return []
         }
 
         var needsScrub = false
+        var unmigratedSecrets: [String: String] = [:]
         let hydrated = list.map { stored -> MacBinding in
             var binding = stored
-            if let secret = credentialStore.load(
+            let loadStatus = credentialStore.loadResult(
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
-            ), !secret.isEmpty {
+            )
+            if case .value(let secret) = loadStatus, !secret.isEmpty {
                 binding.secret = secret
+                if !stored.secret.isEmpty {
+                    needsScrub = true
+                }
             } else {
-                let legacySecret = binding.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                let legacySecret = stored.secret.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !legacySecret.isEmpty && legacySecret != "(pending-handshake)" {
-                    credentialStore.save(
+                    let saved = credentialStore.save(
                         legacySecret,
                         service: KeychainServiceNames.remoteBindings,
                         account: binding.macID
                     )
                     binding.secret = legacySecret
+                    if saved {
+                        needsScrub = true
+                    } else {
+                        // 钥匙串写入失败时严禁擦除旧明文字段，留待后续重试迁移。
+                        unmigratedSecrets[binding.macID] = stored.secret
+                    }
+                } else if !stored.secret.isEmpty {
                     needsScrub = true
                 }
-            }
-            if !stored.secret.isEmpty {
-                needsScrub = true
             }
             return binding
         }
         if needsScrub {
-            persist(hydrated)
+            persist(hydrated, preservingPlaintextFor: unmigratedSecrets)
         }
         return hydrated
     }
@@ -79,37 +87,69 @@ public final class BindingStore {
     }
 
     public func save(_ binding: MacBinding) {
+        let rawBefore = rawStoredBindings() ?? []
+        let previousStoredSecret = rawBefore.first(where: { $0.macID == binding.macID })?.secret ?? ""
+
+        var list = all().filter { $0.macID != binding.macID }
+        let rawAfterAll = rawStoredBindings() ?? []
+        var preservedSecrets: [String: String] = [:]
+        for item in rawAfterAll where item.macID != binding.macID && !item.secret.isEmpty {
+            preservedSecrets[item.macID] = item.secret
+        }
+
         let secret = binding.secret.trimmingCharacters(in: .whitespacesAndNewlines)
         if secret.isEmpty || secret == "(pending-handshake)" {
-            credentialStore.delete(
+            if case .transientError = credentialStore.loadResult(
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
-            )
+            ), secret.isEmpty {
+                // 钥匙串处于瞬态读取失败时不盲目删除既有凭证。
+            } else {
+                credentialStore.delete(
+                    service: KeychainServiceNames.remoteBindings,
+                    account: binding.macID
+                )
+            }
         } else {
-            credentialStore.save(
+            let saved = credentialStore.save(
                 secret,
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
             )
+            if !saved && !previousStoredSecret.isEmpty {
+                preservedSecrets[binding.macID] = previousStoredSecret
+            }
         }
-        var list = all().filter { $0.macID != binding.macID }
         list.append(binding)
-        persist(list)
+        persist(list, preservingPlaintextFor: preservedSecrets)
     }
 
     public func remove(macID: String) {
         let remaining = all().filter { $0.macID != macID }
+        let rawRemaining = rawStoredBindings() ?? []
+        var preservedSecrets: [String: String] = [:]
+        for item in rawRemaining where item.macID != macID && !item.secret.isEmpty {
+            preservedSecrets[item.macID] = item.secret
+        }
         credentialStore.delete(
             service: KeychainServiceNames.remoteBindings,
             account: macID
         )
-        persist(remaining)
+        persist(remaining, preservingPlaintextFor: preservedSecrets)
     }
 
-    private func persist(_ list: [MacBinding]) {
+    private func rawStoredBindings() -> [MacBinding]? {
+        guard let data = defaults.data(forKey: Self.defaultsKey),
+              let list = try? JSONDecoder().decode([MacBinding].self, from: data) else {
+            return nil
+        }
+        return list
+    }
+
+    private func persist(_ list: [MacBinding], preservingPlaintextFor unmigratedSecrets: [String: String] = [:]) {
         let scrubbed = list.map { binding -> MacBinding in
             var copy = binding
-            copy.secret = ""
+            copy.secret = unmigratedSecrets[binding.macID] ?? ""
             return copy
         }
         if let data = try? JSONEncoder().encode(scrubbed) {

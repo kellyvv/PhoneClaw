@@ -83,8 +83,11 @@ final class WebGroundedAnswerContractTests: XCTestCase {
         )
         XCTAssertTrue(
             WebAnswerValidator.ensureLeadingSummaryHeading("- 要点1：テスト", language: .ja)
-                .hasPrefix("総結\n")
+                .hasPrefix("まとめ\n")
         )
+        XCTAssertTrue(WebAnswerValidator.isSummarySectionHeading("まとめ"))
+        XCTAssertTrue(WebAnswerValidator.isSummarySectionHeading("要約"))
+        XCTAssertTrue(WebAnswerValidator.isSummarySectionHeading("総結"))
 
         let toolDetail = """
         {

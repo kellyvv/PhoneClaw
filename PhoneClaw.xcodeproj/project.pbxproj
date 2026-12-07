@@ -696,7 +696,6 @@
 /* Begin PBXShellScriptBuildPhase section */
 		BB2000000000000000000021 /* Copy LiteRT runtime plugin frameworks */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -710,30 +709,33 @@
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/LiteRtMetalAccelerator.framework",
+				"$(DERIVED_FILE_DIR)/copy-litert-plugins.stamp",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\n\nSRC_ROOT=\"${SRCROOT}/LocalPackages/PhoneClawEngine/Frameworks\"\nFRAMEWORKS_DIR=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nmkdir -p \"${FRAMEWORKS_DIR}\"\n\ncase \"${PLATFORM_NAME:-}\" in\n  iphoneos)\n    SLICE=\"ios-arm64\"\n    ;;\n  iphonesimulator)\n    SLICE=\"ios-arm64-simulator\"\n    ;;\n  *)\n    echo \"warning: Unknown platform '${PLATFORM_NAME:-}', skipping LiteRT runtime plugin frameworks\"\n    exit 0\n    ;;\nesac\n\ncopy_companion_framework() {\n  name=\"$1\"\n  src=\"${SRC_ROOT}/${name}.xcframework/${SLICE}/${name}.framework\"\n  dst=\"${FRAMEWORKS_DIR}/${name}.framework\"\n\n  if [ ! -d \"${src}\" ]; then\n    echo \"warning: LiteRT companion framework slice missing: ${src}; skipping\"\n    return 0\n  fi\n\n  rm -rf \"${dst}\"\n  ditto \"${src}\" \"${dst}\"\n\n  if [ \"${CODE_SIGNING_ALLOWED:-}\" = \"YES\" ]; then\n    sign_identity=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\n    if [ -z \"${sign_identity}\" ]; then\n      sign_identity=\"-\"\n    fi\n    codesign --force --sign \"${sign_identity}\" --timestamp=none --preserve-metadata=identifier,entitlements \"${dst}\"\n  fi\n}\n\ncopy_companion_framework \"LiteRtMetalAccelerator\"\ncopy_companion_framework \"LiteRtTopKMetalSampler\"\n";
+			shellScript = "set -euo pipefail\n\nSRC_ROOT=\"${SRCROOT}/LocalPackages/PhoneClawEngine/Frameworks\"\nFRAMEWORKS_DIR=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nmkdir -p \"${FRAMEWORKS_DIR}\"\n\ncase \"${PLATFORM_NAME:-}\" in\n  iphoneos)\n    SLICE=\"ios-arm64\"\n    ;;\n  iphonesimulator)\n    SLICE=\"ios-arm64-simulator\"\n    ;;\n  *)\n    echo \"note: Unknown platform '${PLATFORM_NAME:-}', skipping LiteRT runtime plugin frameworks\"\n    mkdir -p \"${DERIVED_FILE_DIR}\"\n    touch \"${DERIVED_FILE_DIR}/copy-litert-plugins.stamp\"\n    exit 0\n    ;;\nesac\n\ncopy_companion_framework() {\n  name=\"$1\"\n  src=\"${SRC_ROOT}/${name}.xcframework/${SLICE}/${name}.framework\"\n  dst=\"${FRAMEWORKS_DIR}/${name}.framework\"\n\n  if [ ! -d \"${src}\" ]; then\n    echo \"note: LiteRT companion framework slice not present for ${SLICE}: ${name}; skipping\"\n    return 0\n  fi\n\n  rm -rf \"${dst}\"\n  ditto \"${src}\" \"${dst}\"\n\n  if [ \"${CODE_SIGNING_ALLOWED:-}\" = \"YES\" ]; then\n    sign_identity=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\n    if [ -z \"${sign_identity}\" ]; then\n      sign_identity=\"-\"\n    fi\n    codesign --force --sign \"${sign_identity}\" --timestamp=none --preserve-metadata=identifier,entitlements \"${dst}\"\n  fi\n}\n\ncopy_companion_framework \"LiteRtMetalAccelerator\"\ncopy_companion_framework \"LiteRtTopKMetalSampler\"\nmkdir -p \"${DERIVED_FILE_DIR}\"\ntouch \"${DERIVED_FILE_DIR}/copy-litert-plugins.stamp\"\n";
 			showEnvVarsInLog = 0;
 		};
 		C84F91D27E3A4B609512CE84 /* Copy Optional OpenJTalk Dictionary */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/Info.plist",
 			);
 			name = "Copy Optional OpenJTalk Dictionary";
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(DERIVED_FILE_DIR)/copy-openjtalk-dic.stamp",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "if [ -f \"${SRCROOT}/Models/open_jtalk_dic_utf_8-1.11/sys.dic\" ]; then\n  mkdir -p \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/open_jtalk_dic_utf_8-1.11\"\n  rsync -a --delete \"${SRCROOT}/Models/open_jtalk_dic_utf_8-1.11/\" \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/open_jtalk_dic_utf_8-1.11/\"\nelse\n  echo \"note: Optional OpenJTalk dictionary not found in Models/, skipping copy.\"\nfi\nexit 0\n";
+			shellScript = "if [ -f \"${SRCROOT}/Models/open_jtalk_dic_utf_8-1.11/sys.dic\" ]; then\n  mkdir -p \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/open_jtalk_dic_utf_8-1.11\"\n  rsync -a --delete \"${SRCROOT}/Models/open_jtalk_dic_utf_8-1.11/\" \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/open_jtalk_dic_utf_8-1.11/\"\nelse\n  echo \"note: Optional OpenJTalk dictionary not found in Models/, skipping copy.\"\nfi\nmkdir -p \"${DERIVED_FILE_DIR}\"\ntouch \"${DERIVED_FILE_DIR}/copy-openjtalk-dic.stamp\"\nexit 0\n";
 			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */

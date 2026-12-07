@@ -277,4 +277,43 @@ final class GuardedSkillRouterAdversarialTests: XCTestCase {
             )
         }
     }
+
+    /// 缺陷 8（对抗审查 P1-2）：以“是什么 / Explain ...”开闭的设备个人状态与实时发布查询
+    /// 绝不可被百科定义短路或第 2 层 directAnswerRequest 误拦截。
+    func testDevicePersonalStatusAndLatestReleaseQuestionsNeverBypassOrDirectAnswer() {
+        let mustProbePrompts = [
+            "剪贴板内容是什么",
+            "本周步数是什么情况",
+            "Explain latest OpenAI release",
+            "王总的电话是什么",
+            "クリップボードの内容は何ですか？",
+            "今週の歩数は何歩ですか？"
+        ]
+
+        for prompt in mustProbePrompts {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "设备/个人/实时问句「\(prompt)」严禁命中静态百科短路"
+            )
+            XCTAssertTrue(
+                GuardedSkillRouter.shouldAttemptModelIntentProbe(
+                    userQuestion: prompt,
+                    kvSessionActive: true,
+                    sessionHasContext: true
+                )
+            )
+            let tier2Decision = GuardedSkillRouter.route(
+                for: prompt,
+                enabledSkillIDs: ["clipboard", "health", "web-search", "contacts", "calendar", "reminders", "translate"]
+            )
+            XCTAssertNotEqual(
+                tier2Decision?.action,
+                .answerDirectly,
+                "设备/个人/实时问句「\(prompt)」严禁被第 2 层误判为 answerDirectly"
+            )
+        }
+
+        // 对照：物理概念 "electric current" 等纯知识解释仍应安全跳过探针保护 KV
+        XCTAssertTrue(GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("Explain electric current"))
+    }
 }

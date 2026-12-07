@@ -38,13 +38,21 @@ class LiveAudioIO: AudioInputStreaming {
     var onPlaybackStopped: (() -> Void)?
     var audioIdleTimeout: TimeInterval = 3.0
 
-    /// TTS 播放状态
-    private(set) var isPlaying = false
+    /// TTS 播放状态（受 continuationLock 保护，消除音频完成回调线程与主线程的数据竞争）
+    private var _isPlaying = false
+    var isPlaying: Bool {
+        continuationLock.withLock { _isPlaying }
+    }
 
     private let continuationLock = NSLock()
     private var playbackContinuation: CheckedContinuation<Void, Never>?
+    private var playbackGeneration: UInt64 = 0
 
-    /// 空闲检测状态
+    /// 当前实例对应的后台语音活跃会话唯一标识
+    private let voiceSessionID = UUID()
+
+    /// 空闲检测状态（受 idleStateLock 保护，消除音频 tap 线程与巡检任务的数据竞争）
+    private let idleStateLock = NSLock()
     private var lastTapTime = CFAbsoluteTimeGetCurrent()
     private var idleTriggered = false
     private var idleCheckTask: Task<Void, Never>?
@@ -72,19 +80,46 @@ class LiveAudioIO: AudioInputStreaming {
         self.configuration = configuration
     }
 
+    deinit {
+        idleCheckTask?.cancel()
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        BackgroundVoiceActivityRegistry.shared.releaseSession(id: voiceSessionID)
+    }
+
     // MARK: - 生命周期
 
     /// 同步启动入口（默认使用 `.duplexVoiceChat` 配置，兼容 LiveModeEngine 与调试测试）。
     func start() throws {
-        try Self.configureAndActivateAudioSession(for: configuration)
-        try startEngine()
+        do {
+            try Self.configureAndActivateAudioSession(for: configuration)
+            try startEngine()
+            BackgroundVoiceActivityRegistry.shared.acquireSession(
+                id: voiceSessionID,
+                grantsBackgroundGPUExemption: configuration.sessionMode == .voiceChat
+            )
+        } catch {
+            cleanupAfterFailedStart()
+            throw error
+        }
     }
 
     /// 灵动岛专用异步启动入口：强制使用 `.inputOnlyMeasurement` 并在后台线程配置和激活音频会话。
+    /// 注意：纯采集模式仅保护音频会话不被误停，不授予无条件后台 Metal GPU 豁免（后台 GPU 严格受 `LiveLandBackgroundContinuation` 续期控制）。
     func startForLiveLand() async throws {
         configuration = .inputOnlyMeasurement
-        try await Self.configureAndActivateAudioSessionOffMainThread(for: configuration)
-        try startEngine()
+        do {
+            try await Self.configureAndActivateAudioSessionOffMainThread(for: configuration)
+            try startEngine()
+            BackgroundVoiceActivityRegistry.shared.acquireSession(
+                id: voiceSessionID,
+                grantsBackgroundGPUExemption: false
+            )
+        } catch {
+            cleanupAfterFailedStart()
+            throw error
+        }
     }
 
     private static func configureAndActivateAudioSession(for config: LiveAudioIOConfiguration) throws {
@@ -178,8 +213,10 @@ class LiveAudioIO: AudioInputStreaming {
         inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { [weak self] buffer, time in
             guard let self else { return }
 
-            self.lastTapTime = CFAbsoluteTimeGetCurrent()
-            self.idleTriggered = false
+            self.idleStateLock.withLock {
+                self.lastTapTime = CFAbsoluteTimeGetCurrent()
+                self.idleTriggered = false
+            }
 
             if let rawHandler = self.visualisationInputRawHandler,
                let channelData = buffer.floatChannelData {
@@ -216,8 +253,10 @@ class LiveAudioIO: AudioInputStreaming {
         }
 
         // 启动空闲巡检与引擎静默自愈任务
-        lastTapTime = CFAbsoluteTimeGetCurrent()
-        idleTriggered = false
+        idleStateLock.withLock {
+            lastTapTime = CFAbsoluteTimeGetCurrent()
+            idleTriggered = false
+        }
         idleCheckTask?.cancel()
         idleCheckTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -232,8 +271,10 @@ class LiveAudioIO: AudioInputStreaming {
                             try AVAudioSession.sharedInstance().setActive(true)
                         }
                         try self.engine.start()
-                        self.lastTapTime = CFAbsoluteTimeGetCurrent()
-                        self.idleTriggered = false
+                        self.idleStateLock.withLock {
+                            self.lastTapTime = CFAbsoluteTimeGetCurrent()
+                            self.idleTriggered = false
+                        }
                         print("\(self.logTag) ✅ Engine auto-restarted")
                         continue
                     } catch {
@@ -241,9 +282,15 @@ class LiveAudioIO: AudioInputStreaming {
                     }
                 }
 
-                let elapsed = CFAbsoluteTimeGetCurrent() - self.lastTapTime
-                if elapsed > self.audioIdleTimeout, !self.idleTriggered {
-                    self.idleTriggered = true
+                let (shouldTriggerIdle, elapsed): (Bool, CFAbsoluteTime) = self.idleStateLock.withLock {
+                    let delta = CFAbsoluteTimeGetCurrent() - self.lastTapTime
+                    if delta > self.audioIdleTimeout, !self.idleTriggered {
+                        self.idleTriggered = true
+                        return (true, delta)
+                    }
+                    return (false, delta)
+                }
+                if shouldTriggerIdle {
                     print("\(self.logTag) ⚠️ Audio input idle (\(String(format: "%.1f", elapsed))s)")
                     self.onAudioInputIdle?()
                 }
@@ -290,13 +337,42 @@ class LiveAudioIO: AudioInputStreaming {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
 
-        isPlaying = false
-        resumeContinuation()
+        BackgroundVoiceActivityRegistry.shared.releaseSession(id: voiceSessionID)
+        Self.restoreAmbientAudioSessionIfNoActiveVoice()
+
+        invalidatePlaybackAndResumeContinuation()
         print("\(logTag) Engine stopped")
+        #if DEBUG
         print("\(logTag) stop() caller stack:")
         for symbol in Thread.callStackSymbols.prefix(8) {
             print("  \(symbol)")
         }
+        #endif
+    }
+
+    private func cleanupAfterFailedStart() {
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            interruptionObserver = nil
+        }
+        idleCheckTask?.cancel()
+        idleCheckTask = nil
+        if configuration.enableOutputPlayback {
+            playerNode.stop()
+            engine.mainMixerNode.removeTap(onBus: 0)
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        BackgroundVoiceActivityRegistry.shared.releaseSession(id: voiceSessionID)
+        Self.restoreAmbientAudioSessionIfNoActiveVoice()
+        invalidatePlaybackAndResumeContinuation()
+    }
+
+    private static func restoreAmbientAudioSessionIfNoActiveVoice() {
+        guard !BackgroundVoiceActivityRegistry.shared.hasActiveVoiceSession else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.ambient, mode: .default, options: [])
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
     // MARK: - 音频会话中断处理
@@ -360,20 +436,48 @@ class LiveAudioIO: AudioInputStreaming {
             return
         }
 
+        // 重入保护：先在锁内递增代际并安全唤醒旧续体，防止前一次 playerNode.stop() 的异步回调
+        // 误将新一轮播放标记为结束或泄漏前一次的 CheckedContinuation。
+        let (capturedGeneration, staleContinuation): (UInt64, CheckedContinuation<Void, Never>?) = continuationLock.withLock {
+            playbackGeneration &+= 1
+            _isPlaying = true
+            let old = playbackContinuation
+            playbackContinuation = nil
+            return (playbackGeneration, old)
+        }
+        staleContinuation?.resume()
+
         // 严禁在播放阶段重连 playerNode，保持 start() 时建立的 22050Hz 固定连接以保护 AEC。
         playerNode.stop()
-        isPlaying = true
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            continuationLock.withLock {
+            let shouldSchedule: Bool = continuationLock.withLock {
+                guard self.playbackGeneration == capturedGeneration, self._isPlaying else {
+                    return false
+                }
                 self.playbackContinuation = continuation
+                return true
             }
+            guard shouldSchedule else {
+                continuation.resume()
+                return
+            }
+
             playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 guard let self else { return }
-                self.isPlaying = false
+                let contToResume: CheckedContinuation<Void, Never>? = self.continuationLock.withLock {
+                    guard self.playbackGeneration == capturedGeneration else {
+                        return nil
+                    }
+                    self._isPlaying = false
+                    let current = self.playbackContinuation
+                    self.playbackContinuation = nil
+                    return current
+                }
+                guard let contToResume else { return }
                 print("\(self.logTag) ✅ Playback done")
                 self.onPlaybackStopped?()
-                self.resumeContinuation()
+                contToResume.resume()
             }
             playerNode.play()
             onPlaybackStarted?()
@@ -382,24 +486,30 @@ class LiveAudioIO: AudioInputStreaming {
 
     func stopPlayback() {
         guard configuration.enableOutputPlayback else {
-            isPlaying = false
-            resumeContinuation()
+            invalidatePlaybackAndResumeContinuation()
             return
         }
+        let contToResume = takePlaybackContinuationForStop()
         playerNode.stop()
-        isPlaying = false
         onPlaybackStopped?()
-        resumeContinuation()
+        contToResume?.resume()
     }
 
     // MARK: - Continuation 唤醒
 
-    private func resumeContinuation() {
+    private func takePlaybackContinuationForStop() -> CheckedContinuation<Void, Never>? {
         continuationLock.withLock {
-            let c = playbackContinuation
+            playbackGeneration &+= 1
+            _isPlaying = false
+            let current = playbackContinuation
             playbackContinuation = nil
-            c?.resume()
+            return current
         }
+    }
+
+    private func invalidatePlaybackAndResumeContinuation() {
+        let contToResume = takePlaybackContinuationForStop()
+        contToResume?.resume()
     }
 
     // MARK: - WAV 转 PCM 缓冲区
@@ -407,28 +517,65 @@ class LiveAudioIO: AudioInputStreaming {
     private func wavDataToPCMBuffer(_ data: Data) -> AVAudioPCMBuffer? {
         guard data.count > 44 else { return nil }
 
-        let sampleRate: UInt32 = data.withUnsafeBytes { ptr in
-            ptr.load(fromByteOffset: 24, as: UInt32.self)
+        let (sampleRate, bitsPerSample): (UInt32, UInt16) = data.withUnsafeBytes { ptr in
+            let sr = UInt32(littleEndian: ptr.loadUnaligned(fromByteOffset: 24, as: UInt32.self))
+            let bps = UInt16(littleEndian: ptr.loadUnaligned(fromByteOffset: 34, as: UInt16.self))
+            return (sr, bps)
+        }
+        guard sampleRate > 0 else { return nil }
+
+        let effectiveBitsPerSample: UInt16 = (bitsPerSample == 0) ? 16 : bitsPerSample
+        let bytesPerSample = Int(effectiveBitsPerSample / 8)
+        guard effectiveBitsPerSample == 16 || effectiveBitsPerSample == 32 || effectiveBitsPerSample == 8,
+              bytesPerSample > 0 else {
+            return nil
         }
 
-        let pcmData = data.dropFirst(44)
-        let sampleCount = pcmData.count / 2
+        let pcmByteCount = data.count - 44
+        let sampleCount = pcmByteCount / bytesPerSample
 
         guard sampleCount > 0,
               let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                           sampleRate: Double(sampleRate),
                                           channels: 1, interleaved: false),
               let buffer = AVAudioPCMBuffer(pcmFormat: format,
-                                             frameCapacity: AVAudioFrameCount(sampleCount))
+                                             frameCapacity: AVAudioFrameCount(sampleCount)),
+              let floatChannelData = buffer.floatChannelData
         else { return nil }
 
         buffer.frameLength = AVAudioFrameCount(sampleCount)
 
-        let floatData = buffer.floatChannelData![0]
-        pcmData.withUnsafeBytes { ptr in
-            let int16Ptr = ptr.bindMemory(to: Int16.self)
-            for i in 0..<sampleCount {
-                floatData[i] = Float(int16Ptr[i]) / 32767.0
+        let floatData = floatChannelData[0]
+        data.withUnsafeBytes { ptr in
+            let baseOffset = 44
+            switch effectiveBitsPerSample {
+            case 16:
+                for i in 0..<sampleCount {
+                    let raw = Int16(
+                        littleEndian: ptr.loadUnaligned(
+                            fromByteOffset: baseOffset + i * 2,
+                            as: Int16.self
+                        )
+                    )
+                    floatData[i] = Float(raw) / 32767.0
+                }
+            case 32:
+                for i in 0..<sampleCount {
+                    let raw = Int32(
+                        littleEndian: ptr.loadUnaligned(
+                            fromByteOffset: baseOffset + i * 4,
+                            as: Int32.self
+                        )
+                    )
+                    floatData[i] = Float(raw) / Float(Int32.max)
+                }
+            case 8:
+                for i in 0..<sampleCount {
+                    let raw = ptr.load(fromByteOffset: baseOffset + i, as: UInt8.self)
+                    floatData[i] = (Float(raw) - 128.0) / 128.0
+                }
+            default:
+                break
             }
         }
 

@@ -10,7 +10,8 @@ protocol Sleeper: Sendable {
 
 struct RealSleeper: Sleeper {
     func sleep(for duration: TimeInterval) async throws {
-        try await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+        let clamped = max(0, duration)
+        try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
     }
 }
 
@@ -24,9 +25,9 @@ struct RealSleeper: Sleeper {
 //   pendingStop ──[宽限期内 speechStart]──→ recording（合并音频采样）
 //   pendingStop ──[宽限期到期]──→ confirmed → onTurnConfirmed
 
-class VoiceTurnController {
+final class VoiceTurnController: @unchecked Sendable {
 
-    enum Phase: Equatable {
+    enum Phase: Equatable, Sendable {
         case listening
         case recording
         case pendingStop
@@ -35,28 +36,54 @@ class VoiceTurnController {
     // MARK: - 配置项
 
     /// speechEnd 后的短宽限期，仅用于缓冲 VAD 边界抖动，避免过长延迟。
-    var graceWindow: TimeInterval = 0.1
+    var graceWindow: TimeInterval {
+        get { stateLock.withLock { _graceWindow } }
+        set { stateLock.withLock { _graceWindow = newValue } }
+    }
 
     /// pendingStop 防御性超时兜底，正常情况下不应先于宽限期触发。
-    var pendingStopTimeout: TimeInterval = 3.0
+    var pendingStopTimeout: TimeInterval {
+        get { stateLock.withLock { _pendingStopTimeout } }
+        set { stateLock.withLock { _pendingStopTimeout = newValue } }
+    }
 
     // MARK: - 回调
 
     /// 用户开始讲话时触发（轮次内首次 speechStart）。
-    var onTurnStarted: (() -> Void)?
+    var onTurnStarted: (() -> Void)? {
+        get { stateLock.withLock { _onTurnStarted } }
+        set { stateLock.withLock { _onTurnStarted = newValue } }
+    }
 
     /// 轮次确认时触发，回调该轮次合并后的全部音频采样。
-    var onTurnConfirmed: ((_ samples: [Float]) -> Void)?
+    var onTurnConfirmed: ((_ samples: [Float]) -> Void)? {
+        get { stateLock.withLock { _onTurnConfirmed } }
+        set { stateLock.withLock { _onTurnConfirmed = newValue } }
+    }
 
     /// 防御性超时触发时回调。
-    var onTurnCancelled: (() -> Void)?
+    var onTurnCancelled: (() -> Void)? {
+        get { stateLock.withLock { _onTurnCancelled } }
+        set { stateLock.withLock { _onTurnCancelled = newValue } }
+    }
 
-    // MARK: - 状态
+    // MARK: - 状态（全部受 stateLock 严格互斥保护）
 
-    private(set) var phase: Phase = .listening
+    var phase: Phase {
+        stateLock.withLock { _phase }
+    }
+
+    private let stateLock = NSLock()
+    private var _phase: Phase = .listening
     private var accumulatedSamples: [Float] = []
-    private var graceTask: Task<Void, Never>?
+    private var pendingEndTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
+    private var pendingGeneration: UInt64 = 0
+    private var _graceWindow: TimeInterval = 0.1
+    private var _pendingStopTimeout: TimeInterval = 3.0
+    private var _onTurnStarted: (() -> Void)?
+    private var _onTurnConfirmed: ((_ samples: [Float]) -> Void)?
+    private var _onTurnCancelled: (() -> Void)?
     private let sleeper: Sleeper
 
     // MARK: - 初始化
@@ -68,50 +95,120 @@ class VoiceTurnController {
     // MARK: - VAD 事件处理
 
     func handleSpeechStart() {
-        switch phase {
-        case .listening:
-            phase = .recording
-            accumulatedSamples = []
-            onTurnStarted?()
+        var startedCallback: (() -> Void)?
+        var tasksToCancel: [Task<Void, Never>] = []
 
-        case .pendingStop:
-            // 用户在宽限期内恢复讲话，取消挂起任务并合并至同一轮次
-            graceTask?.cancel()
-            timeoutTask?.cancel()
-            phase = .recording
+        stateLock.withLock {
+            switch _phase {
+            case .listening:
+                _phase = .recording
+                accumulatedSamples = []
+                pendingGeneration &+= 1
+                startedCallback = _onTurnStarted
 
-        case .recording:
-            break
+            case .pendingStop:
+                // 用户在宽限期内恢复讲话，取消挂起任务并合并至同一轮次
+                if let pendingEndTask { tasksToCancel.append(pendingEndTask) }
+                if let timeoutTask { tasksToCancel.append(timeoutTask) }
+                pendingEndTask = nil
+                timeoutTask = nil
+                pendingGeneration &+= 1
+                _phase = .recording
+
+            case .recording:
+                break
+            }
         }
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
+        startedCallback?()
     }
 
     func handleSpeechEnd(samples: [Float]) {
-        guard phase == .recording else { return }
-        accumulatedSamples.append(contentsOf: samples)
-        phase = .pendingStop
+        let setupResult: (
+            generation: UInt64,
+            graceSeconds: TimeInterval,
+            timeoutSeconds: TimeInterval,
+            oldTasks: [Task<Void, Never>]
+        )? = stateLock.withLock {
+            guard _phase == .recording else { return nil }
+            accumulatedSamples.append(contentsOf: samples)
+            _phase = .pendingStop
+            pendingGeneration &+= 1
+            var old: [Task<Void, Never>] = []
+            if let pendingEndTask { old.append(pendingEndTask) }
+            if let timeoutTask { old.append(timeoutTask) }
+            pendingEndTask = nil
+            timeoutTask = nil
+            return (pendingGeneration, _graceWindow, _pendingStopTimeout, old)
+        }
 
-        graceTask?.cancel()
-        graceTask = Task { [weak self, sleeper] in
+        guard let setup = setupResult else { return }
+        for task in setup.oldTasks {
+            task.cancel()
+        }
+
+        let capturedGeneration = setup.generation
+        let newGraceTask = Task { [weak self, sleeper] in
             do {
-                try await sleeper.sleep(for: self?.graceWindow ?? 0.1)
-            } catch { return }
-            guard let self, self.phase == .pendingStop else { return }
-            let samples = self.accumulatedSamples
-            self.phase = .listening
-            self.accumulatedSamples = []
-            self.onTurnConfirmed?(samples)
+                try await sleeper.sleep(for: setup.graceSeconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            let confirmed: ([Float], ((_ samples: [Float]) -> Void)?)? = self.stateLock.withLock {
+                guard self._phase == .pendingStop,
+                      self.pendingGeneration == capturedGeneration else {
+                    return nil
+                }
+                let confirmedSamples = self.accumulatedSamples
+                self._phase = .listening
+                self.accumulatedSamples = []
+                let otherTimeout = self.timeoutTask
+                self.pendingEndTask = nil
+                self.timeoutTask = nil
+                otherTimeout?.cancel()
+                return (confirmedSamples, self._onTurnConfirmed)
+            }
+            if let (confirmedSamples, callback) = confirmed {
+                callback?(confirmedSamples)
+            }
         }
 
         // 防御性超时兜底
-        timeoutTask?.cancel()
-        timeoutTask = Task { [weak self, sleeper] in
+        let newTimeoutTask = Task { [weak self, sleeper] in
             do {
-                try await sleeper.sleep(for: self?.pendingStopTimeout ?? 3.0)
-            } catch { return }
-            guard let self, self.phase == .pendingStop else { return }
-            self.phase = .listening
-            self.accumulatedSamples = []
-            self.onTurnCancelled?()
+                try await sleeper.sleep(for: setup.timeoutSeconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            let cancelledCallback: (() -> Void)? = self.stateLock.withLock {
+                guard self._phase == .pendingStop,
+                      self.pendingGeneration == capturedGeneration else {
+                    return nil
+                }
+                self._phase = .listening
+                self.accumulatedSamples = []
+                let otherGrace = self.pendingEndTask
+                self.pendingEndTask = nil
+                self.timeoutTask = nil
+                otherGrace?.cancel()
+                return self._onTurnCancelled
+            }
+            cancelledCallback?()
+        }
+
+        stateLock.withLock {
+            if _phase == .pendingStop, pendingGeneration == capturedGeneration {
+                pendingEndTask = newGraceTask
+                timeoutTask = newTimeoutTask
+            } else {
+                newGraceTask.cancel()
+                newTimeoutTask.cancel()
+            }
         }
     }
 
@@ -119,11 +216,19 @@ class VoiceTurnController {
 
     /// 强制重置回监听态，供打断和停止流程调用。
     func reset() {
-        graceTask?.cancel()
-        timeoutTask?.cancel()
-        graceTask = nil
-        timeoutTask = nil
-        phase = .listening
-        accumulatedSamples = []
+        let tasksToCancel: [Task<Void, Never>] = stateLock.withLock {
+            var tasks: [Task<Void, Never>] = []
+            if let pendingEndTask { tasks.append(pendingEndTask) }
+            if let timeoutTask { tasks.append(timeoutTask) }
+            pendingEndTask = nil
+            timeoutTask = nil
+            pendingGeneration &+= 1
+            _phase = .listening
+            accumulatedSamples = []
+            return tasks
+        }
+        for task in tasksToCancel {
+            task.cancel()
+        }
     }
 }

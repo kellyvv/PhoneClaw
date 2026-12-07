@@ -64,7 +64,11 @@ final class GatewayModel {
         default:
             break
         }
-        let apiKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var apiKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if apiKey.isEmpty,
+           let recovered = Self.recoverTransientAPIKeyIfAvailable(forAccount: config.uuid.uuidString) {
+            apiKey = recovered
+        }
         return OpenAICompatibleProvider(
             id: name,
             base: baseURL,
@@ -173,7 +177,14 @@ final class GatewayModel {
     // MARK: - 设备与运行源管理
 
     func refreshPaired() { pairedDevices = gateway?.pairedDevicesSnapshot() ?? [] }
-    func revoke(_ device: PairedDevice) { gateway?.revoke(token: device.token); refreshPaired() }
+    func revoke(_ device: PairedDevice) {
+        if !device.id.isEmpty {
+            gateway?.revoke(deviceID: device.id)
+        } else {
+            gateway?.revoke(token: device.token)
+        }
+        refreshPaired()
+    }
 
     func refreshAll() {
         refreshPaired()
@@ -223,9 +234,11 @@ final class GatewayModel {
     func removeProvider(id: UUID) {
         providerConfigs.removeAll { $0.uuid == id }
         providerTestResults.removeValue(forKey: id)
+        let account = id.uuidString
+        Self.markAccountExplicitlyCleared(account)
         KeychainCredentialStore.delete(
             service: KeychainServiceNames.gatewayProviders,
-            account: id.uuidString
+            account: account
         )
     }
 
@@ -240,18 +253,13 @@ final class GatewayModel {
         }
         providerConfigs[index].baseURL = kind.defaultBaseURL
         providerConfigs[index].modelsText = kind.defaultModelsText
-        if !kind.commonlyUsesAPIKey {
+        if !kind.commonlyUsesAPIKey || kind == .echo {
+            let account = id.uuidString
             providerConfigs[index].apiKey = ""
+            Self.markAccountExplicitlyCleared(account)
             KeychainCredentialStore.delete(
                 service: KeychainServiceNames.gatewayProviders,
-                account: id.uuidString
-            )
-        }
-        if kind == .echo {
-            providerConfigs[index].apiKey = ""
-            KeychainCredentialStore.delete(
-                service: KeychainServiceNames.gatewayProviders,
-                account: id.uuidString
+                account: account
             )
         }
     }
@@ -409,51 +417,227 @@ final class GatewayModel {
 
     private static let configsKey = "PhoneClaw.gateway.providers"
 
-    static func loadConfigs() -> [ProviderConfig] {
-        if let data = UserDefaults.standard.data(forKey: configsKey),
+    /// 跟踪每个 Provider 账号的钥匙串读取与显式清除状态，防止瞬态读取失败导致 saveConfigs 误删既有密钥。
+    private final class ProviderSecretStateTracker: @unchecked Sendable {
+        let lock = NSLock()
+        var transientlyUnavailableAccounts: Set<String> = []
+        var knownNonEmptyAccounts: Set<String> = []
+        var explicitlyClearedAccounts: Set<String> = []
+        var unmigratedPlaintextByAccount: [String: String] = [:]
+    }
+
+    private static let secretTracker = ProviderSecretStateTracker()
+
+    /// 显式标记某个 Provider 账号的 API Key 已被用户清空。
+    static func markAccountExplicitlyCleared(_ account: String) {
+        secretTracker.lock.lock()
+        secretTracker.explicitlyClearedAccounts.insert(account)
+        secretTracker.transientlyUnavailableAccounts.remove(account)
+        secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+        secretTracker.lock.unlock()
+    }
+
+    private static func recoverTransientAPIKeyIfAvailable(forAccount account: String) -> String? {
+        secretTracker.lock.lock()
+        let isTransient = secretTracker.transientlyUnavailableAccounts.contains(account)
+        secretTracker.lock.unlock()
+        guard isTransient else { return nil }
+
+        if case .value(let key) = KeychainCredentialStore.loadResult(
+            service: KeychainServiceNames.gatewayProviders,
+            account: account
+        ) {
+            let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                secretTracker.lock.lock()
+                secretTracker.transientlyUnavailableAccounts.remove(account)
+                secretTracker.knownNonEmptyAccounts.insert(account)
+                secretTracker.lock.unlock()
+                return clean
+            }
+        }
+        return nil
+    }
+
+    static func loadConfigs(defaults: UserDefaults = .standard) -> [ProviderConfig] {
+        if let data = defaults.data(forKey: configsKey),
            var list = try? JSONDecoder().decode([ProviderConfig].self, from: data),
            !list.isEmpty {
+            var shouldScrubPersistedPlaintext = false
+            var scrubbedCopy = list
+
             for index in list.indices {
                 let account = list[index].uuid.uuidString
-                if let key = KeychainCredentialStore.load(
+                let storedPlaintext = list[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let loadStatus = KeychainCredentialStore.loadResult(
                     service: KeychainServiceNames.gatewayProviders,
                     account: account
-                ), !key.isEmpty {
-                    list[index].apiKey = key
-                } else if !list[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    KeychainCredentialStore.save(
-                        list[index].apiKey,
-                        service: KeychainServiceNames.gatewayProviders,
-                        account: account
-                    )
+                )
+
+                switch loadStatus {
+                case .value(let key) where !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                    let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    list[index].apiKey = cleanKey
+                    secretTracker.lock.lock()
+                    secretTracker.transientlyUnavailableAccounts.remove(account)
+                    secretTracker.knownNonEmptyAccounts.insert(account)
+                    secretTracker.explicitlyClearedAccounts.remove(account)
+                    secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+                    secretTracker.lock.unlock()
+                    if !list[index].apiKey.isEmpty && !storedPlaintext.isEmpty {
+                        scrubbedCopy[index].apiKey = ""
+                        shouldScrubPersistedPlaintext = true
+                    }
+
+                case .transientError:
+                    if !storedPlaintext.isEmpty {
+                        if KeychainCredentialStore.save(
+                            storedPlaintext,
+                            service: KeychainServiceNames.gatewayProviders,
+                            account: account
+                        ) {
+                            list[index].apiKey = storedPlaintext
+                            scrubbedCopy[index].apiKey = ""
+                            shouldScrubPersistedPlaintext = true
+                            secretTracker.lock.lock()
+                            secretTracker.transientlyUnavailableAccounts.remove(account)
+                            secretTracker.knownNonEmptyAccounts.insert(account)
+                            secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+                            secretTracker.lock.unlock()
+                        } else {
+                            // 迁移保存失败时保留旧明文字段，严禁清空。
+                            list[index].apiKey = storedPlaintext
+                            secretTracker.lock.lock()
+                            secretTracker.knownNonEmptyAccounts.insert(account)
+                            secretTracker.unmigratedPlaintextByAccount[account] = storedPlaintext
+                            secretTracker.lock.unlock()
+                        }
+                    } else {
+                        // 钥匙串瞬态不可读导致内存中密钥为空，记录瞬态标记以防后续 saveConfigs 误删。
+                        list[index].apiKey = ""
+                        secretTracker.lock.lock()
+                        secretTracker.transientlyUnavailableAccounts.insert(account)
+                        secretTracker.knownNonEmptyAccounts.remove(account)
+                        secretTracker.lock.unlock()
+                    }
+
+                case .itemNotFound, .value:
+                    secretTracker.lock.lock()
+                    secretTracker.transientlyUnavailableAccounts.remove(account)
+                    secretTracker.lock.unlock()
+                    if !storedPlaintext.isEmpty {
+                        if KeychainCredentialStore.save(
+                            storedPlaintext,
+                            service: KeychainServiceNames.gatewayProviders,
+                            account: account
+                        ) {
+                            list[index].apiKey = storedPlaintext
+                            scrubbedCopy[index].apiKey = ""
+                            shouldScrubPersistedPlaintext = true
+                            secretTracker.lock.lock()
+                            secretTracker.knownNonEmptyAccounts.insert(account)
+                            secretTracker.explicitlyClearedAccounts.remove(account)
+                            secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+                            secretTracker.lock.unlock()
+                        } else {
+                            // 写入钥匙串失败时严禁清空 UserDefaults 中的旧明文字段。
+                            list[index].apiKey = storedPlaintext
+                            secretTracker.lock.lock()
+                            secretTracker.knownNonEmptyAccounts.insert(account)
+                            secretTracker.unmigratedPlaintextByAccount[account] = storedPlaintext
+                            secretTracker.lock.unlock()
+                        }
+                    } else {
+                        secretTracker.lock.lock()
+                        secretTracker.knownNonEmptyAccounts.remove(account)
+                        secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+                        secretTracker.lock.unlock()
+                    }
                 }
+            }
+
+            if shouldScrubPersistedPlaintext,
+               let scrubbedData = try? JSONEncoder().encode(scrubbedCopy) {
+                defaults.set(scrubbedData, forKey: configsKey)
             }
             return normalizedRuntimeConfigs(from: list)
         }
         return defaultRuntimeConfigs()
     }
 
-    static func saveConfigs(_ list: [ProviderConfig]) {
+    static func saveConfigs(_ list: [ProviderConfig], defaults: UserDefaults = .standard) {
+        let existingStoredPlaintext: [String: String] = {
+            guard let data = defaults.data(forKey: configsKey),
+                  let raw = try? JSONDecoder().decode([ProviderConfig].self, from: data) else {
+                return [:]
+            }
+            var map: [String: String] = [:]
+            for item in raw {
+                let clean = item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    map[item.uuid.uuidString] = clean
+                }
+            }
+            return map
+        }()
+
         var persisted = normalizedRuntimeConfigs(from: list)
         for index in persisted.indices {
             let key = persisted[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             let account = persisted[index].uuid.uuidString
             if key.isEmpty {
-                KeychainCredentialStore.delete(
-                    service: KeychainServiceNames.gatewayProviders,
-                    account: account
-                )
+                secretTracker.lock.lock()
+                let wasTransient = secretTracker.transientlyUnavailableAccounts.contains(account)
+                let wasKnownNonEmpty = secretTracker.knownNonEmptyAccounts.contains(account)
+                let wasExplicitlyCleared = secretTracker.explicitlyClearedAccounts.contains(account)
+                secretTracker.lock.unlock()
+
+                if !wasTransient && (wasKnownNonEmpty || wasExplicitlyCleared) {
+                    // 仅当确认用户曾持有密钥并主动清空（或显式重置），且当前非钥匙串瞬态错误时，才执行删除。
+                    let currentStatus = KeychainCredentialStore.loadResult(
+                        service: KeychainServiceNames.gatewayProviders,
+                        account: account
+                    )
+                    if case .transientError = currentStatus {
+                        // 当前钥匙串瞬态不可达，跳过删除以保护既有密钥。
+                    } else if KeychainCredentialStore.delete(
+                        service: KeychainServiceNames.gatewayProviders,
+                        account: account
+                    ) {
+                        secretTracker.lock.lock()
+                        secretTracker.knownNonEmptyAccounts.remove(account)
+                        secretTracker.explicitlyClearedAccounts.remove(account)
+                        secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+                        secretTracker.lock.unlock()
+                    }
+                }
+                persisted[index].apiKey = ""
             } else {
-                KeychainCredentialStore.save(
+                let saved = KeychainCredentialStore.save(
                     key,
                     service: KeychainServiceNames.gatewayProviders,
                     account: account
                 )
+                if saved {
+                    secretTracker.lock.lock()
+                    secretTracker.transientlyUnavailableAccounts.remove(account)
+                    secretTracker.knownNonEmptyAccounts.insert(account)
+                    secretTracker.explicitlyClearedAccounts.remove(account)
+                    secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
+                    secretTracker.lock.unlock()
+                    persisted[index].apiKey = ""
+                } else {
+                    // 钥匙串写入失败时，若原持久化数据存在尚未完成迁移的旧明文，必须原样保留防止丢失。
+                    secretTracker.lock.lock()
+                    let fallbackPlaintext = secretTracker.unmigratedPlaintextByAccount[account]
+                        ?? existingStoredPlaintext[account]
+                    secretTracker.lock.unlock()
+                    persisted[index].apiKey = fallbackPlaintext ?? ""
+                }
             }
-            persisted[index].apiKey = ""
         }
         if let data = try? JSONEncoder().encode(persisted) {
-            UserDefaults.standard.set(data, forKey: configsKey)
+            defaults.set(data, forKey: configsKey)
         }
     }
 

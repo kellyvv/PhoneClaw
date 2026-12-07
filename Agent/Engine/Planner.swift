@@ -282,10 +282,14 @@ extension AgentEngine {
         log("[Agent] \(plannerRevision) matchedSkills=\(matchedSkills.joined(separator: ","))")
         let recentContextSummary = recentPlannerContextSummary()
         let planningSessionID = sessionStore.currentSessionID
+        var loadedDisplayNames: [String: String] = [:]
 
         func continueIfCurrentPlanningSession() -> Bool {
             guard !Task.isCancelled else {
                 log("[Agent] planner abandoned after task cancellation")
+                if sessionStore.currentSessionID == planningSessionID {
+                    markSkillsDone(Array(loadedDisplayNames.values))
+                }
                 abandonTurnIfOwner(turnContext, reason: "planner_task_cancelled")
                 return false
             }
@@ -429,7 +433,6 @@ extension AgentEngine {
         }
 
         var loadedInstructions: [String: String] = [:]
-        var loadedDisplayNames: [String: String] = [:]
         var skillCardIndices: [String: Int] = [:]
         var completedSteps: [ExecutedPlanStep] = []
         var toolResultsForAnswer: [(toolName: String, result: String)] = []
@@ -505,8 +508,7 @@ extension AgentEngine {
 
             if let clarification = validatedPlan.needsClarification,
                !clarification.isEmpty {
-                messages.append(ChatMessage(role: .assistant, content: clarification))
-                finishTurn(context: turnContext)
+                finishPlanning(with: clarification)
                 return true
             }
 
@@ -704,17 +706,14 @@ extension AgentEngine {
                     arguments = payload
                 }
 
-                let preparedInvocation = ToolSideEffectGate.prepareInvocation(
-                    canonicalToolName: canonicalToolName(
-                        step.tool,
-                        arguments: arguments,
-                        preferredSkillId: step.skill
-                    ),
-                    arguments: arguments,
-                    skillDefinition: skillRegistry.getDefinition(step.skill),
+                let preparedInvocation = prepareValidatedToolInvocation(
+                    skillId: step.skill,
                     displayName: displayName,
+                    toolName: step.tool,
+                    arguments: arguments,
                     userQuestion: userQuestion
                 )
+                let canonicalStepToolName = preparedInvocation.canonicalToolName
                 let executionArguments = preparedInvocation.normalizedArguments
                 if let gateReply = preparedInvocation.gateBlockReply {
                     guard updatePlannerMessageStateIfCurrent(
@@ -730,23 +729,28 @@ extension AgentEngine {
                 guard updatePlannerMessageStateIfCurrent(
                     at: cardIndex,
                     role: .system,
-                    content: "executing:\(step.tool)",
+                    content: "executing:\(canonicalStepToolName)",
                     skillName: displayName
                 ) else { return true }
                 await publishSkillActivityEvent(
                     skillID: step.skill,
                     skillName: displayName,
-                    toolName: step.tool,
+                    toolName: canonicalStepToolName,
                     phase: .executing
                 )
                 guard continueIfCurrentPlanningSession() else { return true }
 
                 do {
                     guard let executed = try await executeTracedToolCall(
-                        toolName: step.tool,
+                        toolName: canonicalStepToolName,
                         arguments: executionArguments,
                         shouldContinue: { continueIfCurrentPlanningSession() }
-                    ) else { return true }
+                    ) else {
+                        if sessionStore.currentSessionID == planningSessionID {
+                            markSkillsDone(Array(loadedDisplayNames.values))
+                        }
+                        return true
+                    }
                     let canonicalResult = executed.result
 
                     guard updatePlannerMessageStateIfCurrent(
@@ -757,24 +761,31 @@ extension AgentEngine {
                     ) else { return true }
                     let toolResultDetail = finalizeExecutedToolResultDetail(
                         executed.detail,
-                        toolName: step.tool,
+                        toolName: canonicalStepToolName,
                         arguments: executionArguments
                     )
-                    messages.append(ChatMessage(role: .skillResult, content: toolResultDetail, skillName: step.tool, skillResultKind: .toolExecution))
+                    messages.append(ChatMessage(role: .skillResult, content: toolResultDetail, skillName: canonicalStepToolName, skillResultKind: .toolExecution))
 
                     if !canonicalResult.success {
                         finishPlanning(with: canonicalResult.summary)
                         return true
                     }
 
+                    let canonicalExecutedStep = ExecutionPlanStep(
+                        id: step.id,
+                        skill: step.skill,
+                        tool: canonicalStepToolName,
+                        intent: step.intent,
+                        dependsOn: step.dependsOn
+                    )
                     completedSteps.append(
                         ExecutedPlanStep(
-                            step: step,
+                            step: canonicalExecutedStep,
                             toolResult: toolResultDetail,
                             toolResultSummary: canonicalResult.summary
                         )
                     )
-                    toolResultsForAnswer.append((toolName: step.tool, result: canonicalResult.summary))
+                    toolResultsForAnswer.append((toolName: canonicalStepToolName, result: canonicalResult.summary))
                 } catch {
                     guard updatePlannerMessageStateIfCurrent(
                         at: cardIndex,
@@ -834,6 +845,7 @@ extension AgentEngine {
         if !parseAllToolCalls(nextText).isEmpty {
             log("[Agent] planner follow-up detected extra tool call")
             guard updatePlannerMessageContentIfCurrent(at: followUpIndex, content: "") else { return true }
+            markSkillsDone(Array(loadedDisplayNames.values))
             await executeToolChain(
                 prompt: followUpPrompt,
                 fullText: nextText,

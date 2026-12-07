@@ -389,6 +389,27 @@ extension AgentEngine {
                         self.finishTurn(context: turnContext, userCancelled: true)
                         return
                     }
+                    if self.isMemoryPressureAbortError(error) {
+                        log("[Agent] multimodal aborted on memory pressure: \(error.localizedDescription)")
+                        let preserved = self.settleMemoryAbortedMessage(
+                            at: msgIndex,
+                            streamedBuffer: multimodalBuffer,
+                            fallbackErrorDescription: error.localizedDescription
+                        )
+                        if !preserved.isEmpty {
+                            self.recordRecentImageFollowUpContext(
+                                attachments: promptAttachments,
+                                assistantSummary: preserved
+                            )
+                        }
+                        self.recordCompletedObservation(
+                            plan: multimodalPlan,
+                            tokenCapHit: self.classifyTokenCapHit(error),
+                            memoryFloorHit: true
+                        )
+                        self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                        return
+                    }
                     log("[Agent] multimodal failed: \(error.localizedDescription)")
                     if self.messages.indices.contains(msgIndex) {
                         self.messages[msgIndex].update(role: .system, content: "❌ \(error.localizedDescription)")
@@ -783,6 +804,21 @@ extension AgentEngine {
                         self.finishTurn(context: turnContext, userCancelled: true)
                         return
                     }
+                    if self.isMemoryPressureAbortError(error) {
+                        log("[Agent] generation aborted on memory pressure: \(error.localizedDescription)")
+                        _ = self.settleMemoryAbortedMessage(
+                            at: msgIndex,
+                            streamedBuffer: detectedToolCall ? "" : buffer,
+                            fallbackErrorDescription: error.localizedDescription
+                        )
+                        self.recordCompletedObservation(
+                            plan: textPromptPlan,
+                            tokenCapHit: self.classifyTokenCapHit(error),
+                            memoryFloorHit: true
+                        )
+                        self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                        return
+                    }
                     if self.messages.indices.contains(msgIndex) {
                         self.messages[msgIndex].update(role: .system, content: "❌ \(error.localizedDescription)")
                     }
@@ -919,6 +955,19 @@ extension AgentEngine {
                         continuation.resume(returning: nil)
                         return
                     }
+                    if self.isMemoryPressureAbortError(error) {
+                        log("[Agent] LLM aborted on memory pressure: \(error.localizedDescription)")
+                        if self.messages.indices.contains(msgIndex) {
+                            _ = self.settleMemoryAbortedMessage(
+                                at: msgIndex,
+                                streamedBuffer: toolCallDetected ? "" : buffer,
+                                fallbackErrorDescription: error.localizedDescription
+                            )
+                        }
+                        self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                        continuation.resume(returning: nil)
+                        return
+                    }
                     if self.messages.indices.contains(msgIndex) {
                         self.messages[msgIndex].update(role: .system, content: "❌ \(error.localizedDescription)")
                     }
@@ -1051,6 +1100,7 @@ extension AgentEngine {
     func finishTurn(
         context: GenerationTurnContext? = nil,
         error: String? = nil,
+        abortedReason: String? = nil,
         userCancelled: Bool = false
     ) {
         if let context, !isCurrentTurnTransactionOwner(context) {
@@ -1069,6 +1119,14 @@ extension AgentEngine {
                 } else {
                     coordinator.completeGeneration()
                 }
+            } else if let abortedReason {
+                if txn.state == .created {
+                    txn.begin()
+                }
+                let reason: GenerationTransaction.TerminationReason =
+                    (abortedReason == "memory_pressure") ? .memoryPressure : .error(abortedReason)
+                txn.markTerminated(reason: reason)
+                coordinator.completeGeneration()
             } else if let error {
                 txn.markTerminated(reason: .error(error))
                 coordinator.completeGeneration()
@@ -1211,6 +1269,76 @@ extension AgentEngine {
         return message.contains("cancelled")
             || message.contains("canceled")
             || message.contains("process canceled")
+    }
+
+    func isMemoryPressureAbortError(_ error: Error) -> Bool {
+        if classifyMemoryFloorHit(error) {
+            return true
+        }
+        let reflectedType = String(reflecting: type(of: error))
+        if reflectedType.contains("LiteRTMemoryGuardError") {
+            return true
+        }
+        let localizedText = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription).lowercased()
+        let rawText = String(describing: error).lowercased()
+        let combined = localizedText + " " + rawText
+        let markers = [
+            "litertmemoryguarderror",
+            "memory_pressure",
+            "memory pressure",
+            "memory floor",
+            "memory guard",
+            "low memory",
+            "insufficient memory",
+            "out of memory",
+            "内存不足",
+            "内存吃紧",
+            "内存过低",
+            "可用内存不足",
+            "内存保护",
+            "メモリ不足"
+        ]
+        return markers.contains { combined.contains($0) }
+    }
+
+    @discardableResult
+    func settleMemoryAbortedMessage(
+        at index: Int,
+        streamedBuffer: String,
+        fallbackErrorDescription: String
+    ) -> String {
+        guard messages.indices.contains(index) else { return "" }
+        flushPendingStreamingMessageContentUpdates()
+        guard messages.indices.contains(index) else { return "" }
+
+        let cleanedBuffer = cleanOutput(streamedBuffer)
+            .replacingOccurrences(of: "▍", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingContent = messages[index].content
+            .replacingOccurrences(of: "▍", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let preserved: String
+        if !cleanedBuffer.isEmpty, cleanedBuffer.count >= existingContent.count {
+            preserved = cleanedBuffer
+        } else {
+            preserved = existingContent
+        }
+
+        if !preserved.isEmpty {
+            messages[index].update(
+                role: .assistant,
+                content: preserved,
+                skillName: messages[index].skillName
+            )
+            return preserved
+        }
+
+        messages[index].update(
+            role: .system,
+            content: "❌ \(fallbackErrorDescription)"
+        )
+        return ""
     }
 
     func settleCancelledMessage(at index: Int) {

@@ -71,6 +71,7 @@ final class RuntimeSessionTransitionTests: XCTestCase {
             (.idle, .loading(modelID: m, phase: .loadingWeights)),
             (.loading(modelID: m, phase: .loadingWeights), .ready(modelID: m, backend: "cpu")),
             (.loading(modelID: m, phase: .loadingWeights), .failed(.init(message: "x", category: .other))),
+            (.loading(modelID: m, phase: .loadingWeights), .unloading(modelID: m)),
             (.ready(modelID: m, backend: "cpu"), .generating(modelID: m, txnID: UUID())),
             (.ready(modelID: m, backend: "cpu"), .switching(
                 from: BackendSwitch(modelID: m, backend: "cpu"),
@@ -87,6 +88,10 @@ final class RuntimeSessionTransitionTests: XCTestCase {
                 from: BackendSwitch(modelID: m, backend: "cpu"),
                 to: BackendSwitch(modelID: m, backend: "gpu")
             ), .failed(.init(message: "engine", category: .engineCreationFailed))),
+            (.switching(
+                from: BackendSwitch(modelID: m, backend: "cpu"),
+                to: BackendSwitch(modelID: m, backend: "gpu")
+            ), .unloading(modelID: m)),
             (.unloading(modelID: m), .idle),
             (.failed(.init(message: "x", category: .other)), .idle),
             (.failed(.init(message: "x", category: .other)), .loading(modelID: m, phase: .loadingWeights)),
@@ -325,5 +330,140 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         XCTAssertEqual(healthyBackend.loadedModels, ["Gemma 4 E4B"])
         XCTAssertEqual(healthyBackend.multimodalCallCount, 1)
         XCTAssertEqual(healthyBackend.liveEnterCount, 1)
+    }
+
+    // MARK: - 对抗回归：后台语音注册表、并发双取消与加载态卸载（P0-1 & P0-4）
+
+    func testBackgroundVoiceActivityRegistryReleasesCleanlyAcrossConcurrentSessions() async {
+        let registry = BackgroundVoiceActivityRegistry()
+        XCTAssertFalse(registry.hasActiveVoiceSession)
+        XCTAssertEqual(registry.activeSessionCount, 0)
+
+        let ids = (0..<16).map { _ in UUID() }
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids {
+                group.addTask {
+                    registry.acquireSession(id: id)
+                }
+            }
+        }
+        XCTAssertTrue(registry.hasActiveVoiceSession)
+        XCTAssertEqual(registry.activeSessionCount, 16)
+
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids {
+                group.addTask {
+                    registry.releaseSession(id: id)
+                }
+            }
+        }
+        XCTAssertFalse(registry.hasActiveVoiceSession)
+        XCTAssertEqual(registry.activeSessionCount, 0)
+        let liveID = UUID()
+        let liveLandID = UUID()
+        registry.acquireSession(id: liveLandID, grantsBackgroundGPUExemption: false)
+        XCTAssertTrue(registry.hasActiveVoiceSession)
+        XCTAssertFalse(
+            registry.hasActiveBackgroundGPUVoiceSession,
+            "灵动岛纯采集模式不得授予无条件后台 Metal GPU 豁免"
+        )
+        registry.acquireSession(id: liveID, grantsBackgroundGPUExemption: true)
+        XCTAssertTrue(registry.hasActiveBackgroundGPUVoiceSession)
+        registry.releaseSession(id: liveID)
+        XCTAssertFalse(registry.hasActiveBackgroundGPUVoiceSession)
+        XCTAssertTrue(registry.hasActiveVoiceSession)
+        registry.releaseSession(id: liveLandID)
+        XCTAssertFalse(registry.hasActiveVoiceSession)
+    }
+
+    @MainActor
+    func testLateConcurrentCancelNeverClobbersSubsequentTransactionOrResetsNewKV() async {
+        let backend = MockControllableGenerationBackend()
+        backend.isGenerating = true
+        let coordinator = GenerationRecoveryCoordinator(backend: backend, terminationTimeout: 2.0)
+        coordinator.setReady(modelID: "gemma-4-e2b", backend: "gpu")
+
+        let firstTxn = coordinator.beginGeneration(modelID: "gemma-4-e2b")
+        firstTxn.begin()
+        firstTxn.beginStreamAttempt()
+
+        // 启动第一个取消协程，它将在 waitForTerminationResult 处挂起
+        let firstCancelTask = Task { @MainActor in
+            await coordinator.cancelCurrentGeneration()
+        }
+
+        // 让第一个取消进入等待后，模拟新事务已接管，随后旧事务才延迟结束
+        await Task.yield()
+        let secondTxn = coordinator.beginGeneration(modelID: "gemma-4-e2b")
+        secondTxn.begin()
+        let resetsBeforeLateWake = backend.resetKVCallCount
+
+        firstTxn.markTerminated(reason: .userCancelled)
+        _ = await firstCancelTask.value
+
+        // 断言：迟到的旧取消绝不能将第二个活跃事务改回 .ready，也不能重置新事务的 KV 缓存
+        XCTAssertEqual(coordinator.currentTransaction?.id, secondTxn.id)
+        XCTAssertEqual(coordinator.sessionState, .generating(modelID: "gemma-4-e2b", txnID: secondTxn.id))
+        XCTAssertEqual(backend.resetKVCallCount, resetsBeforeLateWake)
+    }
+
+    @MainActor
+    func testUnloadFromLoadingAndSwitchingStatesValidatesTransitionsAndReachesIdle() async {
+        let backend = MockControllableGenerationBackend()
+        let coordinator = GenerationRecoveryCoordinator(backend: backend, terminationTimeout: 1.0)
+        coordinator.onStateWillTransition = { from, to in
+            XCTAssertNil(
+                RuntimeSessionTransition.validate(from: from, to: to),
+                "状态机转移必须通过 RuntimeSessionTransition.validate 合法表校验: \(from) -> \(to)"
+            )
+        }
+
+        coordinator.transitionSessionState(to: .loading(modelID: "gemma-4-e4b", phase: .loadingWeights), lastKnownBackend: "gpu")
+
+        let result = await coordinator.unload()
+        XCTAssertEqual(result, .unloaded)
+        XCTAssertEqual(backend.cancelCallCount, 1)
+        XCTAssertEqual(backend.unloadAsyncCallCount, 1)
+        XCTAssertEqual(coordinator.sessionState, .idle)
+
+        coordinator.transitionSessionState(to: .loading(modelID: "gemma-4-e2b", phase: .loadingWeights), lastKnownBackend: "cpu")
+        coordinator.setReady(modelID: "gemma-4-e2b", backend: "cpu")
+        coordinator.transitionSessionState(
+            to: .switching(
+                from: BackendSwitch(modelID: "gemma-4-e2b", backend: "cpu"),
+                to: BackendSwitch(modelID: "gemma-4-e2b", backend: "gpu")
+            ),
+            lastKnownBackend: "cpu"
+        )
+        let switchUnloadResult = await coordinator.unload()
+        XCTAssertEqual(switchUnloadResult, .unloaded)
+        XCTAssertEqual(backend.cancelCallCount, 2)
+        XCTAssertEqual(backend.unloadAsyncCallCount, 2)
+        XCTAssertEqual(coordinator.sessionState, .idle)
+    }
+}
+
+@MainActor
+private final class MockControllableGenerationBackend: GenerationBackendControlling {
+    var isGenerating: Bool = false
+    var cancelCallCount: Int = 0
+    var resetKVCallCount: Int = 0
+    var abandonCallCount: Int = 0
+    var unloadAsyncCallCount: Int = 0
+
+    func cancel() {
+        cancelCallCount += 1
+    }
+
+    func resetKVSession() async {
+        resetKVCallCount += 1
+    }
+
+    func abandonActiveRuntime(reason: String) async {
+        abandonCallCount += 1
+    }
+
+    func unloadAsync() async {
+        unloadAsyncCallCount += 1
     }
 }

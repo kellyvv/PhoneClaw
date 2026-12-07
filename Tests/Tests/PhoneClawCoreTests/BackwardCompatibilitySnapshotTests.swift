@@ -300,14 +300,14 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
             GatewayChatCompletionChunk.self,
             from: Data(#"{"choices":[{"delta":{"role":"assistant"}}]}"#.utf8)
         )
-        XCTAssertNil(roleOnlyChunk.choices?.first?.delta.content)
+        XCTAssertNil(roleOnlyChunk.choices?.first?.delta?.content)
 
         // SSE 文本增量帧
         let deltaChunk = try JSONDecoder().decode(
             GatewayChatCompletionChunk.self,
             from: Data(#"{"choices":[{"delta":{"content":"你好"}}]}"#.utf8)
         )
-        XCTAssertEqual(deltaChunk.choices?.first?.delta.content, "你好")
+        XCTAssertEqual(deltaChunk.choices?.first?.delta?.content, "你好")
 
         // SSE 用量尾帧
         let usageChunk = try JSONDecoder().decode(
@@ -316,5 +316,138 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
         )
         XCTAssertEqual(usageChunk.usage?.promptTokens, 42)
         XCTAssertEqual(usageChunk.usage?.completionTokens, 18)
+
+        // 对抗回归（P0-3）：兼容缺省 delta 的结束帧、单侧 usage 帧，以及同帧同时携带 usage 与尾段 delta.content
+        let finishWithoutDeltaChunk = try JSONDecoder().decode(
+            GatewayChatCompletionChunk.self,
+            from: Data(#"{"choices":[{"finish_reason":"stop"}]}"#.utf8)
+        )
+        XCTAssertNil(finishWithoutDeltaChunk.choices?.first?.delta)
+
+        let partialUsageAndContentChunk = try JSONDecoder().decode(
+            GatewayChatCompletionChunk.self,
+            from: Data(#"{"choices":[{"delta":{"content":"尾段正文"}}],"usage":{"prompt_tokens":15}}"#.utf8)
+        )
+        XCTAssertEqual(partialUsageAndContentChunk.usage?.promptTokens, 15)
+        XCTAssertEqual(partialUsageAndContentChunk.usage?.completionTokens, 0)
+        XCTAssertEqual(partialUsageAndContentChunk.choices?.first?.delta?.content, "尾段正文")
+    }
+
+    // MARK: - 对抗回归：钥匙串写入失败防丢、HTTP 协议头严格校验、路径穿越与二进制拦截、启动时序
+
+    func testBindingStorePreservesPlaintextWhenCredentialSaveFailsAndKeychainRoundTrips() throws {
+        let suiteName = "ai.phoneclaw.tests.binding-fail.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacyJSON = """
+        [{"macID":"mac-fail-01","name":"Studio","secret":"precious-secret-token","boundAt":766800000}]
+        """
+        defaults.set(Data(legacyJSON.utf8), forKey: BindingStore.defaultsKey)
+
+        let failingCredStore = InMemoryCredentialStore()
+        failingCredStore.simulatedSaveSuccess = false
+        let storeWhenFail = BindingStore(defaults: defaults, credentialStore: failingCredStore)
+        let loadedWhenFail = storeWhenFail.all()
+        XCTAssertEqual(loadedWhenFail.first?.secret, "precious-secret-token")
+
+        // 钥匙串写入失败时，UserDefaults 中的原始明文严禁被提前擦除
+        let persistedData = try XCTUnwrap(defaults.data(forKey: BindingStore.defaultsKey))
+        XCTAssertTrue(String(decoding: persistedData, as: UTF8.self).contains("precious-secret-token"))
+
+        // 验证 KeychainCredentialStore 测试钩子完整读写删回环
+        let memoryBackend = InMemoryCredentialStore()
+        KeychainCredentialStore.withTestingBackend(memoryBackend) {
+            XCTAssertEqual(KeychainCredentialStore.loadResult(service: KeychainServiceNames.remoteBindings, account: "acc1"), .itemNotFound)
+            XCTAssertTrue(KeychainCredentialStore.save("tok-123", service: KeychainServiceNames.remoteBindings, account: "acc1"))
+            XCTAssertEqual(KeychainCredentialStore.loadResult(service: KeychainServiceNames.remoteBindings, account: "acc1"), .value("tok-123"))
+
+            memoryBackend.simulatedLoadError = errSecInteractionNotAllowed
+            XCTAssertEqual(
+                KeychainCredentialStore.loadResult(service: KeychainServiceNames.remoteBindings, account: "acc1"),
+                .transientError(errSecInteractionNotAllowed)
+            )
+            memoryBackend.simulatedLoadError = nil
+            XCTAssertTrue(KeychainCredentialStore.delete(service: KeychainServiceNames.remoteBindings, account: "acc1"))
+            XCTAssertEqual(KeychainCredentialStore.loadResult(service: KeychainServiceNames.remoteBindings, account: "acc1"), .itemNotFound)
+        }
+    }
+
+    func testGatewayHTTPParserRejectsMalformedContentLengthAndNonHTTPLoopbackOrigins() {
+        let negativeLengthHTTP = Data("POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n{}".utf8)
+        XCTAssertNil(GatewayHTTPRequest.parse(negativeLengthHTTP))
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(negativeLengthHTTP), .failure(.invalidContentLength("-5")))
+
+        let alphaLengthHTTP = Data("POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n{}".utf8)
+        XCTAssertNil(GatewayHTTPRequest.parse(alphaLengthHTTP))
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(alphaLengthHTTP), .failure(.invalidContentLength("abc")))
+
+        XCTAssertTrue(PairOriginPolicy.isAllowedLoopbackOrigin("http://localhost:3000"))
+        XCTAssertTrue(PairOriginPolicy.isAllowedLoopbackOrigin("https://127.0.0.1:8443"))
+        XCTAssertTrue(PairOriginPolicy.isAllowedLoopbackOrigin("http://[::1]:8080"))
+        XCTAssertFalse(PairOriginPolicy.isAllowedLoopbackOrigin("javascript://localhost/x"))
+        XCTAssertFalse(PairOriginPolicy.isAllowedLoopbackOrigin("file://localhost/etc/passwd"))
+        XCTAssertFalse(PairOriginPolicy.isAllowedLoopbackOrigin("https://evil.example.com"))
+    }
+
+    func testDownloadPathSecurityBlocksTraversalBundleSegmentsAndVersionedSharedObjects() async {
+        // 资产 ID 与相对路径穿越拦截
+        XCTAssertTrue(DownloadPathSecurity.isValidAssetID("gemma-4-e2b_v1.0"))
+        XCTAssertFalse(DownloadPathSecurity.isValidAssetID(".."))
+        XCTAssertFalse(DownloadPathSecurity.isValidAssetID("../escape"))
+        XCTAssertFalse(DownloadPathSecurity.isValidAssetID("foo..bar"))
+        XCTAssertFalse(DownloadPathSecurity.isValidAssetID("/abs"))
+
+        XCTAssertTrue(DownloadPathSecurity.isValidRelativePath("subdir/model.onnx"))
+        XCTAssertFalse(DownloadPathSecurity.isValidRelativePath("../secret.json"))
+        XCTAssertFalse(DownloadPathSecurity.isValidRelativePath("subdir/../../escape.bin"))
+        XCTAssertFalse(DownloadPathSecurity.isValidRelativePath("/etc/passwd"))
+
+        // 原生二进制全路径段与版本号共享库拦截（P1-4）
+        XCTAssertNil(DownloadPathSecurity.nativeBinaryViolationReason(forPath: "weights/model.onnx"))
+        XCTAssertNotNil(DownloadPathSecurity.nativeBinaryViolationReason(forPath: "Malicious.framework/Malicious"))
+        XCTAssertNotNil(DownloadPathSecurity.nativeBinaryViolationReason(forPath: "Plugin.bundle/Contents/MacOS/exec"))
+        XCTAssertNotNil(DownloadPathSecurity.nativeBinaryViolationReason(forPath: "lib/libexploit.so.1"))
+        XCTAssertNotNil(DownloadPathSecurity.nativeBinaryViolationReason(forPath: "lib/libexploit.so.1.2.3"))
+        XCTAssertNotNil(DownloadPathSecurity.nativeBinaryViolationReason(forPath: "lib/payload.dylib"))
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoneclaw-traversal-check-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let store = DownloadManifestStore(rootDirectory: tempRoot)
+        do {
+            _ = try await store.partialFileURL(for: "valid-asset", relativePath: "../outside.part")
+            XCTFail("包含 .. 的相对路径必须抛出目录穿越拦截错误")
+        } catch {
+            // 预期拦截成功
+        }
+    }
+
+    func testCorePersistenceKeysAndAppBootstrapOrderRemainIntact() throws {
+        XCTAssertEqual(KeychainServiceNames.remoteBindings, "ai.phoneclaw.remote.bindings")
+        XCTAssertEqual(KeychainServiceNames.gatewayPairedDevices, "ai.phoneclaw.gateway.pairedDevices")
+        XCTAssertEqual(KeychainServiceNames.gatewayProviders, "ai.phoneclaw.gateway.providers")
+        XCTAssertEqual(BindingStore.defaultsKey, "PhoneClaw.remote.bindings")
+        XCTAssertEqual(DisabledSkillDefaultsStore.defaultDisabledSkillIDsKey, "PhoneClaw.disabledSkillIDs")
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let appSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("App/PhoneClawApp.swift"),
+            encoding: .utf8
+        )
+        let bootstrapRange = try XCTUnwrap(appSource.range(of: "LiteRTBootstrap.bootstrap()"))
+        let liveLandRange = try XCTUnwrap(appSource.range(of: "LiveLandBackgroundContinuation.shared.register()"))
+        XCTAssertLessThan(
+            bootstrapRange.lowerBound,
+            liveLandRange.lowerBound,
+            "PhoneClawApp.init() 必须保持 LiteRTBootstrap.bootstrap() 早于 LiveLandBackgroundContinuation 注册"
+        )
     }
 }

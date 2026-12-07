@@ -128,6 +128,10 @@ public enum RuntimeSessionTransition {
         case (.loading, .failed):
             return nil
 
+        // loading → unloading (加载期间主动卸载或切后台中断回收)
+        case (.loading, .unloading):
+            return nil
+
         // ready → generating (开始生成)
         case (.ready, .generating):
             return nil
@@ -154,6 +158,10 @@ public enum RuntimeSessionTransition {
 
         // switching → failed (切换过程中失败)
         case (.switching, .failed):
+            return nil
+
+        // switching → unloading (切换期间主动卸载或后台中断回收)
+        case (.switching, .unloading):
             return nil
 
         // unloading → idle (卸载完成)

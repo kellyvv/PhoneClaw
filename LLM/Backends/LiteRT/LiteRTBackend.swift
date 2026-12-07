@@ -599,6 +599,8 @@ final class LiteRTBackend: InferenceService {
             engine?.cancelConversation()
         } else if kvSessionActive {
             engine?.cancelSessionGeneration()
+        } else {
+            engine?.cancelConversation()
         }
     }
 
@@ -651,6 +653,7 @@ final class LiteRTBackend: InferenceService {
                 var firstTokenTime: Double?
                 var modelOutput = ""
                 var streamError: Error?
+                var memoryAbortError: LiteRTMemoryGuardError?
 
                 do {
                     if self.pendingTextSessionRestore {
@@ -694,9 +697,10 @@ final class LiteRTBackend: InferenceService {
                         if tokenCount % 32 == 0 {
                             let currentHeadroom = MemoryStats.headroomMB
                             if currentHeadroom < headroomFloor {
-                                PCLog.debug("[MEM] ⚠️ LiteRT text headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(tokenCount), stopping")
+                                PCLog.debug("[MEM] ⚠️ LiteRT text headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(tokenCount), draining stream after cancel")
+                                memoryAbortError = .headroomExhausted(availableMB: currentHeadroom, floorMB: headroomFloor)
                                 self.cancel()
-                                break
+                                continue
                             }
                         }
                     }
@@ -705,27 +709,33 @@ final class LiteRTBackend: InferenceService {
                     streamError = error
                 }
 
+                if let memoryAbortError, streamError == nil || streamError is CancellationError {
+                    streamError = memoryAbortError
+                }
+
                 // 先翻转 isGenerating=false, 再 finish() 通知消费方.
                 // AgentEngine 的 onComplete 在 finish 后同步 set isProcessing=false,
                 // 如果 isGenerating 还是 true, 会出现 (!isProcessing, isGenerating) 的
                 // 不一致中间态, UI 上的 "发送/停止" 按钮就会多滞留 ~百毫秒的 red state.
                 let finalOutput = modelOutput
+                let finalFirstTokenTime = firstTokenTime
+                let finalTokenCount = tokenCount
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.lastModelOutput = finalOutput
                     self.lastKVPrefillTokens = engine.lastSessionBenchmarkSnapshot?.prefillTokenCounts.last ?? 0
                     self.isGenerating = false
-                    if let ttft = firstTokenTime {
+                    if let ttft = finalFirstTokenTime {
                         self.stats.ttftMs = ttft
                     }
-                    self.stats.totalChunks = tokenCount
+                    self.stats.totalChunks = finalTokenCount
                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                    if elapsed > 0, tokenCount > 0 {
-                        self.stats.chunksPerSec = Double(tokenCount) / elapsed
+                    if elapsed > 0, finalTokenCount > 0 {
+                        self.stats.chunksPerSec = Double(finalTokenCount) / elapsed
                     }
                     PCLog.perf(
                         ttftMs: Int(self.stats.ttftMs),
-                        chunks: tokenCount,
+                        chunks: finalTokenCount,
                         chunksPerSec: self.stats.chunksPerSec,
                         headroomMB: MemoryStats.headroomMB
                     )
@@ -828,6 +838,7 @@ final class LiteRTBackend: InferenceService {
                 }
 
                 var mmError: Error?
+                var memoryAbortError: LiteRTMemoryGuardError?
 
                 do {
                     // CIImage → JPEG Data
@@ -853,9 +864,6 @@ final class LiteRTBackend: InferenceService {
                     #if DEBUG
                     for (i, audio) in audios.enumerated() {
                         let isRaw = audio.rawFileData != nil
-                        let durationSec = audio.rawFileData != nil
-                            ? Double(audiosData[i].count) / (16000 * 2 + 44) * (Double(audiosData[i].count - 44) / (16000 * 2))
-                            : Double(audio.samples.count) / max(audio.sampleRate, 1)
                         PCLog.debug("[LiteRT] audio[\(i)] source=\(isRaw ? "rawFile" : "pcmEncode") wavBytes=\(audiosData[i].count) dur=\(String(format: "%.2f", audio.sampleRate > 0 ? Double(max(audio.samples.count, audiosData[i].count / 2)) / audio.sampleRate : 0))s")
                     }
                     PCLog.debug("[LiteRT] images=\(imagesData.count) audios=\(audios.count) promptChars=\(fullPrompt.count) prompt=\"\(fullPrompt.prefix(120))\"")
@@ -886,17 +894,17 @@ final class LiteRTBackend: InferenceService {
                             maxTokens: self.maxOutputTokens
                         )
                         for try await chunk in stream {
-                            if self.cancelled { break }
+                            if self.cancelled { continue }
                             chunkCount += 1
                             continuation.yield(chunk)
 
                             if chunkCount % 32 == 0 {
                                 let currentHeadroom = MemoryStats.headroomMB
                                 if currentHeadroom < headroomFloor {
-                                    PCLog.debug("[MEM] ⚠️ LiteRT multimodal headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(chunkCount), stopping")
-                                    self.cancelled = true
-                                    engine.cancelConversation()
-                                    break
+                                    PCLog.debug("[MEM] ⚠️ LiteRT multimodal headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(chunkCount), draining stream after cancel")
+                                    memoryAbortError = .headroomExhausted(availableMB: currentHeadroom, floorMB: headroomFloor)
+                                    self.cancel()
+                                    continue
                                 }
                             }
                         }
@@ -904,6 +912,10 @@ final class LiteRTBackend: InferenceService {
                     mmError = nil
                 } catch {
                     mmError = error
+                }
+
+                if let memoryAbortError, mmError == nil || mmError is CancellationError {
+                    mmError = memoryAbortError
                 }
 
                 // 翻转 isGenerating BEFORE finish() — 跟 text 路径对齐, 避免 onComplete 误判为仍在生成.
@@ -958,6 +970,7 @@ final class LiteRTBackend: InferenceService {
                 var tokenCount = 0
                 var firstTokenTime: Double?
                 var liveError: Error?
+                var memoryAbortError: LiteRTMemoryGuardError?
 
                 do {
                     var imagesData: [Data] = []
@@ -977,7 +990,7 @@ final class LiteRTBackend: InferenceService {
 
                     let headroomFloor = self.currentHeadroomFloorMB
                     for try await token in stream {
-                        if self.cancelled { break }
+                        if self.cancelled { continue }
                         tokenCount += 1
                         if firstTokenTime == nil {
                             firstTokenTime = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
@@ -987,9 +1000,10 @@ final class LiteRTBackend: InferenceService {
                         if tokenCount % 32 == 0 {
                             let currentHeadroom = MemoryStats.headroomMB
                             if currentHeadroom < headroomFloor {
-                                PCLog.debug("[MEM] ⚠️ LiteRT live headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(tokenCount), stopping")
+                                PCLog.debug("[MEM] ⚠️ LiteRT live headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(tokenCount), draining stream after cancel")
+                                memoryAbortError = .headroomExhausted(availableMB: currentHeadroom, floorMB: headroomFloor)
                                 self.cancel()
-                                break
+                                continue
                             }
                         }
                     }
@@ -997,21 +1011,27 @@ final class LiteRTBackend: InferenceService {
                     liveError = error
                 }
 
+                if let memoryAbortError, liveError == nil || liveError is CancellationError {
+                    liveError = memoryAbortError
+                }
+
                 // 翻转 isGenerating BEFORE finish() — 跟 text 路径对齐, 避免 red button lag.
+                let finalLiveFirstTokenTime = firstTokenTime
+                let finalLiveTokenCount = tokenCount
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isGenerating = false
-                    if let ttft = firstTokenTime {
+                    if let ttft = finalLiveFirstTokenTime {
                         self.stats.ttftMs = ttft
                     }
-                    self.stats.totalChunks = tokenCount
+                    self.stats.totalChunks = finalLiveTokenCount
                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                    if elapsed > 0, tokenCount > 0 {
-                        self.stats.chunksPerSec = Double(tokenCount) / elapsed
+                    if elapsed > 0, finalLiveTokenCount > 0 {
+                        self.stats.chunksPerSec = Double(finalLiveTokenCount) / elapsed
                     }
                     PCLog.perf(
                         ttftMs: Int(self.stats.ttftMs),
-                        chunks: tokenCount,
+                        chunks: finalLiveTokenCount,
                         chunksPerSec: self.stats.chunksPerSec,
                         headroomMB: MemoryStats.headroomMB
                     )
@@ -1127,6 +1147,23 @@ final class LiteRTBackend: InferenceService {
             colorSpace: colorSpace,
             options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.8]
         )
+    }
+}
+
+// MARK: - LiteRT Memory Guard Error
+
+public enum LiteRTMemoryGuardError: LocalizedError, Equatable, Sendable {
+    case headroomExhausted(availableMB: Int, floorMB: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .headroomExhausted(let availableMB, let floorMB):
+            return tr(
+                "设备可用内存余量不足（剩余 \(availableMB) MB，安全底线 \(floorMB) MB），已安全中止生成。",
+                "Insufficient memory headroom (\(availableMB) MB available, floor \(floorMB) MB); generation aborted safely.",
+                "利用可能なメモリ余裕が不足しています（残り \(availableMB) MB、安全下限 \(floorMB) MB）。生成を安全に中断しました。"
+            )
+        }
     }
 }
 

@@ -303,15 +303,25 @@ public final class GenerationTransaction: @unchecked Sendable {
         if isTerminal { return .terminated }
         if Task.isCancelled { return isTerminal ? .terminated : .cancelled }
 
-        let timeout = max(seconds, 0)
-        guard timeout > 0 else { return isTerminal ? .terminated : .timedOut }
+        if seconds.isNaN || seconds <= 0 {
+            return isTerminal ? .terminated : .timedOut
+        }
 
         let myID = nextWaiterID.withLock { (id: inout UInt64) -> UInt64 in
             id += 1
             return id
         }
         let gate = TimedTerminationGate()
-        let timeoutNanoseconds = UInt64((timeout * 1_000_000_000).rounded(.up))
+
+        // 防止超大超时值或 .infinity 在浮点转 UInt64 时发生运行时溢出崩溃：
+        // 当超时为无穷大或换算后的纳秒数超过 UInt64.max / 2 安全上限时，不启动超时睡眠竞争。
+        let maxSafeNanoseconds = UInt64.max / 2
+        let timeoutNanoseconds: UInt64? = {
+            guard seconds.isFinite else { return nil }
+            let scaled = (seconds * 1_000_000_000).rounded(.up)
+            guard scaled > 0, scaled < Double(maxSafeNanoseconds) else { return nil }
+            return UInt64(scaled)
+        }()
 
         let result = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<WaitForTerminationResult, Never>) in
@@ -335,20 +345,22 @@ public final class GenerationTransaction: @unchecked Sendable {
                     return
                 }
 
-                let timerTask = Task.detached { [weak self] in
-                    do {
-                        try await Task.sleep(nanoseconds: timeoutNanoseconds)
-                    } catch {
-                        return
+                if let timeoutNanoseconds {
+                    let timerTask = Task.detached { [weak self] in
+                        do {
+                            try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        } catch {
+                            return
+                        }
+                        guard let self else {
+                            gate.resolve(.timedOut)
+                            return
+                        }
+                        _ = self.removeWaiter(id: myID)
+                        gate.resolve(self.isTerminal ? .terminated : .timedOut)
                     }
-                    guard let self else {
-                        gate.resolve(.timedOut)
-                        return
-                    }
-                    _ = self.removeWaiter(id: myID)
-                    gate.resolve(self.isTerminal ? .terminated : .timedOut)
+                    gate.attachTimer(timerTask)
                 }
-                gate.attachTimer(timerTask)
             }
         } onCancel: {
             _ = self.removeWaiter(id: myID)

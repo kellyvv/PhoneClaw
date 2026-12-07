@@ -270,10 +270,30 @@ enum ToolSideEffectGate {
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
-        return [
-            "全部", "都删", "都删除", "都移除", "两个都", "一起删", "一起删除",
-            "all", "both", "every", "delete all", "remove all"
-        ].contains { normalized.contains($0) }
+
+        let cjkAndJapaneseBulkMarkers = [
+            // 简体与繁体中文批量破坏意图词
+            "全部", "所有", "全都", "全删", "全刪",
+            "都删", "都刪", "都删除", "都刪除", "都移除",
+            "两个都", "兩個都", "一起删", "一起刪", "一起删除", "一起刪除",
+            "批量", "清空",
+            // 日语批量破坏意图词
+            "すべて", "全て", "全員", "全件", "一括", "両方", "まとめて"
+        ]
+        if cjkAndJapaneseBulkMarkers.contains(where: { normalized.contains($0) }) {
+            return true
+        }
+
+        // 英文严格词边界匹配，杜绝误伤 "Delete Sally"、"delete call reminder"、"bother"
+        let englishBulkPattern = #"\b(all|both|every|everyone|everything)\b"#
+        guard let regex = try? NSRegularExpression(
+            pattern: englishBulkPattern,
+            options: [.caseInsensitive]
+        ) else {
+            return false
+        }
+        let range = NSRange(normalized.startIndex..., in: normalized)
+        return regex.firstMatch(in: normalized, options: [], range: range) != nil
     }
 
     private static func destructiveTargetNeedsDisambiguation(_ arguments: [String: Any]) -> Bool {

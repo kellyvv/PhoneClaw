@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import PhoneClawCore
 
 struct AudioCaptureSnapshot: Sendable {
     let pcm: [Float]
@@ -31,11 +32,13 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
     var lastErrorMessage: String?
 
     // AVAudioRecorder 直接录到文件 —— 与文件导入走完全相同的解码路径
+    // 注意：前台按住说话录音绝不注册 BackgroundVoiceActivityRegistry，停录后安全恢复 .ambient。
     @ObservationIgnored private let audioSession = AVAudioSession.sharedInstance()
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var meterTimer: Timer?
     @ObservationIgnored private var recordingURL: URL?
     @ObservationIgnored private var decodedSnapshot: AudioCaptureSnapshot?
+    @ObservationIgnored private var savedCategoryBeforeCapture: AVAudioSession.Category?
 
     override init() {
         super.init()
@@ -100,6 +103,9 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
         recordingURL = url
 
         do {
+            let previousCategory = audioSession.category
+            savedCategoryBeforeCapture = (previousCategory == .playAndRecord) ? .ambient : previousCategory
+
             try audioSession.setCategory(
                 .playAndRecord,
                 mode: .default,
@@ -121,6 +127,12 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
             rec.prepareToRecord()
 
             guard rec.record() else {
+                rec.stop()
+                restoreAudioSessionAfterCapture(deactivateSession: true)
+                if let failedURL = recordingURL {
+                    try? FileManager.default.removeItem(at: failedURL)
+                    recordingURL = nil
+                }
                 lastErrorMessage = tr(
                     "AVAudioRecorder.record() 返回 false",
                     "AVAudioRecorder.record() returned false",
@@ -135,7 +147,7 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
             startMeterUpdates()
             return true
         } catch {
-            stopCapture(deactivateSession: false)
+            stopCapture(deactivateSession: true)
             lastErrorMessage = tr(
                 "启动录音失败：\(error.localizedDescription)",
                 "Failed to start recording: \(error.localizedDescription)",
@@ -152,9 +164,7 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
         recorder?.stop()
         recorder = nil
 
-        if deactivateSession {
-            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
-        }
+        restoreAudioSessionAfterCapture(deactivateSession: deactivateSession)
 
         isCapturing = false
         peakLevel = 0
@@ -259,6 +269,17 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
     }
 
     // MARK: - Private
+
+    private func restoreAudioSessionAfterCapture(deactivateSession: Bool) {
+        let restoreCategory = savedCategoryBeforeCapture ?? .ambient
+        savedCategoryBeforeCapture = nil
+        guard !BackgroundVoiceActivityRegistry.shared.hasActiveVoiceSession else { return }
+        let targetCategory: AVAudioSession.Category = (restoreCategory == .playAndRecord) ? .ambient : restoreCategory
+        try? audioSession.setCategory(targetCategory, mode: .default, options: [])
+        if deactivateSession {
+            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+    }
 
     private func requestPermission() async -> Bool {
         let granted = await withCheckedContinuation { continuation in

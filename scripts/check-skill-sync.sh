@@ -26,7 +26,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO_ROOT"
 
 STAGED_ONLY=0
-SKILL_FILTER=""
+SKILL_FILTERS=()
 for arg in "$@"; do
     case "$arg" in
         --staged-only) STAGED_ONLY=1 ;;
@@ -38,7 +38,7 @@ for arg in "$@"; do
             echo "❌ [check-skill-sync] 未知选项: $arg" >&2
             exit 1
             ;;
-        *) SKILL_FILTER="$arg" ;;
+        *) SKILL_FILTERS+=("$arg") ;;
     esac
 done
 
@@ -75,28 +75,55 @@ else
     done
 fi
 
-if [[ -n "$SKILL_FILTER" ]]; then
-    target_zh_file="Skills/Library/$SKILL_FILTER/SKILL.md"
-    if [[ "$STAGED_ONLY" == "1" ]]; then
-        has_staged_target=0
-        for candidate in "${zh_files[@]+"${zh_files[@]}"}"; do
-            if [[ "$candidate" == "$target_zh_file" ]]; then
-                has_staged_target=1
+if [[ ${#SKILL_FILTERS[@]} -gt 0 ]]; then
+    filtered_zh_files=()
+    filter_errors=0
+    filters_seen=()
+    for filter_id in "${SKILL_FILTERS[@]}"; do
+        # 防路径穿越与非法分隔符
+        if [[ -z "$filter_id" || "$filter_id" == *"/"* || "$filter_id" == *".."* ]]; then
+            echo "❌ [check-skill-sync] 非法的技能名称参数: $filter_id" >&2
+            filter_errors=$((filter_errors+1))
+            continue
+        fi
+        already_filtered=0
+        for seen_filter in "${filters_seen[@]+"${filters_seen[@]}"}"; do
+            if [[ "$seen_filter" == "$filter_id" ]]; then
+                already_filtered=1
                 break
             fi
         done
-        if [[ "$has_staged_target" == "0" ]] && ! git cat-file -e ":$target_zh_file" 2>/dev/null; then
-            echo "❌ [check-skill-sync] 指定的技能不存在或缺少源文件: $target_zh_file" >&2
-            exit 1
+        [[ "$already_filtered" == "1" ]] && continue
+        filters_seen+=("$filter_id")
+
+        target_zh_file="Skills/Library/$filter_id/SKILL.md"
+        if [[ "$STAGED_ONLY" == "1" ]]; then
+            has_staged_target=0
+            for candidate in "${zh_files[@]+"${zh_files[@]}"}"; do
+                if [[ "$candidate" == "$target_zh_file" ]]; then
+                    has_staged_target=1
+                    break
+                fi
+            done
+            if [[ "$has_staged_target" == "0" ]] && ! git cat-file -e ":$target_zh_file" 2>/dev/null; then
+                echo "❌ [check-skill-sync] 指定的技能不存在或缺少源文件: $target_zh_file" >&2
+                filter_errors=$((filter_errors+1))
+                continue
+            fi
+            filtered_zh_files+=( "$target_zh_file" )
+        else
+            if [[ ! -f "$target_zh_file" ]]; then
+                echo "❌ [check-skill-sync] 指定的技能不存在或缺少源文件: $target_zh_file" >&2
+                filter_errors=$((filter_errors+1))
+                continue
+            fi
+            filtered_zh_files+=( "$target_zh_file" )
         fi
-        zh_files=( "$target_zh_file" )
-    else
-        if [[ ! -f "$target_zh_file" ]]; then
-            echo "❌ [check-skill-sync] 指定的技能不存在或缺少源文件: $target_zh_file" >&2
-            exit 1
-        fi
-        zh_files=( "$target_zh_file" )
+    done
+    if [[ $filter_errors -gt 0 ]]; then
+        exit 1
     fi
+    zh_files=( "${filtered_zh_files[@]}" )
 fi
 
 if [[ ${#zh_files[@]} -eq 0 ]]; then

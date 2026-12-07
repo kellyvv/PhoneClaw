@@ -148,25 +148,31 @@ enum LiveDownloadPlanner {
     //
     // App Store Review Guidelines 2.5.2 禁止下载并执行可执行代码 (native binary)。
     // Live 模型清单从 HF tree API 动态发现 — 如果 repo 里夹带 .framework / .dylib / .so 等,
-    // 这里 fail-fast,避免被下到本地后试图加载导致拒包。
+    // 这里对远端路径与本地相对路径的全部路径段进行严格拦截，避免被下到本地后加载导致拒包或目录穿越。
     // 见 Docs/RUNTIME_ARCHITECTURE_PLAN.md §10.3。
 
-    private static let forbiddenDownloadExtensions: [String] = [
-        ".framework", ".xcframework", ".dylib", ".so", ".a", ".bundle"
-    ]
-
-    private static func assertNoNativeBinaryDownloads(
+    static func assertNoNativeBinaryDownloads(
         asset: LiveModelAsset,
         scoped: [(remote: String, local: String, size: Int64?)]
     ) throws {
         for entry in scoped {
-            let loweredLocal = entry.local.lowercased()
-            let loweredRemote = entry.remote.lowercased()
-            for ext in forbiddenDownloadExtensions where loweredLocal.hasSuffix(ext) || loweredRemote.hasSuffix(ext) {
-                let detail = "LiveModelAsset[\(asset.id)] download plan contained native binary '\(entry.remote)'. " +
-                             "Native runtime (frameworks/dylibs) must ship with the App, not be downloaded. " +
+            if let remoteViolation = DownloadPathSecurity.nativeBinaryViolationReason(forPath: entry.remote) {
+                let detail = "LiveModelAsset[\(asset.id)] download plan rejected remote path '\(entry.remote)' (\(remoteViolation)). " +
+                             "Native runtime (frameworks/dylibs/shared objects) and traversal segments must not be downloaded. " +
                              "See App Store Review Guidelines 2.5.2 / RUNTIME_ARCHITECTURE_PLAN.md §10.3."
-                assertionFailure(detail)
+                PCLog.debug("[LiveDL] \(detail)")
+                throw DownloadFailure.invalidResponse(detail)
+            }
+            if !DownloadPathSecurity.isValidRelativePath(entry.local) {
+                let detail = "LiveModelAsset[\(asset.id)] download plan contained invalid local relative path '\(entry.local)'."
+                PCLog.debug("[LiveDL] \(detail)")
+                throw DownloadFailure.invalidResponse(detail)
+            }
+            if let localViolation = DownloadPathSecurity.nativeBinaryViolationReason(forPath: entry.local) {
+                let detail = "LiveModelAsset[\(asset.id)] download plan rejected local path '\(entry.local)' (\(localViolation)). " +
+                             "Native runtime (frameworks/dylibs/shared objects) and traversal segments must not be downloaded. " +
+                             "See App Store Review Guidelines 2.5.2 / RUNTIME_ARCHITECTURE_PLAN.md §10.3."
+                PCLog.debug("[LiveDL] \(detail)")
                 throw DownloadFailure.invalidResponse(detail)
             }
         }

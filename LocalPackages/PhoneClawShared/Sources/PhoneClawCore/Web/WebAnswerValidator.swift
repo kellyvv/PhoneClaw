@@ -19,7 +19,7 @@ public struct WebAnswerValidationResult: Sendable, Equatable {
 public enum WebAnswerValidator {
 
     public static func summarySectionHeading(for language: PromptLanguage) -> String {
-        language.pick("总结", "Summary", "総結")
+        language.pick("总结", "Summary", "まとめ")
     }
 
     public static func ensureLeadingSummaryHeading(
@@ -54,6 +54,7 @@ public enum WebAnswerValidator {
             || normalized == "まとめ"
             || normalized == "summary"
             || normalized.hasPrefix("总结：")
+            || normalized.hasPrefix("总结:")
             || normalized.hasPrefix("総結：")
             || normalized.hasPrefix("総結:")
             || normalized.hasPrefix("要約：")
@@ -126,11 +127,13 @@ public enum WebAnswerValidator {
 
     public static func removeInlineSourceParentheticals(_ answer: String) -> String {
         var result = answer
+        let inlineLabelGroup = "(?:来源|來源|Source|Sources|出典|参照元|ソース|情報源)"
         let patterns = [
-            #"（\s*(来源|Source)\s*[:：][^）]{0,260}）"#,
-            #"\(\s*(来源|Source)\s*[:：][^)]{0,260}\)"#,
-            #"\s*(来源|Source)\s*[:：]\s*(?:https?://|www\.)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"#,
-            #"\s*(来源|Source)\s*[:：]\s*[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s）),，。；;]*)?"#
+            #"（\s*"# + inlineLabelGroup + #"\s*[:：][^）]{0,260}）"#,
+            #"\(\s*"# + inlineLabelGroup + #"\s*[:：][^)]{0,260}\)"#,
+            #"【\s*"# + inlineLabelGroup + #"\s*[:：][^】]{0,260}】"#,
+            #"\s*"# + inlineLabelGroup + #"\s*[:：]\s*(?:https?://|www\.)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"#,
+            #"\s*"# + inlineLabelGroup + #"\s*[:：]\s*[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s）)】),，。；;、]*)?"#
         ]
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(
@@ -146,9 +149,9 @@ public enum WebAnswerValidator {
                 withTemplate: ""
             )
         }
-        result = result.replacingOccurrences(of: #" +([，。；：,.!?])"#, with: "$1", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"\s+([）)])"#, with: "$1", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"[（(]\s*[）)]"#, with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: #" +([，。；：、,.!?])"#, with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"\s+([）)】])"#, with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"[（(【]\s*[）)】]"#, with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
         result = result.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -251,7 +254,7 @@ public enum WebAnswerValidator {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if bodyLines.first.map(isSummarySectionHeading) != true {
-            issues.append(language.pick("缺少独立的“总结”段。", "Missing separate Summary section.", "独立した「総結」セクションがありません。"))
+            issues.append(language.pick("缺少独立的“总结”段。", "Missing separate Summary section.", "独立した「まとめ」セクションがありません。"))
         }
         if body.trimmingCharacters(in: .whitespacesAndNewlines).count < 12 {
             issues.append(language.pick("总结正文为空或过短。", "Summary body is empty or too short.", "要約本文が空か、短すぎます。"))
@@ -356,13 +359,27 @@ public enum WebAnswerValidator {
             "占位",
             "placeholder",
             "todo",
-            "to be filled"
+            "to be filled",
+            "[ここに",
+            "［ここに",
+            "ツールの結果に基づ",
+            "ツールが返した",
+            "追記予定",
+            "後で追加",
+            "未記入",
+            "要記入",
+            "プレースホルダー",
+            "プレースホルダ",
+            "ダミーテキスト"
         ]
         return fragments.contains { lower.contains($0.lowercased()) }
     }
 
     public static func bodyContainsInlineSourceMarker(_ body: String) -> Bool {
-        body.range(of: #"(来源|Source)\s*[:：]"#, options: [.regularExpression, .caseInsensitive]) != nil
+        body.range(
+            of: #"(来源|來源|Source|Sources|出典|参照元|ソース|情報源)\s*[:：]"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     public static func markdownLinkCount(in text: String) -> Int {
@@ -414,7 +431,11 @@ public enum WebAnswerValidator {
             "does not provide", "doesn't provide",
             "does not specify", "doesn't specify",
             "does not contain", "doesn't contain",
-            "webpage fetch failed", "resource could not be loaded"
+            "webpage fetch failed", "resource could not be loaded",
+            "直接回答できません", "回答できません", "提供できません",
+            "確認できません", "特定できません", "判断できません", "取得できません",
+            "見つかりませんでした", "見当たりません", "含まれていません", "記載されていません",
+            "十分な情報がありませ", "根拠が不十分", "情報が不足"
         ]
         let normalized = answer.lowercased()
         return fragments.contains { normalized.contains($0.lowercased()) }

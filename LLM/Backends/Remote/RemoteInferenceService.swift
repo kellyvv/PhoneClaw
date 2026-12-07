@@ -272,9 +272,9 @@ final class RemoteInferenceService: InferenceService {
                         if payload.isEmpty { continue }
                         if payload == "[DONE]" { break }
                         guard let data = payload.data(using: .utf8),
-                              let chunk = try? decoder.decode(GatewayChatCompletionChunk.self, from: data),
-                              let content = chunk.choices?.first?.delta.content,
-                              !content.isEmpty else { continue }
+                              let chunk = try? decoder.decode(GatewayChatCompletionChunk.self, from: data) else { continue }
+                        let content = chunk.choices?.compactMap { $0.delta?.content }.joined() ?? ""
+                        guard !content.isEmpty else { continue }
                         if ttftMs == nil { ttftMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000 }
                         chunkCount += 1
                         continuation.yield(content)
@@ -428,7 +428,9 @@ enum RemoteInferenceError: LocalizedError {
     }
 }
 
-#if canImport(FoundationModels)
+// 仅在包含 iOS 27 / macOS 27 第二代 FoundationModels（模块版本 >= 2.0，Swift >= 6.4）的 SDK 下编译实验桥接；
+// 标准 Xcode 26 SDK 中 canImport(FoundationModels) 为真但尚无 LanguageModelExecutor 等符号，跳过编译以消除阻断。
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 @available(iOS 27.0, macOS 27.0, *)
 struct ChatCompletionsLanguageModel: LanguageModel, Sendable {
     typealias Executor = ChatCompletionsLanguageModelExecutor
@@ -527,11 +529,10 @@ struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor {
                         reasoningTokenCount: 0
                     )
                 )))
-                continue
             }
 
-            guard let content = chunk.choices?.first?.delta.content,
-                  !content.isEmpty else {
+            let content = chunk.choices?.compactMap { $0.delta?.content }.joined() ?? ""
+            guard !content.isEmpty else {
                 continue
             }
             await channel.send(.response(action: .appendText(

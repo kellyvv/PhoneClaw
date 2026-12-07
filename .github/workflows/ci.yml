@@ -33,9 +33,15 @@ jobs:
 
       - name: L0 - Check project file and static invariants
         run: |
-          plutil -lint PhoneClaw.xcodeproj/project.pbxproj
-          if grep -rn "debug_mic\.wav" Agent Shared; then
+          plutil -lint PhoneClaw.xcodeproj/project.pbxproj Info.plist
+          if grep -rn "debug_mic\.wav" App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway LocalPackages; then
             echo "Found forbidden debug_mic.wav reference"
+            exit 1
+          fi
+          bad_symlinks="$(find App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway Tests LocalPackages Experiments -type l 2>/dev/null || true)"
+          if [ -n "$bad_symlinks" ]; then
+            echo "Found forbidden business symlink(s):"
+            echo "$bad_symlinks"
             exit 1
           fi
 
@@ -47,6 +53,17 @@ jobs:
 
       - name: L2 - Build PhoneClawGateway.app
         run: bash MacGateway/build-app.sh
+
+      - name: L2 - Build PhoneClaw (iOS Device Generic)
+        run: |
+          xcodebuild \
+            -project PhoneClaw.xcodeproj \
+            -scheme PhoneClaw \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${{ runner.temp }}/DerivedDataDevice" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
 
       - name: L2 - Build PhoneClaw (iOS Simulator)
         run: |

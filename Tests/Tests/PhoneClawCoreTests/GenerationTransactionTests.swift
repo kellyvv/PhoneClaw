@@ -251,6 +251,37 @@ final class GenerationTransactionTests: XCTestCase {
             XCTAssertEqual(txn.state, .terminated(reason: reason))
         }
     }
+
+    /// 对抗回归（P0-4）：传入 .infinity、.nan、负数或超大 TimeInterval 时严禁浮点转 UInt64 溢出崩溃。
+    func testWaitForTerminationResultHandlesNonFiniteNegativeAndHugeTimeoutsSafely() async {
+        let nonPositiveTxn = GenerationTransaction(modelID: "test")
+        nonPositiveTxn.begin()
+        let zeroResult = await nonPositiveTxn.waitForTerminationResult(timeout: 0)
+        XCTAssertEqual(zeroResult, .timedOut)
+        let negativeResult = await nonPositiveTxn.waitForTerminationResult(timeout: -5)
+        XCTAssertEqual(negativeResult, .timedOut)
+        let nanResult = await nonPositiveTxn.waitForTerminationResult(timeout: .nan)
+        XCTAssertEqual(nanResult, .timedOut)
+
+        // .infinity 与超大超时（1e20 秒）在事务终止时应正常返回 .terminated，绝不崩溃
+        let infTxn = GenerationTransaction(modelID: "test-inf")
+        infTxn.begin()
+        Task {
+            try? await Task.sleep(for: .milliseconds(15))
+            infTxn.markTerminated(reason: .userCancelled)
+        }
+        let infResult = await infTxn.waitForTerminationResult(timeout: .infinity)
+        XCTAssertEqual(infResult, .terminated)
+
+        let hugeTxn = GenerationTransaction(modelID: "test-huge")
+        hugeTxn.begin()
+        Task {
+            try? await Task.sleep(for: .milliseconds(15))
+            hugeTxn.markTerminated(reason: .userCancelled)
+        }
+        let hugeResult = await hugeTxn.waitForTerminationResult(timeout: 1e20)
+        XCTAssertEqual(hugeResult, .terminated)
+    }
 }
 
 private actor ResumeFlag {

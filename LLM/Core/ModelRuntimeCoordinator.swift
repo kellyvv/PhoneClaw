@@ -4,9 +4,6 @@ import os
 #if canImport(UIKit)
 import UIKit
 #endif
-#if os(iOS) && canImport(AVFAudio)
-import AVFAudio
-#endif
 
 // MARK: - ModelRuntimeCoordinator
 //
@@ -102,8 +99,18 @@ public final class ModelRuntimeCoordinator {
     @ObservationIgnored
     public var backgroundExecutionExemption: (() -> Bool)?
 
+    /// 测试可注入的后台状态覆盖值；为 `nil` 时在 iOS 上实时读取 `UIApplication.shared.applicationState` 与生命周期通知。
     @ObservationIgnored
-    private var isAppInBackground: Bool = false
+    public var backgroundStateOverride: Bool?
+
+    @ObservationIgnored
+    public private(set) var isAppInBackground: Bool = false
+
+    @ObservationIgnored
+    private var notificationReportedBackground: Bool = false
+
+    @ObservationIgnored
+    private var pendingLoadBackend: String?
 
     @ObservationIgnored
     nonisolated(unsafe) private var lifecycleObserverTokens: [NSObjectProtocol] = []
@@ -154,6 +161,14 @@ public final class ModelRuntimeCoordinator {
             assertionFailure("LiteRTBootstrap.bootstrap() must be called in @main init() before any load()")
         }
 
+        // Guard: 后台非豁免状态下禁止加载本地 Metal GPU 后端
+        if refreshAppBackgroundState(),
+           targetUsesLocalMetalGPU(modelID: modelID, backend: backend),
+           !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+            log.error("load(\(modelID, privacy: .public), backend=\(backend, privacy: .public)) rejected: background Metal GPU execution disallowed")
+            throw CoordinatorError.backgroundGPUExecutionDisallowed
+        }
+
         // Guard: 模型必须已安装 (远程端点 / 系统模型无本地资产, 跳过此门禁)。
         if requiresLocalArtifact(modelID) {
             let state = installer.installState(for: modelID)
@@ -181,12 +196,22 @@ public final class ModelRuntimeCoordinator {
             }
         }
 
+        // 卸载异步等待结束后再次校验后台 Metal GPU 门禁，防止在 unload 挂起窗口内进入后台。
+        if refreshAppBackgroundState(),
+           targetUsesLocalMetalGPU(modelID: modelID, backend: backend),
+           !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+            log.error("load(\(modelID, privacy: .public), backend=\(backend, privacy: .public)) aborted after unload: background Metal GPU execution disallowed")
+            throw CoordinatorError.backgroundGPUExecutionDisallowed
+        }
+
         guard sessionState == .idle || sessionState.isStable else {
             log.error("load(\(modelID, privacy: .public)) rejected: sessionState=\(String(describing: self.sessionState), privacy: .public)")
             throw CoordinatorError.invalidStateTransition("Cannot load from \(sessionState)")
         }
 
         // Transition: idle → loading
+        pendingLoadBackend = backend
+        defer { pendingLoadBackend = nil }
         transition(to: .loading(modelID: modelID, phase: .loadingWeights))
         PCLog.modelLoadStarted(modelID: modelID, backend: backend)
         log.info("load(\(modelID, privacy: .public), backend=\(backend, privacy: .public)) started")
@@ -195,19 +220,52 @@ public final class ModelRuntimeCoordinator {
             inference.setPreferredBackend(backend)
             try await inference.load(modelID: modelID)
 
+            // 如果在异步加载期间已被并发 unload() 清理，不再篡改当前状态并回收新实例。
+            guard case .loading = sessionState else {
+                await inference.unloadAsync()
+                throw CoordinatorError.invalidStateTransition("Load superseded while in \(sessionState)")
+            }
+
+            if refreshAppBackgroundState(),
+               targetUsesLocalMetalGPU(modelID: modelID, backend: backend),
+               !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+                log.warning("load(\(modelID, privacy: .public)) entered background without GPU exemption; unloading immediately")
+                await inference.unloadAsync()
+                let disallowedError = CoordinatorError.backgroundGPUExecutionDisallowed
+                transition(to: .failed(RuntimeError.from(disallowedError, backend: backend)))
+                throw disallowedError
+            }
+
             // Transition: loading → ready
             transition(to: .ready(modelID: modelID, backend: backend), lastKnownBackend: backend)
             log.info("load(\(modelID, privacy: .public)) → ready")
         } catch {
-            // Transition: loading → failed
-            let runtimeError = RuntimeError.from(error, backend: backend)
-            transition(to: .failed(runtimeError))
+            // 仅当当前仍处于 .loading 态时迁移至 .failed，避免覆盖并发 unload 的 .unloading / .idle 状态。
+            if case .loading = sessionState {
+                let runtimeError = RuntimeError.from(error, backend: backend)
+                transition(to: .failed(runtimeError))
+            }
             log.error("load(\(modelID, privacy: .public)) failed: \(error.localizedDescription, privacy: .public)")
             throw error
         }
     }
 
     // MARK: - Switch Backend
+
+    /// 切换到指定模型与目标后端。当模型与当前就绪模型相同时走 `switchBackend(to:)`，否则走完整 `load(modelID:backend:)`。
+    public func switchBackend(toModelID modelID: String, backend newBackend: String) async throws {
+        if refreshAppBackgroundState(),
+           targetUsesLocalMetalGPU(modelID: modelID, backend: newBackend),
+           !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+            log.error("switchBackend(toModelID=\(modelID, privacy: .public), backend=\(newBackend, privacy: .public)) rejected: background Metal GPU execution disallowed")
+            throw CoordinatorError.backgroundGPUExecutionDisallowed
+        }
+        if case .ready(let activeModelID, _) = sessionState, activeModelID == modelID {
+            try await switchBackend(to: newBackend)
+        } else {
+            try await load(modelID: modelID, backend: newBackend)
+        }
+    }
 
     /// 切换后端 (CPU↔GPU)。
     ///
@@ -216,6 +274,12 @@ public final class ModelRuntimeCoordinator {
     public func switchBackend(to newBackend: String) async throws {
         guard case .ready(let modelID, let currentBackend) = sessionState else {
             throw CoordinatorError.invalidStateTransition("switchBackend requires .ready state")
+        }
+        if refreshAppBackgroundState(),
+           targetUsesLocalMetalGPU(modelID: modelID, backend: newBackend),
+           !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+            log.error("switchBackend(\(currentBackend, privacy: .public) → \(newBackend, privacy: .public)) rejected: background Metal GPU execution disallowed")
+            throw CoordinatorError.backgroundGPUExecutionDisallowed
         }
         guard newBackend != currentBackend else {
             log.info("switchBackend: already on \(newBackend, privacy: .public), no-op")
@@ -232,28 +296,71 @@ public final class ModelRuntimeCoordinator {
         // Synchronous teardown of old engine — must complete before new engine creation
         await inference.unloadAsync()
 
+        if refreshAppBackgroundState(),
+           targetUsesLocalMetalGPU(modelID: modelID, backend: newBackend),
+           !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+            let disallowedError = CoordinatorError.backgroundGPUExecutionDisallowed
+            let runtimeError = RuntimeError(
+                message: disallowedError.localizedDescription,
+                category: .engineCreationFailed,
+                recoveryOptions: [.switchBackend(currentBackend), .retry]
+            )
+            transition(to: .failed(runtimeError))
+            throw disallowedError
+        }
+
         // Transition: switching → loading
+        pendingLoadBackend = newBackend
+        defer { pendingLoadBackend = nil }
         transition(to: .loading(modelID: modelID, phase: .loadingWeights))
 
         do {
             inference.setPreferredBackend(newBackend)
             try await inference.load(modelID: modelID)
+
+            guard case .loading = sessionState else {
+                await inference.unloadAsync()
+                throw CoordinatorError.invalidStateTransition("Backend switch superseded while in \(sessionState)")
+            }
+
+            if refreshAppBackgroundState(),
+               targetUsesLocalMetalGPU(modelID: modelID, backend: newBackend),
+               !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
+                await inference.unloadAsync()
+                throw CoordinatorError.backgroundGPUExecutionDisallowed
+            }
+
             transition(to: .ready(modelID: modelID, backend: newBackend), lastKnownBackend: newBackend)
             log.info("switchBackend → ready on \(newBackend, privacy: .public)")
         } catch {
             // Switch failed — offer recovery to original backend
-            let runtimeError = RuntimeError(
-                message: "\(newBackend.uppercased()) engine creation failed",
-                category: .engineCreationFailed,
-                recoveryOptions: [.switchBackend(currentBackend), .retry]
-            )
-            transition(to: .failed(runtimeError))
+            if case .loading = sessionState {
+                let runtimeError = RuntimeError(
+                    message: "\(newBackend.uppercased()) engine creation failed",
+                    category: .engineCreationFailed,
+                    recoveryOptions: [.switchBackend(currentBackend), .retry]
+                )
+                transition(to: .failed(runtimeError))
+            }
             log.error("switchBackend failed: \(error.localizedDescription, privacy: .public)")
             throw error
         }
     }
 
     // MARK: - Begin Generation
+
+    /// 校验当前是否允许开启生成事务；若处于后台且无 Metal GPU 豁免则抛出 `CoordinatorError.backgroundGPUExecutionDisallowed`。
+    public func validateCanBeginGeneration() throws {
+        guard case .ready = sessionState else {
+            throw CoordinatorError.invalidStateTransition("beginGeneration requires .ready state, got \(sessionState)")
+        }
+        if let currentTransaction, !currentTransaction.isTerminal {
+            throw CoordinatorError.transactionStillActive
+        }
+        if refreshAppBackgroundState(), !shouldAllowBackgroundGPUExecution() {
+            throw CoordinatorError.backgroundGPUExecutionDisallowed
+        }
+    }
 
     /// 创建一个新的生成事务。
     ///
@@ -272,6 +379,11 @@ public final class ModelRuntimeCoordinator {
             currentTransaction == nil || currentTransaction!.isTerminal,
             "Previous transaction \(currentTransaction?.id.uuidString ?? "?") still active"
         )
+        let inBackground = refreshAppBackgroundState()
+        precondition(
+            !inBackground || shouldAllowBackgroundGPUExecution(),
+            "Background Metal GPU execution is disallowed"
+        )
 
         let txn = recoveryCoordinator.beginGeneration(modelID: modelID)
         log.info("beginGeneration txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
@@ -284,6 +396,7 @@ public final class ModelRuntimeCoordinator {
     /// while the coordinator is no longer `.ready`. In TestFlight/release that
     /// must be a rejected turn, not a process abort.
     public func beginGenerationIfPossible() -> GenerationTransaction? {
+        _ = refreshAppBackgroundState()
         guard let txn = recoveryCoordinator.beginGenerationIfPossible() else {
             if case .ready = sessionState {
                 if let currentTransaction, !currentTransaction.isTerminal {
@@ -425,7 +538,8 @@ public final class ModelRuntimeCoordinator {
     private func configureRecoveryCoordinatorCallbacks() {
         recoveryCoordinator.canBeginGeneration = { [weak self] in
             guard let self else { return false }
-            return !self.isAppInBackground || self.shouldAllowBackgroundGPUExecution()
+            let inBackground = self.refreshAppBackgroundState()
+            return !inBackground || self.shouldAllowBackgroundGPUExecution()
         }
         recoveryCoordinator.onStateWillTransition = { [weak self] oldState, newState in
             guard let self else { return }
@@ -448,86 +562,165 @@ public final class ModelRuntimeCoordinator {
 
     // MARK: - Background GPU Guard (Live & LiveLand Exempt)
 
+    @discardableResult
+    private func refreshAppBackgroundState() -> Bool {
+        if let override = backgroundStateOverride {
+            isAppInBackground = override
+            return override
+        }
+        #if canImport(UIKit)
+        let systemBackground = UIApplication.shared.applicationState == .background
+        isAppInBackground = systemBackground || notificationReportedBackground
+        #else
+        isAppInBackground = notificationReportedBackground
+        #endif
+        return isAppInBackground
+    }
+
+    private func targetUsesLocalMetalGPU(modelID: String, backend: String) -> Bool {
+        let normalizedModelID = modelID.lowercased()
+        if normalizedModelID.hasPrefix("remote::")
+            || normalizedModelID.hasPrefix("apple-foundation")
+            || normalizedModelID.contains("foundation-models")
+            || !requiresLocalArtifact(modelID) {
+            return false
+        }
+        return backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gpu"
+    }
+
     private func configureLifecycleObservers() {
         #if canImport(UIKit)
         let center = NotificationCenter.default
-        isAppInBackground = UIApplication.shared.applicationState == .background
+        notificationReportedBackground = UIApplication.shared.applicationState == .background
+        _ = refreshAppBackgroundState()
 
         lifecycleObserverTokens = [
             center.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification,
                 object: nil,
-                queue: nil
+                queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleApplicationDidEnterBackground()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleApplicationDidEnterBackground()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleApplicationDidEnterBackground()
+                    }
                 }
             },
             center.addObserver(
                 forName: UIApplication.willEnterForegroundNotification,
                 object: nil,
-                queue: nil
+                queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isAppInBackground = false
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleApplicationDidLeaveBackground()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleApplicationDidLeaveBackground()
+                    }
                 }
             },
             center.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
                 object: nil,
-                queue: nil
+                queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isAppInBackground = false
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleApplicationDidLeaveBackground()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleApplicationDidLeaveBackground()
+                    }
                 }
             }
         ]
         #endif
     }
 
+    private func handleApplicationDidLeaveBackground() {
+        notificationReportedBackground = false
+        _ = refreshAppBackgroundState()
+    }
+
     private func handleApplicationDidEnterBackground() {
-        isAppInBackground = true
-        guard !shouldAllowBackgroundGPUExecution() else {
-            log.info("didEnterBackground: background inference exempt (non-Metal or active Live/LiveLand session)")
+        notificationReportedBackground = true
+        _ = refreshAppBackgroundState()
+        interruptDisallowedBackgroundGPUWork(trigger: "didEnterBackground")
+    }
+
+    /// 当后台 GPU 续期任务（如 `BGContinuedProcessingTask`）被系统宣布到期时调用。
+    /// 若当前处于后台且无其他合法后台豁免，立即取消活跃的本地 Metal GPU 推理或加载。
+    public func handleBackgroundExpiration() {
+        isBackgroundGPUContinuationActive = false
+        guard refreshAppBackgroundState() else { return }
+        interruptDisallowedBackgroundGPUWork(trigger: "backgroundContinuationExpired")
+    }
+
+    private func interruptDisallowedBackgroundGPUWork(trigger: String) {
+        if let txn = currentTransaction, !txn.isTerminal {
+            guard !shouldAllowBackgroundGPUExecution() else {
+                log.info("\(trigger, privacy: .public): background inference exempt (non-Metal or active Live/LiveLand session)")
+                return
+            }
+            log.warning("\(trigger, privacy: .public): cancelling non-exempt Metal GPU generation txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
+            if txn.state != .cancelling {
+                txn.cancel()
+            }
+            inference.cancel()
+            Task { @MainActor [weak self] in
+                _ = await self?.cancelCurrentGeneration()
+            }
             return
         }
 
-        guard let txn = currentTransaction, !txn.isTerminal else { return }
-        log.warning("didEnterBackground: cancelling non-exempt Metal GPU generation txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
-        inference.cancel()
-        Task { @MainActor [weak self] in
-            _ = await self?.cancelCurrentGeneration()
+        switch sessionState {
+        case .loading(let modelID, _):
+            let requiresGPU = inference.usesMetalGPU
+                || targetUsesLocalMetalGPU(modelID: modelID, backend: pendingLoadBackend ?? "cpu")
+            if !shouldAllowBackgroundGPUExecution(requiresMetalGPU: requiresGPU) {
+                log.warning("\(trigger, privacy: .public): interrupting non-exempt background load for model=\(modelID, privacy: .public)")
+                inference.cancel()
+            }
+        case .switching(_, let target):
+            let requiresGPU = inference.usesMetalGPU || targetUsesLocalMetalGPU(modelID: target.modelID, backend: target.backend)
+            if !shouldAllowBackgroundGPUExecution(requiresMetalGPU: requiresGPU) {
+                log.warning("\(trigger, privacy: .public): interrupting non-exempt background switch to \(target.backend, privacy: .public)")
+                inference.cancel()
+            }
+        default:
+            break
         }
     }
 
     /// 判断当前是否允许在后台执行推理：
     /// 1. 非本进程 Metal GPU 后端 (CPU / Remote / FoundationModels) 天然安全放行；
-    /// 2. 持有外部后台 GPU 续期标志、自定义豁免闭包或处于 Live 持久化会话时豁免；
-    /// 3. iOS 处于活跃的 `.playAndRecord` 后台语音链路 (Live 锁屏语音 / LiveLand 灵动岛后台技能) 时豁免。
-    private func shouldAllowBackgroundGPUExecution() -> Bool {
-        guard inference.usesMetalGPU else { return true }
-        if isBackgroundGPUContinuationActive
+    /// 2. 持有外部后台 GPU 续期标志、自定义豁免闭包、处于 Live 持久化会话，
+    ///    或在 `BackgroundVoiceActivityRegistry` 中存在活跃持续后台语音引擎会话时豁免。
+    private func shouldAllowBackgroundGPUExecution(requiresMetalGPU: Bool? = nil) -> Bool {
+        let usesMetal = requiresMetalGPU ?? inference.usesMetalGPU
+        guard usesMetal else { return true }
+        return isBackgroundGPUContinuationActive
             || backgroundExecutionExemption?() == true
-            || inference.isLiveSessionActive {
-            return true
-        }
-        #if os(iOS) && canImport(AVFAudio)
-        let audioSession = AVAudioSession.sharedInstance()
-        if audioSession.category == .playAndRecord, !audioSession.currentRoute.inputs.isEmpty {
-            return true
-        }
-        #endif
-        return false
+            || inference.isLiveSessionActive
+            || BackgroundVoiceActivityRegistry.shared.hasActiveBackgroundGPUVoiceSession
     }
 
 }
 
 // MARK: - CoordinatorError
 
-public enum CoordinatorError: LocalizedError {
+public enum CoordinatorError: LocalizedError, Equatable, Sendable {
     case modelNotInstalled(String)
     case invalidStateTransition(String)
     case transactionStillActive
+    case backgroundGPUExecutionDisallowed
 
     public var errorDescription: String? {
         switch self {
@@ -537,6 +730,8 @@ public enum CoordinatorError: LocalizedError {
             return "Invalid state transition: \(detail)"
         case .transactionStillActive:
             return "Previous generation transaction is still active"
+        case .backgroundGPUExecutionDisallowed:
+            return "Metal GPU execution is not allowed while the application is in the background without an active exemption"
         }
     }
 }
@@ -559,7 +754,10 @@ public extension RuntimeError {
             )
         }
 
-        if message.contains("memory") || message.contains("jetsam") || message.contains("Metal") {
+        if message.contains("memory")
+            || message.contains("内存")
+            || message.contains("jetsam")
+            || message.contains("Metal") {
             return RuntimeError(
                 message: message,
                 category: .outOfMemory,

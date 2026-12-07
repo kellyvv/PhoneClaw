@@ -2,6 +2,35 @@ import Foundation
 
 // MARK: - 极简 HTTP 请求解析
 
+/// 网关 HTTP 协议解析错误，非法请求头统一映射为 400 Bad Request 语义。
+public enum GatewayHTTPParseError: Error, Equatable, Sendable {
+    case malformedRequestLine
+    case invalidHeaderEncoding
+    case invalidContentLength(String)
+
+    public var httpStatusCode: Int {
+        400
+    }
+
+    public var reasonPhrase: String {
+        switch self {
+        case .malformedRequestLine:
+            return "Bad Request: malformed request line"
+        case .invalidHeaderEncoding:
+            return "Bad Request: invalid header encoding"
+        case .invalidContentLength:
+            return "Bad Request: invalid Content-Length"
+        }
+    }
+}
+
+/// 网关 HTTP 缓冲区增量解析结果。
+public enum GatewayHTTPParseOutcome: Equatable, Sendable {
+    case incomplete
+    case complete(GatewayHTTPRequest)
+    case failure(GatewayHTTPParseError)
+}
+
 public struct GatewayHTTPRequest: Sendable, Equatable {
     public let method: String
     public let path: String
@@ -15,39 +44,82 @@ public struct GatewayHTTPRequest: Sendable, Equatable {
         self.body = body
     }
 
-    /// 从累积缓冲区解析 HTTP 请求；请求头或请求体未收齐时返回 nil 以便继续接收。
-    public static func parse(_ buffer: Data) -> GatewayHTTPRequest? {
+    /// 从累积缓冲区解析 HTTP 请求，区分未收齐、完整请求与协议格式错误（400 Bad Request）。
+    public static func parseResult(_ buffer: Data) -> GatewayHTTPParseOutcome {
         let sep = Data("\r\n\r\n".utf8)
-        guard let headerEnd = buffer.range(of: sep) else { return nil }
+        guard let headerEnd = buffer.range(of: sep) else { return .incomplete }
         let headerData = buffer.subdata(in: buffer.startIndex..<headerEnd.lowerBound)
-        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return .failure(.invalidHeaderEncoding)
+        }
 
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else {
+            return .failure(.malformedRequestLine)
+        }
         let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2 else {
+            return .failure(.malformedRequestLine)
+        }
 
         var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+        var parsedContentLength: Int?
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else {
+                return .failure(.malformedRequestLine)
+            }
             let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else {
+                return .failure(.malformedRequestLine)
+            }
+            let rawValue = String(line[line.index(after: colon)...])
+            let v = rawValue.trimmingCharacters(in: .whitespaces)
+            if k == "content-length" {
+                guard let strictLength = parseStrictContentLength(rawValue) else {
+                    return .failure(.invalidContentLength(v))
+                }
+                if let existingLength = parsedContentLength, existingLength != strictLength {
+                    return .failure(.invalidContentLength(v))
+                }
+                parsedContentLength = strictLength
+            }
             headers[k] = v
         }
 
         let bodyStart = headerEnd.upperBound
-        let contentLength = headers["content-length"].flatMap { Int($0) } ?? 0
+        let contentLength = parsedContentLength ?? 0
         let available = buffer.distance(from: bodyStart, to: buffer.endIndex)
-        guard available >= contentLength else { return nil }
+        guard available >= contentLength else { return .incomplete }
         let body = contentLength > 0
             ? buffer.subdata(in: bodyStart..<buffer.index(bodyStart, offsetBy: contentLength))
             : Data()
-        return GatewayHTTPRequest(
+        return .complete(GatewayHTTPRequest(
             method: String(parts[0]),
             path: String(parts[1]),
             headers: headers,
             body: body
-        )
+        ))
+    }
+
+    /// 从累积缓冲区解析 HTTP 请求；请求头/请求体未收齐或协议非法时返回 nil。
+    public static func parse(_ buffer: Data) -> GatewayHTTPRequest? {
+        guard case .complete(let request) = parseResult(buffer) else {
+            return nil
+        }
+        return request
+    }
+
+    /// 严格解析 Content-Length：去除首尾空白后必须非空、全为 ASCII 数字且不溢出 Int。
+    private static func parseStrictContentLength(_ rawValue: String) -> Int? {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let allASCIIDigits = trimmed.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x30 && scalar.value <= 0x39
+        }
+        guard allASCIIDigits, let value = Int(trimmed), value >= 0 else {
+            return nil
+        }
+        return value
     }
 }
 
@@ -59,10 +131,24 @@ public enum PairOriginPolicy: Sendable {
     }
 
     public static func isAllowedLoopbackOrigin(_ value: String?) -> Bool {
-        guard let value, !value.isEmpty else { return true }
-        guard let url = URL(string: value),
-              let host = url.host?.lowercased() else {
+        guard let value else { return true }
+        if value.isEmpty { return true }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let rawHost = components.host?.lowercased(),
+              !rawHost.isEmpty else {
             return false
+        }
+        let host: String
+        if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") {
+            host = String(rawHost.dropFirst().dropLast())
+        } else {
+            host = rawHost
         }
         return host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
@@ -267,19 +353,23 @@ public struct GatewayStreamOptions: Codable, Equatable, Sendable {
     }
 }
 
+public struct GatewayChatDelta: Codable, Equatable, Sendable {
+    public let role: String?
+    public let content: String?
+
+    public init(content: String? = nil, role: String? = nil) {
+        self.role = role
+        self.content = content
+    }
+}
+
 public struct GatewayChatCompletionChunk: Codable, Equatable, Sendable {
     public struct Choice: Codable, Equatable, Sendable {
-        public struct Delta: Codable, Equatable, Sendable {
-            public let content: String?
+        public typealias Delta = GatewayChatDelta
 
-            public init(content: String? = nil) {
-                self.content = content
-            }
-        }
+        public let delta: GatewayChatDelta?
 
-        public let delta: Delta
-
-        public init(delta: Delta) {
+        public init(delta: GatewayChatDelta? = nil) {
             self.delta = delta
         }
     }
@@ -296,14 +386,27 @@ public struct GatewayChatCompletionChunk: Codable, Equatable, Sendable {
 public struct GatewayChatUsage: Codable, Equatable, Sendable {
     public let promptTokens: Int
     public let completionTokens: Int
+    public let totalTokens: Int
 
-    public init(promptTokens: Int, completionTokens: Int) {
+    public init(promptTokens: Int = 0, completionTokens: Int = 0, totalTokens: Int? = nil) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.totalTokens = totalTokens ?? (promptTokens + completionTokens)
     }
 
     public enum CodingKeys: String, CodingKey {
         case promptTokens = "prompt_tokens"
         case completionTokens = "completion_tokens"
+        case totalTokens = "total_tokens"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let prompt = try container.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
+        let completion = try container.decodeIfPresent(Int.self, forKey: .completionTokens) ?? 0
+        let total = try container.decodeIfPresent(Int.self, forKey: .totalTokens) ?? (prompt + completion)
+        self.promptTokens = prompt
+        self.completionTokens = completion
+        self.totalTokens = total
     }
 }

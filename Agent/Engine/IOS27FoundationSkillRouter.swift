@@ -1,7 +1,7 @@
 import Foundation
 import PhoneClawCore
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 import FoundationModels
 #endif
 
@@ -30,14 +30,16 @@ struct IOS27FoundationSkillRouteDiagnostics {
 enum IOS27FoundationSkillRouter {
     static var isSystemModelAvailable: Bool {
         guard HotfixFeatureFlags.enableIOS27FoundationRouter else { return false }
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, macOS 27.0, *) {
             if case .available = SystemLanguageModel.default.availability {
                 return true
             }
         }
-        #endif
         return false
+        #else
+        return false
+        #endif
     }
 
     static func route(
@@ -49,7 +51,7 @@ enum IOS27FoundationSkillRouter {
         let routeCandidates = candidates.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !routeCandidates.isEmpty else { return nil }
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, macOS 27.0, *) {
             return await IOS27FoundationSkillRouterRuntime.route(
                 for: userQuestion,
@@ -57,13 +59,16 @@ enum IOS27FoundationSkillRouter {
                 minimumConfidence: minimumConfidence
             )
         }
-        #endif
-
         return nil
+        #else
+        _ = userQuestion
+        _ = minimumConfidence
+        return nil
+        #endif
     }
 }
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 @available(iOS 27.0, macOS 27.0, *)
 private enum IOS27FoundationSkillRouterRuntime {
     static func route(

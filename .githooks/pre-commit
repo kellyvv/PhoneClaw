@@ -6,7 +6,7 @@
 #      跳过: PHONECLAW_SKIP_SKILL_SYNC=1 git commit ...
 #   2. SwiftPM 确定性单元测试门控:
 #      - 必跑: swift test --package-path Tests
-#      - 按需: 暂存区触碰 MacGateway/ 或 LLM/Backends/Remote/ 时加跑
+#      - 按需: 暂存区触碰 MacGateway/、LLM/Backends/Remote/ 或 LocalPackages/PhoneClawShared/ 时加跑
 #              swift test --package-path MacGateway
 #      跳过: PHONECLAW_SKIP_HARNESS=1 git commit ...
 #
@@ -43,7 +43,7 @@ if ! swift test --package-path "$REPO_ROOT/Tests"; then
 fi
 
 STAGED="$(git diff --cached --name-only --diff-filter=ACMRD || true)"
-if echo "$STAGED" | grep -qE '^(MacGateway/|LLM/Backends/Remote/)'; then
+if echo "$STAGED" | grep -qE '^(MacGateway/|LLM/Backends/Remote/|LocalPackages/PhoneClawShared/)'; then
     echo "[pre-commit] 检测到远程网关相关改动，运行 MacGateway 单元测试 ..."
     if ! swift test --package-path "$REPO_ROOT/MacGateway"; then
         echo ""

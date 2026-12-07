@@ -620,6 +620,17 @@ class AgentEngine {
         )
         self.sessionStore = ChatSessionStore()
 
+        self.coordinator.backgroundExecutionExemption = {
+            LiveLandBackgroundContinuation.shared.isGPUContinuationActive
+        }
+        LiveLandBackgroundContinuation.shared.onExpiration = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.coordinator.isBackgroundGPUContinuationActive = false
+                self.coordinator.handleBackgroundExpiration()
+            }
+        }
+
         loadSkillEntries()
     }
 

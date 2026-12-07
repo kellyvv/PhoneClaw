@@ -238,7 +238,7 @@ PhoneClaw 是面向手机、移动端和端侧设备设计的 Agent 框架，围
 
 推荐安装方式：[TestFlight](https://testflight.apple.com/join/YuUSwq78)。安装后在「模型设置」下载模型，再按需开启 Skill 权限。
 
-源码构建环境要求：macOS + Xcode 16，iOS 17+，CocoaPods，真机 + Apple ID
+源码构建环境要求：macOS + Xcode 16+，iOS 17+，真机 + Apple ID（所有依赖通过 Swift Package Manager 自动解析）
 
 | 模型 | 适用场景 |
 |------|---------|
@@ -253,10 +253,10 @@ git clone https://github.com/kellyvv/phoneclaw.git
 cd phoneclaw
 ```
 
-### 2. 安装依赖
+### 2. 打开工程（SwiftPM 自动解析依赖）
 
 ```bash
-pod install
+open PhoneClaw.xcodeproj
 ```
 
 ### 3. 选择模型安装方式
@@ -313,13 +313,9 @@ hf download csukuangfj/vits-zh-hf-keqing \
 
 下载后在 Xcode 中将 `Models/sherpa-asr-zh` 和 `Models/vits-zh-hf-keqing` 以 folder reference 方式添加到 `Copy Bundle Resources`。不下载也不影响编译和基础聊天功能，LIVE 模式会自动 fallback 到系统语音。
 
-### 4. 打开工程
+### 4. 在 Xcode 中确认工程加载
 
-```bash
-open PhoneClaw.xcworkspace
-```
-
-> 请始终打开 `.xcworkspace`，不要打开 `.xcodeproj`
+首次打开 `PhoneClaw.xcodeproj` 时，Xcode 会自动拉取并解析本地与远程 Swift Package 依赖。
 
 ### 5. 配置签名并运行
 

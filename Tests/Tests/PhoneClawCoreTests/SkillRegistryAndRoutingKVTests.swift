@@ -41,6 +41,16 @@ final class SkillRegistryAndRoutingKVTests: XCTestCase {
         XCTAssertFalse(reloadedStore.isSkillEnabled(skillID: "calendar", metadataDisabled: false))
         XCTAssertFalse(reloadedStore.isSkillEnabled(skillID: "web-search", metadataDisabled: false))
         XCTAssertTrue(reloadedStore.isSkillEnabled(skillID: "contacts", metadataDisabled: false))
+
+        // 对抗回归（P2-3）：对于 SKILL.md 默认 disabled: true 的技能，用户未操作时默认禁用，
+        // 但一旦用户显式调用 setEnabled(true)，启用偏好必须持久生效（跨实例重启不丢失）
+        XCTAssertFalse(reloadedStore.isSkillEnabled(skillID: "experimental-skill", metadataDisabled: true))
+        var mutableReloaded = reloadedStore
+        mutableReloaded.setEnabled("experimental-skill", enabled: true)
+        XCTAssertTrue(mutableReloaded.isSkillEnabled(skillID: "experimental-skill", metadataDisabled: true))
+
+        let thirdInstance = DisabledSkillDefaultsStore(userDefaults: defaults)
+        XCTAssertTrue(thirdInstance.isSkillEnabled(skillID: "experimental-skill", metadataDisabled: true))
     }
 
     // MARK: - 第 3 层 FoundationModels 前置筛查解除死锁测试

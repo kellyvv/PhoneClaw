@@ -138,6 +138,30 @@ final class MiniCPMVBackend: InferenceService {
     @ObservationIgnored private let liveTxLock = NSLock()
     @ObservationIgnored private var liveTxTail: Task<Void, Never>?
 
+    /// 原子读取并替换当前活跃的 Live 事务尾句柄（封装于同步非隔离辅助函数，消除 Swift 6 异步上下文直接加锁警告）。
+    nonisolated private func takeAndReplaceLiveTxTail(
+        with newTail: Task<Void, Never>? = nil
+    ) -> Task<Void, Never>? {
+        liveTxLock.lock()
+        defer { liveTxLock.unlock() }
+        let previous = liveTxTail
+        liveTxTail = newTail
+        return previous
+    }
+
+    /// 在同步临界区内基于上一笔事务构造并挂载新事务句柄，保证捕获与替换的原子性。
+    @discardableResult
+    nonisolated private func enqueueLiveTxTail(
+        _ makeTask: (Task<Void, Never>?) -> Task<Void, Never>
+    ) -> Task<Void, Never> {
+        liveTxLock.lock()
+        defer { liveTxLock.unlock() }
+        let previous = liveTxTail
+        let next = makeTask(previous)
+        liveTxTail = next
+        return next
+    }
+
     // MARK: Init
 
     init(
@@ -271,10 +295,7 @@ final class MiniCPMVBackend: InferenceService {
     /// 根除切换模型时新旧后端双倍权重驻留引发的 Jetsam 强杀竞态。
     func unloadAsync() async {
         isLiveMode = false
-        liveTxLock.lock()
-        let previousTail = liveTxTail
-        liveTxTail = nil
-        liveTxLock.unlock()
+        let previousTail = takeAndReplaceLiveTxTail(with: nil)
 
         if let previousTail {
             previousTail.cancel()
@@ -394,26 +415,25 @@ final class MiniCPMVBackend: InferenceService {
         //      cmtmd_prefill_* 抢同一个 ctx
         // 这条修复了原来的"生成中关 LIVE → cleanKVCache 跟 in-flight ctx 操作 race"
         // 同类崩溃。
-        liveTxLock.lock()
-        let previousTail = liveTxTail
-        let exitTask: Task<Void, Never> = Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let previousTail {
-                previousTail.cancel()
-                self.wrapper?.stopGeneration()
-                await previousTail.value
+        let exitTask = enqueueLiveTxTail { previousTail in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let previousTail {
+                    previousTail.cancel()
+                    self.wrapper?.stopGeneration()
+                    await previousTail.value
+                }
+                if let w = self.wrapper {
+                    await w.stopGenerationAndWait()
+                    // 还原 chat 路径默认 (9 slice = 大图/OCR 友好)
+                    w.setImageMaxSliceNums(9)
+                    // 清 KV 但保留模型权重 — 比 reset() 轻 (不卸 ctx)
+                    _ = w.cleanKVCache()
+                }
+                self.prefilledSegments = []
+                PCLog.debug("[MiniCPMV] exitLiveMode: KV cleared, slice=9 restored")
             }
-            if let w = self.wrapper {
-                // 还原 chat 路径默认 (9 slice = 大图/OCR 友好)
-                w.setImageMaxSliceNums(9)
-                // 清 KV 但保留模型权重 — 比 reset() 轻 (不卸 ctx)
-                _ = w.cleanKVCache()
-            }
-            self.prefilledSegments = []
-            PCLog.debug("[MiniCPMV] exitLiveMode: KV cleared, slice=9 restored")
         }
-        liveTxTail = exitTask
-        liveTxLock.unlock()
         await exitTask.value
     }
 
@@ -567,7 +587,7 @@ final class MiniCPMVBackend: InferenceService {
 
                 state.c = w.$currentToken
                     .dropFirst()  // 忽略初始 .empty
-                    .sink { token in
+                    .sink { [weak self] token in
                         if !token.content.isEmpty {
                             if state.ttftMs == nil {
                                 state.ttftMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
@@ -586,7 +606,6 @@ final class MiniCPMVBackend: InferenceService {
                                 if currentHeadroom < headroomFloor {
                                     PCLog.debug("[MEM] ⚠️ MiniCPMV text headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
                                     state.completedSuccessfully = true
-                                    continuation.finish()
                                     state.c?.cancel()
                                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                                     let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
@@ -594,22 +613,28 @@ final class MiniCPMVBackend: InferenceService {
                                         : 0
                                     let finalTtftMs = state.ttftMs ?? 0
                                     let finalChunkCount = state.chunkCount
+                                    let abortError = LiteRTMemoryGuardError.headroomExhausted(
+                                        availableMB: currentHeadroom,
+                                        floorMB: headroomFloor
+                                    )
                                     Task { @MainActor [weak self] in
-                                        guard let self else { return }
-                                        self.wrapper?.stopGeneration()
-                                        self.isGenerating = false
-                                        self.stats.ttftMs = finalTtftMs
-                                        self.stats.totalChunks = finalChunkCount
-                                        self.stats.chunksPerSec = chunksPerSec
-                                        PCLog.perf(
-                                            ttftMs: Int(finalTtftMs),
-                                            chunks: finalChunkCount,
-                                            chunksPerSec: chunksPerSec,
-                                            headroomMB: currentHeadroom
-                                        )
-                                        self.prefilledSegments = [
-                                            PromptSegment(role: "__cancelled__", content: "")
-                                        ]
+                                        if let self {
+                                            self.wrapper?.stopGeneration()
+                                            self.isGenerating = false
+                                            self.stats.ttftMs = finalTtftMs
+                                            self.stats.totalChunks = finalChunkCount
+                                            self.stats.chunksPerSec = chunksPerSec
+                                            PCLog.perf(
+                                                ttftMs: Int(finalTtftMs),
+                                                chunks: finalChunkCount,
+                                                chunksPerSec: chunksPerSec,
+                                                headroomMB: currentHeadroom
+                                            )
+                                            self.prefilledSegments = [
+                                                PromptSegment(role: "__cancelled__", content: "")
+                                            ]
+                                        }
+                                        continuation.finish(throwing: abortError)
                                     }
                                     return
                                 }
@@ -649,7 +674,7 @@ final class MiniCPMVBackend: InferenceService {
                         }
                     }
 
-                continuation.onTermination = { _ in
+                continuation.onTermination = { [weak self] _ in
                     state.c?.cancel()
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -802,7 +827,7 @@ final class MiniCPMVBackend: InferenceService {
                 // Combine sink — 跟文本路径一模一样的格式 (perf + [Perf] + stats 写回)
                 state.c = w.$currentToken
                     .dropFirst()
-                    .sink { token in
+                    .sink { [weak self] token in
                         if !token.content.isEmpty {
                             if state.ttftMs == nil {
                                 state.ttftMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
@@ -817,7 +842,6 @@ final class MiniCPMVBackend: InferenceService {
                                 if currentHeadroom < headroomFloor {
                                     PCLog.debug("[MEM] ⚠️ MiniCPMV multimodal headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
                                     state.completedSuccessfully = true
-                                    continuation.finish()
                                     state.c?.cancel()
                                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                                     let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
@@ -826,26 +850,29 @@ final class MiniCPMVBackend: InferenceService {
                                     let finalTtftMs = state.ttftMs ?? 0
                                     let finalChunkCount = state.chunkCount
                                     let tempFilesCopy = state.tempFiles
+                                    let abortError = LiteRTMemoryGuardError.headroomExhausted(
+                                        availableMB: currentHeadroom,
+                                        floorMB: headroomFloor
+                                    )
                                     Task { @MainActor [weak self] in
-                                        guard let self else {
-                                            Self.cleanupTempFiles(tempFilesCopy)
-                                            return
+                                        if let self {
+                                            self.wrapper?.stopGeneration()
+                                            self.isGenerating = false
+                                            self.stats.ttftMs = finalTtftMs
+                                            self.stats.totalChunks = finalChunkCount
+                                            self.stats.chunksPerSec = chunksPerSec
+                                            PCLog.perf(
+                                                ttftMs: Int(finalTtftMs),
+                                                chunks: finalChunkCount,
+                                                chunksPerSec: chunksPerSec,
+                                                headroomMB: currentHeadroom
+                                            )
+                                            self.prefilledSegments = [
+                                                PromptSegment(role: "__multimodal__", content: "")
+                                            ]
                                         }
-                                        self.wrapper?.stopGeneration()
-                                        self.isGenerating = false
-                                        self.stats.ttftMs = finalTtftMs
-                                        self.stats.totalChunks = finalChunkCount
-                                        self.stats.chunksPerSec = chunksPerSec
-                                        PCLog.perf(
-                                            ttftMs: Int(finalTtftMs),
-                                            chunks: finalChunkCount,
-                                            chunksPerSec: chunksPerSec,
-                                            headroomMB: currentHeadroom
-                                        )
-                                        self.prefilledSegments = [
-                                            PromptSegment(role: "__multimodal__", content: "")
-                                        ]
                                         Self.cleanupTempFiles(tempFilesCopy)
+                                        continuation.finish(throwing: abortError)
                                     }
                                     return
                                 }
@@ -883,7 +910,7 @@ final class MiniCPMVBackend: InferenceService {
                         }
                     }
 
-                continuation.onTermination = { _ in
+                continuation.onTermination = { [weak self] _ in
                     state.c?.cancel()
                     let tempFilesCopy = state.tempFiles
                     Task { @MainActor [weak self] in
@@ -1064,32 +1091,24 @@ final class MiniCPMVBackend: InferenceService {
         frames: [CIImage]
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            // Gate: atomic capture-and-replace of tail. 锁覆盖 RMW 临界区,
-            // 不延伸到 Task body, 避免长时间持锁。
-            liveTxLock.lock()
-            let previousTail = liveTxTail
-            let myTask: Task<Void, Never> = Task { @MainActor [weak self] in
-                guard let self else {
-                    continuation.finish()
-                    return
+            enqueueLiveTxTail { previousTail in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        continuation.finish()
+                        return
+                    }
+                    if let previousTail {
+                        previousTail.cancel()
+                        await self.wrapper?.stopGenerationAndWait()
+                        await previousTail.value
+                    }
+                    await self.runLiveTransactionBody(
+                        userPrompt: userPrompt,
+                        frames: frames,
+                        continuation: continuation
+                    )
                 }
-                // Drain 前一笔: cancel-and-restart。
-                //   - Task.cancel() 把 isCancelled 信号传到 runLiveTransactionBody 的检查点
-                //   - stopGeneration() 让 in-flight cmtmd_loop 退出 (Task.isCancelled 进 loop top)
-                //   - await previousTail.value 等前一笔 body 完整 return (含 close-text drain)
-                if let previousTail {
-                    previousTail.cancel()
-                    self.wrapper?.stopGeneration()
-                    await previousTail.value
-                }
-                await self.runLiveTransactionBody(
-                    userPrompt: userPrompt,
-                    frames: frames,
-                    continuation: continuation
-                )
             }
-            liveTxTail = myTask
-            liveTxLock.unlock()
         }
     }
 
@@ -1156,7 +1175,7 @@ final class MiniCPMVBackend: InferenceService {
 
         state.c = w.$currentToken
             .dropFirst()
-            .sink { token in
+            .sink { [weak self] token in
                 if !token.content.isEmpty {
                     if state.ttftMs == nil {
                         state.ttftMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
@@ -1187,8 +1206,8 @@ final class MiniCPMVBackend: InferenceService {
                                     state.signalDone()
                                     return
                                 }
-                                self.wrapper?.stopGeneration()
                                 if let activeWrapper = self.wrapper {
+                                    await activeWrapper.stopGenerationAndWait()
                                     try? await activeWrapper.addTextInBackground(" ", role: "assistant")
                                 }
                                 self.isGenerating = false
@@ -1242,7 +1261,7 @@ final class MiniCPMVBackend: InferenceService {
                 }
             }
 
-        continuation.onTermination = { _ in
+        continuation.onTermination = { [weak self] _ in
             state.c?.cancel()
             let tempFilesCopy = state.tempFiles
             Task { @MainActor [weak self] in
@@ -1265,28 +1284,13 @@ final class MiniCPMVBackend: InferenceService {
                 // 已经处理过 — 避免双重 close-text 让第二份排在下一笔事务的 prefill 之后撞 ctx。
                 let skipCloseText = state.closeTextHandled
                 if !skipCloseText {
-                    // Live 模式 cancel: 停 decode 但 KV 保留 (用户打断不丢上下文)
-                    self.wrapper?.stopGeneration()
-                    self.isGenerating = false
-
-                    // 关键修复: cancel-during-decode 让 KV 里残留一个**没闭合的**
-                    // <|im_start|>assistant\n<think>\n\n</think>\n\n[少数已 decode token]
-                    //   ↑ 没有 <|im_end|> 结尾。
-                    // Live mode 跨轮复用 KV — 下次 generate 模型会把残缺的 assistant
-                    // turn 当"上轮没说完", 影响后续语义判断。
-                    //
-                    // 修法: 调 prefill_text(role="assistant", text=" ") —
-                    // mtmd-ios 内部把 assistant 角色格式化成 `{text}<|im_end|>\n`,
-                    // 等于给悬空 turn 补一个 close marker, KV 状态变干净。
-                    // 单空格是为了过 mtmd-ios 的 text.empty() 早期返回检查 (空字符串
-                    // 会返回 -1)。这一个空格的 token 对 attention 几乎无影响。
-                    //
-                    // 跟原版的差异: 改为 await 等 prefill_text 完成再 signalDone,
-                    // 不是 fire-and-forget Task。否则上游 gate 的 await previousTail.value
-                    // return 时 close-text 还在 global queue 排队, 下一笔 prefill_text
-                    // 进来就跟它撞 ctx — 闪退原因之一。
-                    if let w = self.wrapper {
-                        try? await w.addTextInBackground(" ", role: "assistant")
+                    // Live 模式 cancel: 先等待底层生成循环彻底退出，再通过串行队列补写闭合标记保留上下文
+                    if let activeWrapper = self.wrapper {
+                        await activeWrapper.stopGenerationAndWait()
+                        self.isGenerating = false
+                        try? await activeWrapper.addTextInBackground(" ", role: "assistant")
+                    } else {
+                        self.isGenerating = false
                     }
                     state.closeTextHandled = true
 
@@ -1383,7 +1387,7 @@ final class MiniCPMVBackend: InferenceService {
         //   - 显式 continuation.finish() 让消费端走出 for-try-await, 否则上游卡 15s 超时
         //   - 补 close-text 让 KV 状态干净给下一笔事务
         if Task.isCancelled && !state.completedSuccessfully && !state.closeTextHandled {
-            wrapper?.stopGeneration()
+            await w.stopGenerationAndWait()
             isGenerating = false
             try? await w.addTextInBackground(" ", role: "assistant")
             state.closeTextHandled = true

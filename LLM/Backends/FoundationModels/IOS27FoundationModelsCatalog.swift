@@ -1,7 +1,7 @@
 import Foundation
 import PhoneClawCore
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 import FoundationModels
 #endif
 
@@ -13,17 +13,18 @@ enum FoundationModelsCatalog {
             return []
         }
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, macOS 27.0, *) {
             return FoundationModelsRuntimeCatalog.availableModels
         }
-        #endif
-
         return []
+        #else
+        return []
+        #endif
     }
 }
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 @available(iOS 27.0, macOS 27.0, *)
 private enum FoundationModelsRuntimeCatalog {
     static var availableModels: [ModelDescriptor] {

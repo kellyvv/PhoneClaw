@@ -217,13 +217,7 @@ extension AgentEngine {
         toolResultSummary: String,
         toolResultDetail: String
     ) -> String {
-        guard usesGroundedSourcesContract(toolName) else {
-            return WebGroundedFallbackFormatter.format(
-                toolResultSummary: toolResultSummary,
-                toolResultDetail: toolResultDetail,
-                language: PromptLocale.current.language
-            )
-        }
+        _ = toolName
         return WebGroundedFallbackFormatter.format(
             toolResultSummary: toolResultSummary,
             toolResultDetail: toolResultDetail,

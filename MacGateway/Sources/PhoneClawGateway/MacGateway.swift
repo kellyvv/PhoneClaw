@@ -5,6 +5,13 @@ import PhoneClawRemoteProtocol
 // MARK: - Mac 网关（局域网服务端）
 
 enum GatewayCredentialStore {
+    static func loadPairedDeviceTokenResult(macID: String, deviceID: String) -> KeychainLoadResult {
+        KeychainCredentialStore.loadResult(
+            service: KeychainServiceNames.gatewayPairedDevices,
+            account: "\(macID)::\(deviceID)"
+        )
+    }
+
     static func loadPairedDeviceToken(macID: String, deviceID: String) -> String? {
         KeychainCredentialStore.load(
             service: KeychainServiceNames.gatewayPairedDevices,
@@ -114,12 +121,17 @@ final class MacGateway {
             guard let self else { conn.cancel(); return }
             var buf = buffer
             if let data, !data.isEmpty { buf.append(data) }
-            if let req = GatewayHTTPRequest.parse(buf) {
+            switch GatewayHTTPRequest.parseResult(buf) {
+            case .complete(let req):
                 Task { await self.proxy(req, to: conn) }
-            } else if isComplete || error != nil || buf.count > 8_000_000 {
-                conn.cancel()
-            } else {
-                self.receive(conn, buffer: buf)   // 还要更多
+            case .failure(let parseError):
+                self.sendStatus(conn, parseError.httpStatusCode, parseError.reasonPhrase)
+            case .incomplete:
+                if isComplete || error != nil || buf.count > 8_000_000 {
+                    conn.cancel()
+                } else {
+                    self.receive(conn, buffer: buf)   // 还要更多
+                }
             }
         }
     }
@@ -286,10 +298,30 @@ final class MacGateway {
     }
 
     private func markDeviceSeenIfAuthorized(token: String) -> Bool {
+        let candidate = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return false }
         let now = Date()
         var changed = false
         lock.lock()
-        guard let idx = paired.firstIndex(where: { $0.token == token }) else {
+        var matchedIndex = paired.firstIndex(where: { !$0.token.isEmpty && $0.token == candidate })
+        if matchedIndex == nil {
+            // 若启动时因钥匙串瞬态失败导致内存中尚未缓存 token，在此按需实时重试读取钥匙串，解锁后自动恢复。
+            for index in paired.indices where paired[index].token.isEmpty && paired[index].id.hasPrefix("device-") {
+                if case .value(let reloaded) = GatewayCredentialStore.loadPairedDeviceTokenResult(
+                    macID: macID,
+                    deviceID: paired[index].id
+                ) {
+                    let cleanReloaded = reloaded.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanReloaded.isEmpty {
+                        paired[index].token = cleanReloaded
+                        if matchedIndex == nil && cleanReloaded == candidate {
+                            matchedIndex = index
+                        }
+                    }
+                }
+            }
+        }
+        guard let idx = matchedIndex else {
             lock.unlock()
             return false
         }
@@ -311,9 +343,33 @@ final class MacGateway {
 
     /// 撤销一台设备的配对 (其 token 立即失效)。
     func revoke(token: String) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
         lock.lock()
-        let revoked = paired.filter { $0.token == token }
-        paired.removeAll { $0.token == token }
+        let revoked = paired.filter { $0.token == cleanToken }
+        guard !revoked.isEmpty else {
+            lock.unlock()
+            return
+        }
+        paired.removeAll { $0.token == cleanToken }
+        for device in revoked {
+            GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: device.id)
+        }
+        persistPairedLocked()
+        lock.unlock()
+        onPairedChanged?()
+    }
+
+    /// 按设备唯一标识撤销配对，兼容钥匙串瞬态未加载 token 时的精准移除。
+    func revoke(deviceID: String) {
+        guard !deviceID.isEmpty else { return }
+        lock.lock()
+        let revoked = paired.filter { $0.id == deviceID }
+        guard !revoked.isEmpty else {
+            lock.unlock()
+            return
+        }
+        paired.removeAll { $0.id == deviceID }
         for device in revoked {
             GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: device.id)
         }
@@ -350,37 +406,76 @@ final class MacGateway {
         "PhoneClaw.gateway.pairedDevices.\(macID)"
     }
 
-    private static func loadPaired(macID: String) -> [PairedDevice] {
-        guard let data = UserDefaults.standard.data(forKey: pairedDefaultsKey(macID: macID)),
+    static func loadPaired(macID: String, defaults: UserDefaults = .standard) -> [PairedDevice] {
+        guard let data = defaults.data(forKey: pairedDefaultsKey(macID: macID)),
               let list = try? JSONDecoder().decode([PairedDevice].self, from: data) else {
             return []
         }
         var migrated = false
-        let hydrated: [PairedDevice] = list.compactMap { device in
-            if let token = GatewayCredentialStore.loadPairedDeviceToken(macID: macID, deviceID: device.id),
-               !token.isEmpty {
-                return PairedDevice(id: device.id, name: device.name, pairedAt: device.pairedAt, lastSeenAt: device.lastSeenAt, token: token)
+        let hydrated: [PairedDevice] = list.map { device in
+            let loadResult = GatewayCredentialStore.loadPairedDeviceTokenResult(
+                macID: macID,
+                deviceID: device.id
+            )
+            if case .value(let token) = loadResult {
+                let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanToken.isEmpty {
+                    return PairedDevice(
+                        id: device.id,
+                        name: device.name,
+                        pairedAt: device.pairedAt,
+                        lastSeenAt: device.lastSeenAt,
+                        token: cleanToken
+                    )
+                }
             }
 
-            // Legacy rows used `id == token` and wrote that token to UserDefaults.
-            // Move it to Keychain and replace the persisted id with a non-secret id.
-            guard !device.id.hasPrefix("device-") else { return nil }
-            let token = device.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !token.isEmpty else { return nil }
+            // 已迁移的新格式设备（id 以 "device-" 开头）：遇到钥匙串瞬态失败甚至条目缺失时，
+            // 严禁将其从持久化列表中过滤删除，保留设备元数据以便钥匙串恢复后实时重读 token。
+            if device.id.hasPrefix("device-") {
+                return PairedDevice(
+                    id: device.id,
+                    name: device.name,
+                    pairedAt: device.pairedAt,
+                    lastSeenAt: device.lastSeenAt,
+                    token: ""
+                )
+            }
+
+            // 旧格式记录使用 `id == 明文 token` 存于 UserDefaults：
+            // 仅当成功写入钥匙串后才替换为非敏感 id 并回写擦除明文；若写入失败则保留原记录。
+            let legacyToken = device.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !legacyToken.isEmpty else {
+                return device
+            }
             let migratedID = "device-\(UUID().uuidString)"
-            GatewayCredentialStore.savePairedDeviceToken(token, macID: macID, deviceID: migratedID)
-            migrated = true
-            return PairedDevice(id: migratedID, name: device.name, pairedAt: device.pairedAt, lastSeenAt: device.lastSeenAt, token: token)
+            if GatewayCredentialStore.savePairedDeviceToken(legacyToken, macID: macID, deviceID: migratedID) {
+                migrated = true
+                return PairedDevice(
+                    id: migratedID,
+                    name: device.name,
+                    pairedAt: device.pairedAt,
+                    lastSeenAt: device.lastSeenAt,
+                    token: legacyToken
+                )
+            }
+            return PairedDevice(
+                id: device.id,
+                name: device.name,
+                pairedAt: device.pairedAt,
+                lastSeenAt: device.lastSeenAt,
+                token: legacyToken
+            )
         }
-        if migrated || hydrated.count != list.count {
-            savePaired(hydrated, macID: macID)
+        if migrated {
+            savePaired(hydrated, macID: macID, defaults: defaults)
         }
         return hydrated
     }
 
-    private static func savePaired(_ list: [PairedDevice], macID: String) {
+    private static func savePaired(_ list: [PairedDevice], macID: String, defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(data, forKey: pairedDefaultsKey(macID: macID))
+            defaults.set(data, forKey: pairedDefaultsKey(macID: macID))
         }
     }
 }
