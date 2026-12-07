@@ -233,6 +233,30 @@ final class ToolsAndWebRAGTests: XCTestCase {
         XCTAssertEqual(results[0].snippet, "Prefix On-device inference & RAG. Suffix")
         XCTAssertEqual(results[0].source, "bing-rss")
         XCTAssertEqual(results[0].publishedAt, "Mon, 07 Dec 2026 09:30:00 GMT")
+
+        // 紧邻分段 CDATA（转义 ]]>）、纯空白 CDATA pubDate、以及 <item> 内嵌套子元素的同名 <title> 不得覆写主标题
+        let edgeRSS = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+          <channel>
+            <item>
+              <title><![CDATA[Alpha]]]]><![CDATA[>Beta]]></title>
+              <media:content url="https://cdn.example.com/thumb.jpg">
+                <title><![CDATA[Thumbnail Caption Should Not Override]]></title>
+              </media:content>
+              <link><![CDATA[https://news.example.com/nested]]></link>
+              <description><![CDATA[Raw &amp; <em>styled</em> text]]></description>
+              <pubDate><![CDATA[   ]]></pubDate>
+            </item>
+          </channel>
+        </rss>
+        """
+        let edgeResults = WebTools.parseBingRSS(Data(edgeRSS.utf8), source: "bing-news-rss")
+        XCTAssertEqual(edgeResults.count, 1)
+        XCTAssertEqual(edgeResults[0].title, "Alpha]]>Beta")
+        XCTAssertEqual(edgeResults[0].url, "https://news.example.com/nested")
+        XCTAssertEqual(edgeResults[0].snippet, "Raw & styled text")
+        XCTAssertNil(edgeResults[0].publishedAt)
     }
 
     // MARK: - 3. ToolRegistry 分发、契约校验与权限查询

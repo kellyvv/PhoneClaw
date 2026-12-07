@@ -192,11 +192,36 @@ final class RuntimeScannerAndLoadersTests: XCTestCase {
         try sectionOnlyToml.write(to: codexDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         XCTAssertEqual(CodexCLIModelListLoader.load(homeDirectory: home), [])
 
-        // 5) 双反斜杠结尾的双引号值与转义引号边界：必须正确剥离行尾注释而不把闭合引号误判为转义
+        // 5) 双反斜杠结尾的双引号值与转义引号边界：必须正确剥离行尾注释并按 TOML 语义反转义基本字符串
         let escapedBackslashToml = #"""
         model = "foo\\" # trailing comment after escaped backslash
         """#
         try escapedBackslashToml.write(to: codexDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(CodexCLIModelListLoader.load(homeDirectory: home), [
+            CodexCLIModelOption(id: #"foo\"#, title: #"foo\"#, priority: 0),
+        ])
+
+        // 6) 双引号内含尾部单引号或转义引号时，不得被贪婪 trimmingCharacters 误删，且单引号字面量保持原样不反转义
+        let trailingSingleQuoteToml = #"""
+        model = "foo'" # keep inner single quote
+        """#
+        try trailingSingleQuoteToml.write(to: codexDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(CodexCLIModelListLoader.load(homeDirectory: home), [
+            CodexCLIModelOption(id: "foo'", title: "foo'", priority: 0),
+        ])
+
+        let escapedQuoteToml = #"""
+        model = "gpt-5\"beta" # escaped double quote
+        """#
+        try escapedQuoteToml.write(to: codexDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(CodexCLIModelListLoader.load(homeDirectory: home), [
+            CodexCLIModelOption(id: #"gpt-5"beta"#, title: #"gpt-5"beta"#, priority: 0),
+        ])
+
+        let literalBackslashToml = #"""
+        model = 'foo\\' # literal string keeps both backslashes
+        """#
+        try literalBackslashToml.write(to: codexDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         XCTAssertEqual(CodexCLIModelListLoader.load(homeDirectory: home), [
             CodexCLIModelOption(id: #"foo\\"#, title: #"foo\\"#, priority: 0),
         ])
@@ -237,6 +262,16 @@ final class RuntimeScannerAndLoadersTests: XCTestCase {
         XCTAssertEqual(
             CodexCLIModelListLoader.stripTOMLInlineComment(#"model = 'say "hi#1"' # comment"#),
             #"model = 'say "hi#1"' "#
+        )
+
+        // 单行三引号字面量 / 基本字符串内部包含单个引号与 # 不得提前截断
+        XCTAssertEqual(
+            CodexCLIModelListLoader.stripTOMLInlineComment(##"model = """foo " # still inside""" # real comment"##),
+            ##"model = """foo " # still inside""" "##
+        )
+        XCTAssertEqual(
+            CodexCLIModelListLoader.stripTOMLInlineComment(##"model = '''foo ' # still inside''' # real comment"##),
+            ##"model = '''foo ' # still inside''' "##
         )
     }
 

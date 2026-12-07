@@ -454,6 +454,135 @@ final class StubURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+final class StreamingStubURLProtocol: URLProtocol {
+    final class Responder: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var proto: StreamingStubURLProtocol?
+        private var terminated = false
+        private var cancelHandler: (@Sendable () -> Void)?
+
+        init(proto: StreamingStubURLProtocol) {
+            self.proto = proto
+        }
+
+        var isTerminated: Bool {
+            lock.withLock { terminated }
+        }
+
+        func setCancelHandler(_ handler: @escaping @Sendable () -> Void) {
+            let callImmediately: Bool = lock.withLock {
+                if terminated { return true }
+                cancelHandler = handler
+                return false
+            }
+            if callImmediately {
+                handler()
+            }
+        }
+
+        func sendResponse(_ response: HTTPURLResponse) {
+            lock.withLock {
+                guard !terminated, let proto, let client = proto.client else { return }
+                client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+        }
+
+        func sendData(_ data: Data) {
+            guard !data.isEmpty else { return }
+            lock.withLock {
+                guard !terminated, let proto, let client = proto.client else { return }
+                client.urlProtocol(proto, didLoad: data)
+            }
+        }
+
+        func finish() {
+            lock.withLock {
+                guard !terminated, let proto, let client = proto.client else { return }
+                terminated = true
+                cancelHandler = nil
+                client.urlProtocolDidFinishLoading(proto)
+            }
+        }
+
+        func fail(_ error: Error) {
+            lock.withLock {
+                guard !terminated, let proto, let client = proto.client else { return }
+                terminated = true
+                cancelHandler = nil
+                client.urlProtocol(proto, didFailWithError: error)
+            }
+        }
+
+        func cancelFromStopLoading() {
+            let handler: (@Sendable () -> Void)? = lock.withLock {
+                guard !terminated else { return nil }
+                terminated = true
+                let h = cancelHandler
+                cancelHandler = nil
+                return h
+            }
+            handler?()
+        }
+    }
+
+    typealias StreamHandler = @Sendable (URLRequest, Responder) -> Void
+
+    private static let lock = NSLock()
+    private static var handlersByHost: [String: StreamHandler] = [:]
+    private let responderLock = NSLock()
+    private var activeResponder: Responder?
+
+    static func register(host: String, handler: @escaping StreamHandler) {
+        lock.withLock {
+            handlersByHost[host] = handler
+        }
+    }
+
+    static func unregister(host: String) {
+        _ = lock.withLock {
+            handlersByHost.removeValue(forKey: host)
+        }
+    }
+
+    static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StreamingStubURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        let handler: StreamHandler? = Self.lock.withLock { Self.handlersByHost[host] }
+        let responder = Responder(proto: self)
+        responderLock.withLock { activeResponder = responder }
+        guard let handler else {
+            responder.fail(URLError(.cannotFindHost))
+            return
+        }
+        let req = request
+        DispatchQueue.global(qos: .userInitiated).async {
+            handler(req, responder)
+        }
+    }
+
+    override func stopLoading() {
+        let responder = responderLock.withLock { () -> Responder? in
+            let current = activeResponder
+            activeResponder = nil
+            return current
+        }
+        responder?.cancelFromStopLoading()
+    }
+}
+
 // MARK: - 确定性人工时钟（供 VoiceTurnController 注入）
 
 final class ManualSleeper: Sleeper, @unchecked Sendable {
@@ -570,31 +699,57 @@ final class LockedBox<Value>: @unchecked Sendable {
 final class AsyncSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var signaled = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     func signal() {
-        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+        let toResume: [CheckedContinuation<Bool, Never>] = lock.withLock {
             if signaled { return [] }
             signaled = true
-            let copy = waiters
+            let copy = waiters.map(\.continuation)
             waiters.removeAll()
             return copy
         }
         for waiter in toResume {
-            waiter.resume()
+            waiter.resume(returning: true)
         }
     }
 
     func wait() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let shouldResume: Bool = lock.withLock {
-                if signaled { return true }
-                waiters.append(continuation)
-                return false
+        _ = await wait(timeoutSeconds: nil)
+    }
+
+    @discardableResult
+    func wait(timeoutSeconds: TimeInterval?) async -> Bool {
+        let waiterID = UUID()
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    let shouldResume: Bool = self.lock.withLock {
+                        if self.signaled { return true }
+                        self.waiters.append((id: waiterID, continuation: continuation))
+                        return false
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: true)
+                    }
+                }
             }
-            if shouldResume {
-                continuation.resume()
+            if let timeoutSeconds {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(max(0, timeoutSeconds) * 1_000_000_000))
+                    let timedOutWaiter: CheckedContinuation<Bool, Never>? = self.lock.withLock {
+                        guard let idx = self.waiters.firstIndex(where: { $0.id == waiterID }) else {
+                            return nil
+                        }
+                        return self.waiters.remove(at: idx).continuation
+                    }
+                    timedOutWaiter?.resume(returning: false)
+                    return false
+                }
             }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
         }
     }
 }

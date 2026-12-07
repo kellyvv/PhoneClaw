@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import Observation
 import PhoneClawCore
 import XCTest
 @testable import PhoneClaw
@@ -8,6 +9,7 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
 
     private var tempDirs: [URL] = []
     private var registeredStubHosts: [String] = []
+    private var registeredStreamingStubHosts: [String] = []
     private var savedRemoteEndpoint: String?
     private var savedRemoteModelName: String?
 
@@ -28,6 +30,10 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
             StubURLProtocol.unregister(host: host)
         }
         registeredStubHosts.removeAll()
+        for host in registeredStreamingStubHosts {
+            StreamingStubURLProtocol.unregister(host: host)
+        }
+        registeredStreamingStubHosts.removeAll()
         if let savedRemoteEndpoint {
             UserDefaults.standard.set(savedRemoteEndpoint, forKey: RemoteInferenceService.endpointDefaultsKey)
         } else {
@@ -471,6 +477,91 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: preexistingURL), Data("preexisting".utf8))
     }
 
+    func testZipExtractorRestoresPreexistingFileWhenLaterEntryFailsCRC32() throws {
+        let dir = try makeTempDir()
+        let destURL = dir.appendingPathComponent("restore-out", isDirectory: true)
+        try FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+
+        let existingFile = destURL.appendingPathComponent("existing.txt")
+        let originalContent = Data("original-v1-content".utf8)
+        try originalContent.write(to: existingFile)
+
+        let overwrittenContent = Data("overwritten-v2-content".utf8)
+        let badPayload = Data("corrupted-entry-payload".utf8)
+        let archiveURL = dir.appendingPathComponent("partial-overwrite.zip")
+        try buildZipArchive(entries: [
+            ZipBuilderEntry(name: "existing.txt", method: 0, payload: overwrittenContent, uncompressedSize: overwrittenContent.count),
+            ZipBuilderEntry(
+                name: "later/corrupt.bin",
+                method: 0,
+                payload: badPayload,
+                uncompressedSize: badPayload.count,
+                crc32: ZipExtractor.crc32Checksum(of: badPayload) ^ 0xDEAD_BEEF
+            ),
+        ]).write(to: archiveURL)
+
+        XCTAssertThrowsError(try ZipExtractor.extract(at: archiveURL, to: destURL)) { error in
+            guard case ZipExtractorError.extractionFailed(let reason) = error else {
+                return XCTFail("Expected extractionFailed, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("CRC-32"))
+        }
+
+        // 覆盖过的既有文件必须恢复原内容，且新目录不得残留
+        XCTAssertEqual(try Data(contentsOf: existingFile), originalContent)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("later").path))
+    }
+
+    func testZipExtractorRejectsDeflateStreamExceedingDeclaredUncompressedSizeAndSupportsDataDescriptor() throws {
+        let dir = try makeTempDir()
+        let destURL = dir.appendingPathComponent("deflate-edge-out", isDirectory: true)
+
+        // 1) 伪造 uncompressedSize 小于真实解压长度，且把 CDH CRC-32 伪造成前 10 字节的 CRC-32 → 必须拦截溢出解压流
+        let fullPlain = Data("0123456789EXTRA_TRAILING_BYTES".utf8)
+        let fullDeflated = try rawDeflate(fullPlain)
+        let forgedPrefix = fullPlain.prefix(10)
+        let overflowArchiveURL = dir.appendingPathComponent("deflate-overflow.zip")
+        try buildZipArchive(entries: [
+            ZipBuilderEntry(
+                name: "forged.bin",
+                method: 8,
+                payload: fullDeflated,
+                uncompressedSize: forgedPrefix.count,
+                crc32: ZipExtractor.crc32Checksum(of: Data(forgedPrefix))
+            ),
+        ]).write(to: overflowArchiveURL)
+
+        XCTAssertThrowsError(try ZipExtractor.extract(at: overflowArchiveURL, to: destURL)) { error in
+            guard case ZipExtractorError.extractionFailed = error else {
+                return XCTFail("Expected extractionFailed for deflate stream exceeding declared size, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("forged.bin").path))
+
+        // 2) PKWARE data descriptor 模式（flag bit 3 = 0x0008，LFH 的 CRC/sizes 全为 0，仅 CDH 携带真实 CRC/sizes）+ >2MB DEFLATE 负载
+        var largePlain = Data(capacity: 2_200_000)
+        let block = Data("PhoneClaw-Large-Model-Block-0123456789abcdef\n".utf8)
+        while largePlain.count < 2_200_000 {
+            largePlain.append(block)
+        }
+        let largeDeflated = try rawDeflate(largePlain)
+        let ddArchiveURL = dir.appendingPathComponent("data-descriptor.zip")
+        try buildZipArchive(entries: [
+            ZipBuilderEntry(
+                name: "model/weights.bin",
+                method: 8,
+                payload: largeDeflated,
+                uncompressedSize: largePlain.count,
+                crc32: ZipExtractor.crc32Checksum(of: largePlain),
+                flags: 0x0008,
+                useDataDescriptor: true
+            ),
+        ]).write(to: ddArchiveURL)
+
+        try ZipExtractor.extract(at: ddArchiveURL, to: destURL)
+        XCTAssertEqual(try Data(contentsOf: destURL.appendingPathComponent("model/weights.bin")), largePlain)
+    }
+
     func testPhoneClawAppUnitTestHostDetection() {
         // 当前运行在 XCTest 宿主进程中，必须识别为单元测试宿主模式以隔离后台 ContentView/AgentEngine 启动
         XCTAssertTrue(PhoneClawApp.isRunningUnitTestHost())
@@ -740,6 +831,347 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
         XCTAssertFalse(service.isLoading)
     }
 
+    func testRemoteInferenceServiceCancelDuringLoadAndUnloadAsyncNeverWedgesState() async throws {
+        let host = "remote-lifecycle-\(UUID().uuidString.prefix(8).lowercased()).test"
+        registeredStreamingStubHosts.append(host)
+
+        let streamStarted = AsyncSignal()
+        let streamCancelled = AsyncSignal()
+        let allowStreamRelease = AsyncSignal()
+        let onStreamCancelHook = LockedBox<(@Sendable () -> Void)?>(nil)
+        let prepareEntered = AsyncSignal()
+        let allowPrepareFinish = AsyncSignal()
+
+        StreamingStubURLProtocol.register(host: host) { request, responder in
+            let url = request.url!
+            if url.path == "/v1/models" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data("{\"data\":[]}".utf8))
+                responder.finish()
+                return
+            }
+            if url.path == "/v1/model/prepare" {
+                prepareEntered.signal()
+                let sem = DispatchSemaphore(value: 0)
+                responder.setCancelHandler { sem.signal() }
+                Task {
+                    await allowPrepareFinish.wait()
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 3)
+                guard !responder.isTerminated else { return }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data("{\"status\":\"loaded\"}".utf8))
+                responder.finish()
+                return
+            }
+            if url.path == "/v1/chat/completions" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data("data: {\"choices\":[{\"delta\":{\"content\":\"chunk-1\"}}]}\n".utf8))
+                streamStarted.signal()
+                let sem = DispatchSemaphore(value: 0)
+                responder.setCancelHandler {
+                    onStreamCancelHook.value?()
+                    streamCancelled.signal()
+                    sem.signal()
+                }
+                Task {
+                    await allowStreamRelease.wait()
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 3)
+                if !responder.isTerminated {
+                    responder.sendData(Data("data: [DONE]\n".utf8))
+                    responder.finish()
+                }
+                return
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            responder.sendResponse(resp)
+            responder.finish()
+        }
+
+        // 1) load(modelID:) 在途时调用 cancel()，绝对不得把 isLoading 永久卡死在 true
+        let resolverEntered = AsyncSignal()
+        let releaseResolver = AsyncSignal()
+        let service1 = RemoteInferenceService(
+            baseURL: nil,
+            remoteModelName: "",
+            authToken: nil,
+            urlSession: StreamingStubURLProtocol.makeSession()
+        )
+        service1.endpointResolver = { _ in
+            resolverEntered.signal()
+            await releaseResolver.wait()
+            return (URL(string: "http://\(host):11434/v1")!, "tok-1", "ollama/qwen3:8b")
+        }
+        allowPrepareFinish.signal()
+
+        let loadTask1 = Task {
+            try await service1.load(modelID: "remote::mac-1::ollama/qwen3:8b")
+        }
+        await resolverEntered.wait()
+        XCTAssertTrue(service1.isLoading)
+
+        service1.cancel()
+        releaseResolver.signal()
+        try await loadTask1.value
+        XCTAssertFalse(service1.isLoading, "cancel() during load must never wedge isLoading == true")
+        XCTAssertTrue(service1.isLoaded)
+
+        // 2) 中途流式生成时并发触发 unloadAsync() + cancel()：unloadAsync 返回后 isLoaded 必须为 false 且 statusMessage 清空
+        let stream = service1.generate(prompt: "<|turn>user\nhi<turn|>\n<|turn>model\n")
+        let receivedFirst = AsyncSignal()
+        let consumerTask = Task { () -> [String] in
+            var chunks: [String] = []
+            for try await chunk in stream {
+                chunks.append(chunk)
+                receivedFirst.signal()
+            }
+            return chunks
+        }
+        await streamStarted.wait()
+        await receivedFirst.wait()
+        XCTAssertTrue(service1.isGenerating)
+
+        // 保证 cancel() 确定性地插队在 unloadAsync() 挂起等待 taskToCancel?.value 期间执行
+        onStreamCancelHook.value = {
+            service1.cancel()
+        }
+        let unloadTask = Task {
+            await service1.unloadAsync()
+        }
+        let didCancelStream = await streamCancelled.wait(timeoutSeconds: 3.0)
+        XCTAssertTrue(didCancelStream, "unloadAsync must terminate the active streaming HTTP request")
+        allowStreamRelease.signal()
+        await unloadTask.value
+        let received = try await consumerTask.value
+        XCTAssertEqual(received, ["chunk-1"])
+        XCTAssertFalse(service1.isLoaded, "cancel() interleaved with unloadAsync() must never leave isLoaded == true")
+        XCTAssertFalse(service1.isLoading)
+        XCTAssertFalse(service1.isGenerating)
+        XCTAssertEqual(service1.statusMessage, "")
+    }
+
+    func testRemoteInferenceServiceSupersededLoadDoesNotClobberStatusAndTaskCancelThrowsCancellationError() async throws {
+        let host = "remote-stale-\(UUID().uuidString.prefix(8).lowercased()).test"
+        registeredStreamingStubHosts.append(host)
+
+        let modelsGate = LockedBox(false)
+        let modelsEntered = AsyncSignal()
+        let prepareEntered = AsyncSignal()
+        let releasePrepare = AsyncSignal()
+
+        StreamingStubURLProtocol.register(host: host) { request, responder in
+            let url = request.url!
+            if url.path == "/v1/models" {
+                if modelsGate.value {
+                    modelsEntered.signal()
+                    let sem = DispatchSemaphore(value: 0)
+                    responder.setCancelHandler { sem.signal() }
+                    _ = sem.wait(timeout: .now() + 3)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data("{\"data\":[]}".utf8))
+                responder.finish()
+                return
+            }
+            if url.path == "/v1/model/prepare" {
+                prepareEntered.signal()
+                let sem = DispatchSemaphore(value: 0)
+                Task {
+                    await releasePrepare.wait()
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 3)
+                guard !responder.isTerminated else { return }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data("{\"status\":\"loaded\"}".utf8))
+                responder.finish()
+                return
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            responder.sendResponse(resp)
+            responder.finish()
+        }
+
+        let service = RemoteInferenceService(
+            baseURL: URL(string: "http://\(host):11434/v1"),
+            remoteModelName: "ollama/qwen3:8b",
+            authToken: "tok-stale",
+            urlSession: StreamingStubURLProtocol.makeSession()
+        )
+
+        // 1) load 在 /v1/model/prepare 期间被 unload() 抢占，prepare 延迟返回 200 不得覆写 statusMessage
+        let staleLoad = Task {
+            try await service.load(modelID: "remote::mac-a::ollama/qwen3:8b")
+        }
+        await prepareEntered.wait()
+        service.unload()
+        XCTAssertEqual(service.statusMessage, "")
+
+        releasePrepare.signal()
+        do {
+            try await staleLoad.value
+            XCTFail("Expected CancellationError for superseded load")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertFalse(service.isLoaded)
+        XCTAssertFalse(service.isLoading)
+        XCTAssertEqual(service.statusMessage, "", "Superseded load must never overwrite unloaded statusMessage")
+
+        // 2) 外部 Task.cancel() 取消在途 /v1/models 探测时必须抛出 CancellationError 而非 RemoteInferenceError.unreachable
+        modelsGate.value = true
+        let cancelledLoad = Task {
+            try await service.load(modelID: "remote::mac-a::ollama/qwen3:8b")
+        }
+        await modelsEntered.wait()
+        cancelledLoad.cancel()
+        do {
+            try await cancelledLoad.value
+            XCTFail("Expected CancellationError when load task is cancelled")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertFalse(service.isLoading)
+        XCTAssertFalse(service.isLoaded)
+    }
+
+    func testRemoteInferenceServiceOverlappingStreamsPreserveNewerStatsAndEmitObservationUpdates() async throws {
+        let host = "remote-obs-\(UUID().uuidString.prefix(8).lowercased()).test"
+        registeredStreamingStubHosts.append(host)
+
+        let requestIndex = LockedBox(0)
+        let firstStreamEntered = AsyncSignal()
+        let firstStreamCancelled = AsyncSignal()
+        let allowFirstFinish = AsyncSignal()
+
+        StreamingStubURLProtocol.register(host: host) { request, responder in
+            let url = request.url!
+            if url.path == "/v1/models" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data("{\"data\":[]}".utf8))
+                responder.finish()
+                return
+            }
+            if url.path == "/v1/model/prepare" {
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                responder.sendResponse(resp)
+                responder.finish()
+                return
+            }
+            if url.path == "/v1/chat/completions" {
+                let idx = requestIndex.withValue { count -> Int in
+                    count += 1
+                    return count
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+                responder.sendResponse(resp)
+                if idx == 1 {
+                    firstStreamEntered.signal()
+                    let sem = DispatchSemaphore(value: 0)
+                    responder.setCancelHandler {
+                        firstStreamCancelled.signal()
+                        sem.signal()
+                    }
+                    Task {
+                        await allowFirstFinish.wait()
+                        sem.signal()
+                    }
+                    _ = sem.wait(timeout: .now() + 3)
+                    if !responder.isTerminated {
+                        responder.sendData(Data("data: [DONE]\n".utf8))
+                        responder.finish()
+                    }
+                    return
+                }
+                let sse = [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}",
+                    "data: [DONE]",
+                    "",
+                ].joined(separator: "\n")
+                responder.sendData(Data(sse.utf8))
+                responder.finish()
+                return
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            responder.sendResponse(resp)
+            responder.finish()
+        }
+
+        let service = RemoteInferenceService(
+            baseURL: nil,
+            remoteModelName: "ollama/qwen3:8b",
+            authToken: "tok-obs",
+            urlSession: StreamingStubURLProtocol.makeSession()
+        )
+
+        // 1) 验证 @Observable withObservationTracking 真实触发属性变更通知
+        let baseURLChanged = AsyncSignal()
+        withObservationTracking {
+            _ = service.baseURL
+        } onChange: {
+            baseURLChanged.signal()
+        }
+        service.baseURL = URL(string: "http://\(host):11434/v1")
+        await baseURLChanged.wait()
+
+        let isLoadedChanged = AsyncSignal()
+        let statusChanged = AsyncSignal()
+        withObservationTracking {
+            _ = service.isLoaded
+        } onChange: {
+            isLoadedChanged.signal()
+        }
+        withObservationTracking {
+            _ = service.statusMessage
+        } onChange: {
+            statusChanged.signal()
+        }
+        try await service.load(modelID: "remote::mac-obs::ollama/qwen3:8b")
+        await isLoadedChanged.wait()
+        await statusChanged.wait()
+
+        // 2) 重叠流：stream 1 挂起期间直接启动 stream 2 → 必须取消旧流，且旧流退场绝不得把新流 stats.totalChunks 覆盖回 0
+        let statsChanged = AsyncSignal()
+        withObservationTracking {
+            _ = service.stats
+        } onChange: {
+            statsChanged.signal()
+        }
+
+        let stream1 = service.generate(prompt: "<|turn>user\nfirst<turn|>\n<|turn>model\n")
+        let task1 = Task {
+            for try await _ in stream1 {}
+        }
+        await firstStreamEntered.wait()
+
+        let stream2 = service.generate(prompt: "<|turn>user\nsecond<turn|>\n<|turn>model\n")
+        var stream2Output = ""
+        for try await chunk in stream2 {
+            stream2Output += chunk
+        }
+        let firstWasCancelled = await firstStreamCancelled.wait(timeoutSeconds: 3.0)
+        XCTAssertTrue(firstWasCancelled, "Starting a second stream must cancel the superseded stream task")
+        allowFirstFinish.signal()
+        _ = try? await task1.value
+        let didObserveStats = await statsChanged.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(didObserveStats)
+
+        XCTAssertEqual(stream2Output, "AB")
+        XCTAssertEqual(service.stats.totalChunks, 2, "Superseded stream teardown must not clobber newer stream stats")
+        XCTAssertFalse(service.isGenerating)
+    }
+
     // MARK: - ZIP Binary Builder Helpers
 
     private struct ZipBuilderEntry {
@@ -750,6 +1182,7 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
         var crc32: UInt32? = nil
         var flags: UInt16 = 0
         var externalAttributes: UInt32 = 0
+        var useDataDescriptor: Bool = false
     }
 
     private func buildZipArchive(entries: [ZipBuilderEntry]) -> Data {
@@ -760,6 +1193,9 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
             let nameData = Data(entry.name.utf8)
             let localOffset = UInt32(archive.count)
             let resolvedCRC32 = entry.crc32 ?? ZipExtractor.crc32Checksum(of: entry.payload)
+            let lfhCRC32: UInt32 = entry.useDataDescriptor ? 0 : resolvedCRC32
+            let lfhCompSize: UInt32 = entry.useDataDescriptor ? 0 : UInt32(entry.payload.count)
+            let lfhUncompSize: UInt32 = entry.useDataDescriptor ? 0 : UInt32(entry.uncompressedSize)
 
             // Local File Header (30 bytes + name)
             appendUInt32LE(0x04034b50, to: &archive)
@@ -768,13 +1204,19 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
             appendUInt16LE(entry.method, to: &archive)            // compression method
             appendUInt16LE(0, to: &archive)                       // mod time
             appendUInt16LE(0, to: &archive)                       // mod date
-            appendUInt32LE(resolvedCRC32, to: &archive)           // crc32
-            appendUInt32LE(UInt32(entry.payload.count), to: &archive)
-            appendUInt32LE(UInt32(entry.uncompressedSize), to: &archive)
+            appendUInt32LE(lfhCRC32, to: &archive)                // crc32
+            appendUInt32LE(lfhCompSize, to: &archive)
+            appendUInt32LE(lfhUncompSize, to: &archive)
             appendUInt16LE(UInt16(nameData.count), to: &archive)
             appendUInt16LE(0, to: &archive)                       // extra len
             archive.append(nameData)
             archive.append(entry.payload)
+            if entry.useDataDescriptor {
+                appendUInt32LE(0x08074b50, to: &archive)
+                appendUInt32LE(resolvedCRC32, to: &archive)
+                appendUInt32LE(UInt32(entry.payload.count), to: &archive)
+                appendUInt32LE(UInt32(entry.uncompressedSize), to: &archive)
+            }
 
             // Central Directory Header (46 bytes + name)
             appendUInt32LE(0x02014b50, to: &centralDirectory)

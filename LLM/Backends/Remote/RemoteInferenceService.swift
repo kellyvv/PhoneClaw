@@ -180,6 +180,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
     @ObservationIgnored private var _streamTask: Task<Void, Never>?
     @ObservationIgnored private var _activeStreamID: UUID?
     @ObservationIgnored private var _loadGeneration: UInt64 = 0
+    @ObservationIgnored private var _streamGeneration: UInt64 = 0
     @ObservationIgnored private let session: URLSession
 
     nonisolated private func withStateLock<T>(_ body: () -> T) -> T {
@@ -188,19 +189,56 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
         return body()
     }
 
-    nonisolated private func bumpLoadGeneration() -> UInt64 {
-        withStateLock {
-            _loadGeneration &+= 1
-            return _loadGeneration
-        }
-    }
-
     nonisolated private func currentLoadGeneration() -> UInt64 {
         withStateLock { _loadGeneration }
     }
 
     nonisolated private func isCurrentLoadGeneration(_ generation: UInt64) -> Bool {
         withStateLock { _loadGeneration == generation }
+    }
+
+    nonisolated private func currentStreamGeneration() -> UInt64 {
+        withStateLock { _streamGeneration }
+    }
+
+    nonisolated private func isCurrentStreamGeneration(_ generation: UInt64) -> Bool {
+        withStateLock { _streamGeneration == generation }
+    }
+
+    nonisolated private func isActiveStream(_ streamID: UUID) -> Bool {
+        withStateLock { _activeStreamID == streamID }
+    }
+
+    private func setStatusMessage(_ message: String, ifLoadGeneration generation: UInt64) {
+        guard isCurrentLoadGeneration(generation) else { return }
+        withMutation(keyPath: \.statusMessage) {
+            withStateLock {
+                guard _loadGeneration == generation else { return }
+                _statusMessage = message
+            }
+        }
+    }
+
+    private func commitResolvedEndpoint(
+        baseURL newBaseURL: URL?,
+        authToken newAuthToken: String?,
+        modelName newModelName: String,
+        ifLoadGeneration generation: UInt64
+    ) -> (baseURL: URL?, authToken: String?, modelName: String)? {
+        guard isCurrentLoadGeneration(generation), !Task.isCancelled else { return nil }
+        return withMutation(keyPath: \.baseURL) {
+            withMutation(keyPath: \.authToken) {
+                withMutation(keyPath: \.remoteModelName) {
+                    withStateLock { () -> (URL?, String?, String)? in
+                        guard _loadGeneration == generation, !Task.isCancelled else { return nil }
+                        _baseURL = newBaseURL
+                        _authToken = newAuthToken
+                        _remoteModelName = newModelName
+                        return (_baseURL, _authToken, _remoteModelName)
+                    }
+                }
+            }
+        }
     }
     private static let defaultRemoteContextBudgetTokens = 8192
 
@@ -245,21 +283,31 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
     /// 远程模型没有「加载」概念 —— 刷新配置 + 确认网关可达即视为已加载。
     func load(modelID: String) async throws {
-        let generation = withMutation(keyPath: \.isLoaded) {
+        let (generation, previousStreamTask) = withMutation(keyPath: \.isLoaded) {
             withMutation(keyPath: \.isLoading) {
-                withStateLock { () -> UInt64 in
-                    _loadGeneration &+= 1
-                    _isLoaded = false
-                    _isLoading = true
-                    return _loadGeneration
+                withMutation(keyPath: \.isGenerating) {
+                    withStateLock { () -> (UInt64, Task<Void, Never>?) in
+                        _loadGeneration &+= 1
+                        _streamGeneration &+= 1
+                        _isLoaded = false
+                        _isLoading = true
+                        _isGenerating = false
+                        _activeStreamID = nil
+                        let task = _streamTask
+                        _streamTask = nil
+                        return (_loadGeneration, task)
+                    }
                 }
             }
         }
+        previousStreamTask?.cancel()
         defer {
-            withMutation(keyPath: \.isLoading) {
-                withStateLock {
-                    if _loadGeneration == generation {
-                        _isLoading = false
+            if isCurrentLoadGeneration(generation) {
+                withMutation(keyPath: \.isLoading) {
+                    withStateLock {
+                        if _loadGeneration == generation {
+                            _isLoading = false
+                        }
                     }
                 }
             }
@@ -267,43 +315,57 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
         // P0：用户可能刚在设置里改了地址 / 模型名，每次 load 重新取。
         // 优先用注入的 resolver (从绑定解析 endpoint/token/model);否则回退 UserDefaults (P0)。
+        let targetSnapshot: (baseURL: URL?, authToken: String?, modelName: String)?
         if let resolver = endpointResolver {
             let resolved = await resolver(modelID)
             guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
                 throw CancellationError()
             }
             if let r = resolved {
-                baseURL = r.url
-                authToken = r.token
-                remoteModelName = r.modelName
+                targetSnapshot = commitResolvedEndpoint(
+                    baseURL: r.url,
+                    authToken: r.token,
+                    modelName: r.modelName,
+                    ifLoadGeneration: generation
+                )
             } else if modelID.hasPrefix("remote::") {
                 // 已配置绑定解析器却无法解析目标 remote:: 模型时，清除陈旧端点避免静默串台到上一台 Mac。
-                baseURL = nil
-                authToken = nil
-                remoteModelName = ""
+                guard commitResolvedEndpoint(
+                    baseURL: nil,
+                    authToken: nil,
+                    modelName: "",
+                    ifLoadGeneration: generation
+                ) != nil else {
+                    throw CancellationError()
+                }
                 throw RemoteInferenceError.notConfigured
             } else {
-                baseURL = RemoteInferenceService.storedEndpoint() ?? baseURL
-                if remoteModelName.isEmpty {
-                    remoteModelName = RemoteInferenceService.storedModelName()
+                let fallback = withStateLock { () -> (URL?, String?, String) in
+                    let url = RemoteInferenceService.storedEndpoint() ?? _baseURL
+                    let name = _remoteModelName.isEmpty ? RemoteInferenceService.storedModelName() : _remoteModelName
+                    return (url, _authToken, name)
                 }
+                targetSnapshot = commitResolvedEndpoint(
+                    baseURL: fallback.0,
+                    authToken: fallback.1,
+                    modelName: fallback.2,
+                    ifLoadGeneration: generation
+                )
             }
         } else {
-            guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
-                throw CancellationError()
+            let fallback = withStateLock { () -> (URL?, String?, String) in
+                let url = RemoteInferenceService.storedEndpoint() ?? _baseURL
+                let name = _remoteModelName.isEmpty ? RemoteInferenceService.storedModelName() : _remoteModelName
+                return (url, _authToken, name)
             }
-            baseURL = RemoteInferenceService.storedEndpoint() ?? baseURL
-            if remoteModelName.isEmpty {
-                remoteModelName = RemoteInferenceService.storedModelName()
-            }
+            targetSnapshot = commitResolvedEndpoint(
+                baseURL: fallback.0,
+                authToken: fallback.1,
+                modelName: fallback.2,
+                ifLoadGeneration: generation
+            )
         }
 
-        let targetSnapshot: (baseURL: URL?, authToken: String?, modelName: String)? = withStateLock {
-            guard _loadGeneration == generation, !Task.isCancelled else {
-                return nil
-            }
-            return (_baseURL, _authToken, _remoteModelName)
-        }
         guard let targetSnapshot else {
             throw CancellationError()
         }
@@ -313,16 +375,23 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
         let resolvedAuthToken = targetSnapshot.authToken
         let resolvedModelName = targetSnapshot.modelName
 
-        statusMessage = tr("正在连接 Mac · \(resolvedModelName)", "Connecting to Mac · \(resolvedModelName)", "Mac に接続中 · \(resolvedModelName)")
-        try await pingReachable(resolvedBaseURL, authToken: resolvedAuthToken)
+        setStatusMessage(
+            tr("正在连接 Mac · \(resolvedModelName)", "Connecting to Mac · \(resolvedModelName)", "Mac に接続中 · \(resolvedModelName)"),
+            ifLoadGeneration: generation
+        )
+        try await pingReachable(resolvedBaseURL, authToken: resolvedAuthToken, generation: generation)
         guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
             throw CancellationError()
         }
         try await prepareRemoteModelIfSupported(
             resolvedBaseURL,
             authToken: resolvedAuthToken,
-            modelName: resolvedModelName
+            modelName: resolvedModelName,
+            generation: generation
         )
+        guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+            throw CancellationError()
+        }
         let finalized = withMutation(keyPath: \.isLoaded) {
             withMutation(keyPath: \.statusMessage) {
                 withStateLock { () -> Bool in
@@ -348,6 +417,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                     withMutation(keyPath: \.statusMessage) {
                         withStateLock { () -> Task<Void, Never>? in
                             _loadGeneration &+= 1
+                            _streamGeneration &+= 1
                             _isLoading = false
                             _isGenerating = false
                             _isLoaded = false
@@ -365,15 +435,20 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
     }
 
     func unloadAsync() async {
-        let (unloadGeneration, taskToCancel) = withStateLock { () -> (UInt64, Task<Void, Never>?) in
-            _loadGeneration &+= 1
-            _activeStreamID = nil
-            let task = _streamTask
-            _streamTask = nil
-            return (_loadGeneration, task)
+        let (unloadGeneration, taskToCancel) = withMutation(keyPath: \.isGenerating) {
+            withStateLock { () -> (UInt64, Task<Void, Never>?) in
+                _loadGeneration &+= 1
+                _streamGeneration &+= 1
+                _isGenerating = false
+                _activeStreamID = nil
+                let task = _streamTask
+                _streamTask = nil
+                return (_loadGeneration, task)
+            }
         }
         taskToCancel?.cancel()
         await taskToCancel?.value
+        guard isCurrentLoadGeneration(unloadGeneration) else { return }
         withMutation(keyPath: \.isLoading) {
             withMutation(keyPath: \.isGenerating) {
                 withMutation(keyPath: \.isLoaded) {
@@ -394,7 +469,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
     func cancel() {
         let taskToCancel = withMutation(keyPath: \.isGenerating) {
             withStateLock { () -> Task<Void, Never>? in
-                _loadGeneration &+= 1
+                _streamGeneration &+= 1
                 _isGenerating = false
                 _activeStreamID = nil
                 let task = _streamTask
@@ -466,6 +541,9 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
         }
 
         func next() async throws -> String? {
+            if iterator == nil, Task.isCancelled {
+                return nil
+            }
             var iter: AsyncThrowingStream<String, Error>.AsyncIterator
             if let existing = iterator {
                 iter = existing
@@ -479,7 +557,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
     }
 
     private func streamChat(messages: [GatewayChatMessage]) -> AsyncThrowingStream<String, Error> {
-        let streamGeneration = currentLoadGeneration()
+        let streamGeneration = currentStreamGeneration()
         let streamID = UUID()
         let driver = LazyStreamDriver { [weak self] in
             self?.makeEagerStreamChat(
@@ -499,12 +577,17 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
         streamID: UUID
     ) -> AsyncThrowingStream<String, Error> {
         return AsyncThrowingStream { continuation in
-            let registered = self.withStateLock { () -> Bool in
-                guard self._loadGeneration == streamGeneration else { return false }
+            let registration = self.withStateLock { () -> (accepted: Bool, supersededTask: Task<Void, Never>?) in
+                guard self._streamGeneration == streamGeneration else {
+                    return (false, nil)
+                }
+                let previous = self._streamTask
+                self._streamTask = nil
                 self._activeStreamID = streamID
-                return true
+                return (true, previous)
             }
-            guard registered else {
+            registration.supersededTask?.cancel()
+            guard registration.accepted else {
                 continuation.finish()
                 return
             }
@@ -527,7 +610,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
                 let startCheck = self.withMutation(keyPath: \.isGenerating) {
                     self.withStateLock { () -> StartCheck in
-                        guard self._loadGeneration == streamGeneration,
+                        guard self._streamGeneration == streamGeneration,
                               self._activeStreamID == streamID,
                               !Task.isCancelled else {
                             return .cancelled
@@ -535,6 +618,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                         guard let baseURL = self._baseURL else {
                             self._activeStreamID = nil
                             self._streamTask = nil
+                            self._isGenerating = false
                             return .notConfigured
                         }
                         self._isGenerating = true
@@ -571,15 +655,15 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
                 func finalizeGenerationMetrics() {
                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                    guard self.isActiveStream(streamID) else { return }
                     self.withMutation(keyPath: \.isGenerating) {
                         self.withMutation(keyPath: \.stats) {
                             self.withStateLock {
-                                if self._activeStreamID == streamID {
-                                    self._activeStreamID = nil
-                                    self._streamTask = nil
-                                    if self._loadGeneration == streamGeneration {
-                                        self._isGenerating = false
-                                    }
+                                guard self._activeStreamID == streamID else { return }
+                                self._activeStreamID = nil
+                                self._streamTask = nil
+                                if self._streamGeneration == streamGeneration {
+                                    self._isGenerating = false
                                 }
                                 self._stats.ttftMs = ttftMs ?? 0
                                 self._stats.totalChunks = chunkCount
@@ -608,7 +692,9 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                     )
                     req.httpBody = try JSONEncoder().encode(body)
 
-                    guard self.isCurrentLoadGeneration(streamGeneration), !Task.isCancelled else {
+                    guard self.isCurrentStreamGeneration(streamGeneration),
+                          self.isActiveStream(streamID),
+                          !Task.isCancelled else {
                         finalizeGenerationMetrics()
                         continuation.finish()
                         return
@@ -625,7 +711,9 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                     // SSE：每行 "data: {json}"，[DONE] 收尾。只取 choices[0].delta.content。
                     let decoder = JSONDecoder()
                     for try await line in bytes.lines {
-                        if Task.isCancelled { break }
+                        if Task.isCancelled || !self.isCurrentStreamGeneration(streamGeneration) || !self.isActiveStream(streamID) {
+                            break
+                        }
                         guard line.hasPrefix("data:") else { continue }
                         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                         if payload.isEmpty { continue }
@@ -642,8 +730,11 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                     finalizeGenerationMetrics()
                     continuation.finish()
                 } catch {
+                    let wasCancelledOrSuperseded = Task.isCancelled
+                        || !self.isCurrentStreamGeneration(streamGeneration)
+                        || !self.isActiveStream(streamID)
                     finalizeGenerationMetrics()
-                    if Task.isCancelled || !self.isCurrentLoadGeneration(streamGeneration) {
+                    if wasCancelledOrSuperseded {
                         continuation.finish()
                     } else {
                         continuation.finish(throwing: error)
@@ -653,10 +744,8 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
             // 同步登记 streamTask，并与代际号 / streamID 共同关闭 cancel 竞态窗口与任务已完成后的滞后覆盖。
             let shouldCancelImmediately = self.withStateLock { () -> Bool in
-                if self._loadGeneration == streamGeneration {
-                    if self._activeStreamID == streamID {
-                        self._streamTask = task
-                    }
+                if self._streamGeneration == streamGeneration, self._activeStreamID == streamID {
+                    self._streamTask = task
                     return false
                 }
                 return true
@@ -670,7 +759,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
     // MARK: - Reachability
 
-    private func pingReachable(_ base: URL, authToken: String?) async throws {
+    private func pingReachable(_ base: URL, authToken: String?, generation: UInt64) async throws {
         var req = URLRequest(url: base.appendingPathComponent("models"))
         req.httpMethod = "GET"
         req.timeoutInterval = 6
@@ -683,7 +772,14 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
             }
         } catch let e as RemoteInferenceError {
             throw e
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled || !isCurrentLoadGeneration(generation) {
+                throw CancellationError()
+            }
             throw RemoteInferenceError.unreachable
         }
     }
@@ -691,12 +787,16 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
     private func prepareRemoteModelIfSupported(
         _ base: URL,
         authToken: String?,
-        modelName: String
+        modelName: String,
+        generation: UInt64
     ) async throws {
         let cleanModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanModel.isEmpty else { return }
 
-        statusMessage = tr("正在请求 Mac 加载模型 · \(cleanModel)", "Asking Mac to load · \(cleanModel)", "Mac にモデル読込を要求中 · \(cleanModel)")
+        setStatusMessage(
+            tr("正在请求 Mac 加载模型 · \(cleanModel)", "Asking Mac to load · \(cleanModel)", "Mac にモデル読込を要求中 · \(cleanModel)"),
+            ifLoadGeneration: generation
+        )
 
         var req = URLRequest(url: base
             .appendingPathComponent("model")
@@ -709,6 +809,9 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
         do {
             let (data, response) = try await session.data(for: req)
+            guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+                throw CancellationError()
+            }
             guard let http = response as? HTTPURLResponse else {
                 throw RemoteInferenceError.unreachable
             }
@@ -716,7 +819,10 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
             case 200..<300:
                 let status = Self.prepareStatus(from: data)
                 if status == "loaded" {
-                    statusMessage = tr("Mac 已加载模型 · \(cleanModel)", "Mac loaded · \(cleanModel)", "Mac が読込済み · \(cleanModel)")
+                    setStatusMessage(
+                        tr("Mac 已加载模型 · \(cleanModel)", "Mac loaded · \(cleanModel)", "Mac が読込済み · \(cleanModel)"),
+                        ifLoadGeneration: generation
+                    )
                 } else {
                     PCLog.debug("[Remote] prepare \(cleanModel) status=\(status ?? "unknown")")
                 }
@@ -728,7 +834,14 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
             }
         } catch let e as RemoteInferenceError {
             throw e
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled || !isCurrentLoadGeneration(generation) {
+                throw CancellationError()
+            }
             throw RemoteInferenceError.unreachable
         }
     }

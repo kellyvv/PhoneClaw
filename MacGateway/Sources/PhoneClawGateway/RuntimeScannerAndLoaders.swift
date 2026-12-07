@@ -250,40 +250,147 @@ enum CodexCLIModelListLoader {
                   parts[0].trimmingCharacters(in: .whitespaces) == "model" else {
                 continue
             }
-            let value = parts[1]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let value = parseTOMLStringValue(parts[1])
             if !value.isEmpty { return value }
         }
         return nil
     }
 
-    static func stripTOMLInlineComment(_ line: String) -> String {
-        var inSingle = false
-        var inDouble = false
-        var escaped = false
-        let scalars = line.unicodeScalars
-        for idx in scalars.indices {
+    static func parseTOMLStringValue(_ rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 6, trimmed.hasPrefix("\"\"\""), trimmed.hasSuffix("\"\"\"") {
+            let inner = String(trimmed.dropFirst(3).dropLast(3))
+            return unescapeTOMLBasicString(inner)
+        }
+        if trimmed.count >= 6, trimmed.hasPrefix("'''"), trimmed.hasSuffix("'''") {
+            return String(trimmed.dropFirst(3).dropLast(3))
+        }
+        if trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return unescapeTOMLBasicString(inner)
+        }
+        if trimmed.count >= 2, trimmed.hasPrefix("'"), trimmed.hasSuffix("'") {
+            return String(trimmed.dropFirst().dropLast())
+        }
+        return trimmed
+    }
+
+    private static func unescapeTOMLBasicString(_ content: String) -> String {
+        var result = String.UnicodeScalarView()
+        let scalars = content.unicodeScalars
+        var idx = scalars.startIndex
+        while idx < scalars.endIndex {
             let ch = scalars[idx]
-            if inDouble {
+            if ch == "\\" {
+                let next = scalars.index(after: idx)
+                guard next < scalars.endIndex else {
+                    result.append(ch)
+                    break
+                }
+                let esc = scalars[next]
+                switch esc {
+                case "\\": result.append("\\")
+                case "\"": result.append("\"")
+                case "n": result.append("\n")
+                case "r": result.append("\r")
+                case "t": result.append("\t")
+                case "b": result.append(UnicodeScalar(0x08))
+                case "f": result.append(UnicodeScalar(0x0C))
+                default: result.append(esc)
+                }
+                idx = scalars.index(after: next)
+            } else {
+                result.append(ch)
+                idx = scalars.index(after: idx)
+            }
+        }
+        return String(result)
+    }
+
+    static func stripTOMLInlineComment(_ line: String) -> String {
+        enum QuoteMode {
+            case none
+            case single
+            case double
+            case tripleSingle
+            case tripleDouble
+        }
+
+        let scalars = line.unicodeScalars
+        func matchThree(_ target: UnicodeScalar, at start: String.UnicodeScalarView.Index) -> String.UnicodeScalarView.Index? {
+            guard start < scalars.endIndex, scalars[start] == target else { return nil }
+            let second = scalars.index(after: start)
+            guard second < scalars.endIndex, scalars[second] == target else { return nil }
+            let third = scalars.index(after: second)
+            guard third < scalars.endIndex, scalars[third] == target else { return nil }
+            return scalars.index(after: third)
+        }
+
+        var mode: QuoteMode = .none
+        var escaped = false
+        var idx = scalars.startIndex
+        while idx < scalars.endIndex {
+            let ch = scalars[idx]
+            switch mode {
+            case .none:
+                if ch == "#" {
+                    return String(scalars[..<idx])
+                } else if let afterThree = matchThree("\"", at: idx) {
+                    mode = .tripleDouble
+                    idx = afterThree
+                } else if ch == "\"" {
+                    mode = .double
+                    idx = scalars.index(after: idx)
+                } else if let afterThree = matchThree("'", at: idx) {
+                    mode = .tripleSingle
+                    idx = afterThree
+                } else if ch == "'" {
+                    mode = .single
+                    idx = scalars.index(after: idx)
+                } else {
+                    idx = scalars.index(after: idx)
+                }
+            case .double:
                 if escaped {
                     escaped = false
                 } else if ch == "\\" {
                     escaped = true
                 } else if ch == "\"" {
-                    inDouble = false
+                    mode = .none
                 }
-            } else if inSingle {
+                idx = scalars.index(after: idx)
+            case .single:
                 if ch == "'" {
-                    inSingle = false
+                    mode = .none
                 }
-            } else {
-                if ch == "\"" {
-                    inDouble = true
-                } else if ch == "'" {
-                    inSingle = true
-                } else if ch == "#" {
-                    return String(scalars[..<idx])
+                idx = scalars.index(after: idx)
+            case .tripleDouble:
+                if escaped {
+                    escaped = false
+                    idx = scalars.index(after: idx)
+                } else if ch == "\\" {
+                    escaped = true
+                    idx = scalars.index(after: idx)
+                } else if let afterThree = matchThree("\"", at: idx) {
+                    if afterThree < scalars.endIndex, scalars[afterThree] == "\"" {
+                        idx = scalars.index(after: idx)
+                    } else {
+                        mode = .none
+                        idx = afterThree
+                    }
+                } else {
+                    idx = scalars.index(after: idx)
+                }
+            case .tripleSingle:
+                if let afterThree = matchThree("'", at: idx) {
+                    if afterThree < scalars.endIndex, scalars[afterThree] == "'" {
+                        idx = scalars.index(after: idx)
+                    } else {
+                        mode = .none
+                        idx = afterThree
+                    }
+                } else {
+                    idx = scalars.index(after: idx)
                 }
             }
         }

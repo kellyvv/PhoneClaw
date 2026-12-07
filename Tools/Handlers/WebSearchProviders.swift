@@ -270,6 +270,7 @@ private final class BingRSSParser: NSObject, XMLParserDelegate {
     private let source: String
     private var results: [WebTools.SearchResult] = []
     private var currentItem: Item?
+    private var itemElementDepth = 0
     private var currentElement = ""
     private var buffer = ""
 
@@ -281,6 +282,7 @@ private final class BingRSSParser: NSObject, XMLParserDelegate {
     func parse(data: Data) -> [WebTools.SearchResult] {
         results = []
         currentItem = nil
+        itemElementDepth = 0
         currentElement = ""
         buffer = ""
 
@@ -291,36 +293,39 @@ private final class BingRSSParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        currentElement = elementName.lowercased()
-        buffer = ""
-        if currentElement == "item" {
-            currentItem = Item()
+        let element = elementName.lowercased()
+        if currentItem == nil {
+            if element == "item" {
+                currentItem = Item()
+                itemElementDepth = 0
+                currentElement = "item"
+                buffer = ""
+            }
+            return
+        }
+        itemElementDepth += 1
+        if itemElementDepth == 1 {
+            currentElement = element
+            buffer = ""
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard currentItem != nil, itemElementDepth == 1 else { return }
         buffer += string
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        guard currentItem != nil, itemElementDepth == 1 else { return }
         buffer += String(decoding: CDATABlock, as: UTF8.self)
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        guard var item = currentItem else { return }
         let element = elementName.lowercased()
-        let value = WebTools.stripHTML(buffer)
 
-        if var item = currentItem {
-            switch element {
-            case "title":
-                item.title = value
-            case "link":
-                item.link = value
-            case "description":
-                item.description = value
-            case "pubdate":
-                item.pubDate = value
-            case "item":
+        if itemElementDepth == 0 {
+            if element == "item" {
                 if !item.title.isEmpty, !item.link.isEmpty {
                     results.append(WebTools.SearchResult(
                         title: item.title,
@@ -331,17 +336,30 @@ private final class BingRSSParser: NSObject, XMLParserDelegate {
                     ))
                 }
                 currentItem = nil
+                currentElement = ""
                 buffer = ""
-                return
+            }
+            return
+        }
+
+        if itemElementDepth == 1 {
+            let value = WebTools.stripHTML(buffer)
+            switch element {
+            case "title":
+                item.title = value
+            case "link":
+                item.link = value
+            case "description":
+                item.description = value
+            case "pubdate":
+                item.pubDate = value
             default:
                 break
             }
             currentItem = item
-        }
-
-        if currentElement == element {
             buffer = ""
             currentElement = ""
         }
+        itemElementDepth -= 1
     }
 }

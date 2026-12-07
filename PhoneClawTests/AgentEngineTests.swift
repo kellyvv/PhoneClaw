@@ -825,7 +825,7 @@ final class AgentEngineTests: XCTestCase {
         registeredStubHosts.append(host)
 
         let remoteModelID = "remote::mac-race::ollama/qwen3:8b"
-        let enteredRefresh = DispatchSemaphore(value: 0)
+        let enteredRefresh = AsyncSignal()
         let allowRefreshFinish = DispatchSemaphore(value: 0)
 
         StubURLProtocol.register(host: host) { request in
@@ -854,9 +854,7 @@ final class AgentEngineTests: XCTestCase {
 
         engine.setup()
         // 等待冷启动远程刷新进入网络请求
-        let gotRequest = await Task.detached {
-            enteredRefresh.wait(timeout: .now() + 2) == .success
-        }.value
+        let gotRequest = await enteredRefresh.wait(timeoutSeconds: 2.0)
         XCTAssertTrue(gotRequest)
 
         // 在刷新在途期间，用户主动切换到本地模型
