@@ -852,11 +852,15 @@ extension AgentEngine {
         turnContext: GenerationTurnContext? = nil
     ) async -> String? {
         logPromptDiagnostics(label: "streamLLM.headless", prompt: prompt)
+        lastHeadlessStreamedText = ""
+        lastHeadlessAbortDescription = nil
         beginStreamAttempt(turnContext: turnContext)
+        var headlessBuffer = ""
+        var headlessToolCallDetected = false
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             inference.generate(
                 prompt: prompt,
-                onToken: { [weak self] _ in
+                onToken: { [weak self] token in
                     guard let self else { return }
                     if let turnContext {
                         guard self.isCurrentTurnOwner(turnContext) else {
@@ -865,6 +869,10 @@ extension AgentEngine {
                         }
                     }
                     self.markFirstTokenReceived(context: turnContext)
+                    headlessBuffer += token
+                    if headlessBuffer.contains("<tool_call>") {
+                        headlessToolCallDetected = true
+                    }
                 },
                 onComplete: { result in
                     if let turnContext, !self.isCurrentTurnOwner(turnContext) {
@@ -879,12 +887,15 @@ extension AgentEngine {
                     case .failure(let error):
                         if self.isUserCancellationError(error) {
                             log("[Agent] headless LLM cancelled")
+                            self.lastHeadlessStreamedText = headlessToolCallDetected ? "" : headlessBuffer
                             self.finishTurn(context: turnContext, userCancelled: true)
                             continuation.resume(returning: nil)
                             return
                         }
                         if self.isMemoryPressureAbortError(error) {
                             log("[Agent] headless LLM aborted on memory pressure: \(error.localizedDescription)")
+                            self.lastHeadlessStreamedText = headlessToolCallDetected ? "" : headlessBuffer
+                            self.lastHeadlessAbortDescription = error.localizedDescription
                             self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
                             continuation.resume(returning: nil)
                             return

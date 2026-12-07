@@ -697,6 +697,49 @@ public final class ModelRuntimeCoordinator {
         interruptDisallowedBackgroundGPUWork(trigger: "backgroundContinuationExpired")
     }
 
+    /// 供 `BGContinuedProcessingTask(.gpu)` 到期回调异步等待调用：
+    /// 严格在向系统交回 `setTaskCompleted(success: false)` 之前，完成在途推理取消排空并卸载本地 Metal GPU 运行时。
+    public func cancelAndUnloadForBackgroundExpiration() async {
+        isBackgroundGPUContinuationActive = false
+        guard refreshAppBackgroundState() else { return }
+        guard !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) else {
+            log.info("backgroundContinuationExpired: exempt session remains active; keeping runtime")
+            return
+        }
+
+        let requiresTeardown: Bool = {
+            if inference.usesMetalGPU {
+                return true
+            }
+            switch sessionState {
+            case .loading(let modelID, _):
+                return targetUsesLocalMetalGPU(modelID: modelID, backend: pendingLoadBackend ?? "cpu")
+            case .switching(_, let target):
+                return targetUsesLocalMetalGPU(modelID: target.modelID, backend: target.backend)
+            default:
+                return false
+            }
+        }()
+
+        if let txn = currentTransaction, !txn.isTerminal, requiresTeardown {
+            log.warning("backgroundContinuationExpired: draining active Metal GPU transaction txn=\(txn.id.uuidString.prefix(8), privacy: .public)")
+            if txn.state != .cancelling {
+                txn.cancel()
+            }
+            inference.cancel()
+            _ = await cancelCurrentGeneration()
+        }
+
+        guard refreshAppBackgroundState(), !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) else {
+            return
+        }
+
+        if requiresTeardown || inference.usesMetalGPU {
+            log.warning("backgroundContinuationExpired: unloading local Metal GPU runtime before returning BGTask completion")
+            _ = await unload()
+        }
+    }
+
     private func interruptDisallowedBackgroundGPUWork(trigger: String) {
         if let txn = currentTransaction, !txn.isTerminal {
             guard !shouldAllowBackgroundGPUExecution() else {

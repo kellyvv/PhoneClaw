@@ -88,12 +88,24 @@ final class LiteRTBackend: InferenceService {
     private var cancelled = false
     private var runtimePoisonedReason: String?
     private let loadLifecycleLock = NSLock()
+    private var isLoadInFlight = false
     private var unloadRequestedDuringLoad = false
     private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
 
-    nonisolated private func markLoadStarted() {
+    nonisolated private func tryBeginLoadLifecycle() -> Bool {
         loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        guard !isLoadInFlight else { return false }
+        isLoadInFlight = true
         unloadRequestedDuringLoad = false
+        return true
+    }
+
+    nonisolated private func requestUnloadDuringLoadIfActive() {
+        loadLifecycleLock.lock()
+        if isLoadInFlight {
+            unloadRequestedDuringLoad = true
+        }
         loadLifecycleLock.unlock()
     }
 
@@ -106,6 +118,7 @@ final class LiteRTBackend: InferenceService {
     nonisolated private func finishLoadAndTakeWaiters() -> [CheckedContinuation<Void, Never>] {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
+        isLoadInFlight = false
         unloadRequestedDuringLoad = false
         let waiters = activeLoadWaiters
         activeLoadWaiters.removeAll()
@@ -115,7 +128,7 @@ final class LiteRTBackend: InferenceService {
     private func waitIfLoadingDuringUnload() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             loadLifecycleLock.lock()
-            if isLoading {
+            if isLoadInFlight {
                 unloadRequestedDuringLoad = true
                 cancelled = true
                 activeLoadWaiters.append(continuation)
@@ -234,7 +247,16 @@ final class LiteRTBackend: InferenceService {
             statusMessage = error.localizedDescription
             throw error
         }
-        guard !isLoading else { return }
+        guard !isLoading, tryBeginLoadLifecycle() else { return }
+        var loadLifecycleOwned = true
+        defer {
+            if loadLifecycleOwned {
+                let waiters = finishLoadAndTakeWaiters()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
 
         // 已加载同一模型 **且** 同一 mode — no-op
         if isLoaded, loadedModelID == modelID, currentEngineMode == mode { return }
@@ -251,8 +273,15 @@ final class LiteRTBackend: InferenceService {
             )
         }
 
-        // 如果已加载 (不同模型 或 不同 mode), 先 unload
-        if isLoaded { unload() }
+        // 如果已加载 (不同模型 或 不同 mode), 先 unload（本轮加载锁尚未正式启动引擎，先摘锁执行旧实例清理后再重开）
+        if isLoaded {
+            let earlyWaiters = finishLoadAndTakeWaiters()
+            for waiter in earlyWaiters { waiter.resume() }
+            loadLifecycleOwned = false
+            unload()
+            guard tryBeginLoadLifecycle() else { return }
+            loadLifecycleOwned = true
+        }
 
         guard let modelPath = modelPathResolver(modelID) else {
             let descriptor = ModelDescriptor.allModels.first { $0.id == modelID }
@@ -266,13 +295,6 @@ final class LiteRTBackend: InferenceService {
         }
 
         isLoading = true
-        markLoadStarted()
-        defer {
-            let waiters = finishLoadAndTakeWaiters()
-            for waiter in waiters {
-                waiter.resume()
-            }
-        }
         statusMessage = mode == .multimodal
             ? tr("正在加载多模态模型...", "Loading multimodal model...", "マルチモーダルモデルを読み込み中...")
             : tr("正在加载模型...", "Loading model...", "モデルを読み込み中...")
@@ -329,30 +351,36 @@ final class LiteRTBackend: InferenceService {
                 throw CoordinatorError.backgroundGPUExecutionDisallowed
             }
 
-            self.engine = newEngine
-            self.loadedModelID = modelID
-            self.loadedBackend = targetBackend
-            self.loadedVisionBackend = visionBackend
-            self.currentEngineMode = mode
-            self.isLoaded = true
-            self.isLoading = false
-
-            // Open persistent session for KV cache reuse
+            // 在局部变量 newEngine 上完整完成持久化会话开启后再暴露给 self.engine 并翻转 isLoading，
+            // 严禁在 openSession 异步挂起前提前置 isLoading = false 导致并发 unloadAsync 穿透把死引擎标记为就绪。
             try await newEngine.openSession(
                 temperature: self.samplingTemperature,
                 maxTokens: Int(self.maxOutputTokens)
             )
             if isUnloadRequestedDuringLoad() || cancelled {
                 newEngine.destroySynchronously()
-                self.engine = nil
-                self.loadedModelID = nil
-                self.loadedBackend = nil
-                self.loadedVisionBackend = nil
+                self.isLoading = false
                 self.isLoaded = false
                 self.kvSessionActive = false
                 throw CancellationError()
             }
+            if (targetBackend == "gpu" || visionBackend == "gpu"),
+               !(await MainActor.run { self.isBackgroundMetalGPUAllowedNow() }) {
+                newEngine.destroySynchronously()
+                self.isLoading = false
+                self.isLoaded = false
+                self.kvSessionActive = false
+                throw CoordinatorError.backgroundGPUExecutionDisallowed
+            }
+
+            self.engine = newEngine
+            self.loadedModelID = modelID
+            self.loadedBackend = targetBackend
+            self.loadedVisionBackend = visionBackend
+            self.currentEngineMode = mode
             self.kvSessionActive = true
+            self.isLoaded = true
+            self.isLoading = false
             self.lastModelOutput = ""
             self.lastKVPrefillTokens = 0
             self.pendingTextSessionRestore = false
@@ -472,12 +500,10 @@ final class LiteRTBackend: InferenceService {
         // niled before the Task ran, making the unload a no-op. The actual
         // cleanup only happened in deinit (async, on a DIFFERENT serial queue
         // than the new engine), creating a race condition.
-        if isLoading {
-            loadLifecycleLock.lock()
-            unloadRequestedDuringLoad = true
-            cancelled = true
-            loadLifecycleLock.unlock()
-        }
+        cancelled = true
+        requestUnloadDuringLoadIfActive()
+        engine?.cancelSessionGeneration()
+        engine?.cancelConversation()
         engine?.destroySynchronously()
         engine = nil
 
@@ -679,16 +705,11 @@ final class LiteRTBackend: InferenceService {
 
     func cancel() {
         cancelled = true
-        if isLoading {
-            loadLifecycleLock.lock()
-            unloadRequestedDuringLoad = true
-            loadLifecycleLock.unlock()
-        }
+        requestUnloadDuringLoadIfActive()
         guard runtimePoisonedReason == nil else { return }
-        guard isGenerating else { return }
 
-        // 同时向文本会话（含持久化与一次性）及多模态对话（含持久化与一次性）发送取消信号，
-        // 内部各自在锁内判空后微秒级返回，彻底覆盖全部 4 条流式路径。
+        // 无条件向文本会话（含持久化与一次性 generateOneShot）及多模态对话（含持久化与一次性）发送取消信号：
+        // 内部各自在会话锁内判空后纳秒级返回，确保即便通过 generateRaw / generateOneShot 调用亦不会被遗漏。
         engine?.cancelSessionGeneration()
         engine?.cancelConversation()
     }
@@ -857,6 +878,7 @@ final class LiteRTBackend: InferenceService {
         prompt: String,
         systemPrompt: String
     ) -> AsyncThrowingStream<String, Error> {
+        cancelled = false
         return AsyncThrowingStream { [weak self] continuation in
             Task { [weak self] in
                 guard let self else {
@@ -872,12 +894,18 @@ final class LiteRTBackend: InferenceService {
                     return
                 }
 
-                // 2. 委托给原有实现 (zero-modify)
+                if self.cancelled || Task.isCancelled {
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
+
+                // 2. 委托给原有实现（不覆盖在 ensureEngineMode 切换窗口内可能刚到达的 cancelled 标记）
                 let upstream = self._generateMultimodalUnchecked(
                     images: images,
                     audios: audios,
                     prompt: prompt,
-                    systemPrompt: systemPrompt
+                    systemPrompt: systemPrompt,
+                    resetCancelledFlag: false
                 )
                 do {
                     for try await chunk in upstream {
@@ -898,13 +926,17 @@ final class LiteRTBackend: InferenceService {
         images: [CIImage],
         audios: [AudioInput],
         prompt: String,
-        systemPrompt: String
+        systemPrompt: String,
+        resetCancelledFlag: Bool = true
     ) -> AsyncThrowingStream<String, Error> {
         if let error = runtimeAbandonedError() {
             return AsyncThrowingStream { $0.finish(throwing: error) }
         }
         guard let engine, isLoaded else {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+        }
+        if !resetCancelledFlag && cancelled {
+            return AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
         }
 
         let managedBySessionGroup = sessionGroupManagedMultimodal
@@ -922,7 +954,9 @@ final class LiteRTBackend: InferenceService {
         }
 
         isGenerating = true
-        cancelled = false
+        if resetCancelledFlag {
+            cancelled = false
+        }
 
         return AsyncThrowingStream { [weak self] continuation in
             Task { [weak self] in

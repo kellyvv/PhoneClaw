@@ -673,30 +673,52 @@ final class LiveLandVoiceRuntime {
     private func prepareRuntimeForBackgroundLiveLand(agentEngine: AgentEngine) async -> Bool {
         guard isRunning else { return false }
         guard isAppInBackground else { return true }
-        agentEngine.coordinator.isBackgroundGPUContinuationActive = backgroundContinuation.isGPUContinuationActive
-        guard !backgroundContinuation.isGPUContinuationActive else { return true }
-        guard case .ready(_, let backend) = agentEngine.coordinator.sessionState else {
-            print("[LiveLand] background GPU unavailable and coordinator is not .ready (\(agentEngine.coordinator.sessionState))")
-            return false
-        }
-        guard backend == "gpu" else {
-            print("[LiveLand] background GPU unavailable; LiveLand runtime already backend=\(backend)")
-            return true
-        }
+        let gpuGranted = await backgroundContinuation.waitForPendingGPULaunchIfNeeded(timeout: 0.45)
+        guard isRunning else { return false }
+        guard isAppInBackground else { return true }
+        let hasActiveGPU = gpuGranted || backgroundContinuation.isGPUContinuationActive
+        agentEngine.coordinator.isBackgroundGPUContinuationActive = hasActiveGPU
+        guard !hasActiveGPU else { return true }
 
-        if preLiveLandBackend == nil {
-            preLiveLandBackend = backend
-        }
-        print("[LiveLand] background GPU unavailable; switching LiveLand runtime gpu -> cpu to keep microphone -> agent running in background")
-        do {
-            try await agentEngine.coordinator.switchBackend(to: "cpu")
-            return true
-        } catch {
-            if case .ready(_, let remainingBackend) = agentEngine.coordinator.sessionState,
-               remainingBackend == backend {
-                preLiveLandBackend = nil
+        switch agentEngine.coordinator.sessionState {
+        case .ready(_, let backend):
+            guard backend == "gpu" else {
+                print("[LiveLand] background GPU unavailable; LiveLand runtime already backend=\(backend)")
+                return true
             }
-            print("[LiveLand] CPU backend switch for background LiveLand failed: \(error.localizedDescription)")
+            if preLiveLandBackend == nil {
+                preLiveLandBackend = backend
+            }
+            print("[LiveLand] background GPU unavailable; switching LiveLand runtime gpu -> cpu to keep microphone -> agent running in background")
+            do {
+                try await agentEngine.coordinator.switchBackend(to: "cpu")
+                return true
+            } catch {
+                if case .ready(_, let remainingBackend) = agentEngine.coordinator.sessionState,
+                   remainingBackend == backend {
+                    preLiveLandBackend = nil
+                }
+                print("[LiveLand] CPU backend switch for background LiveLand failed: \(error.localizedDescription)")
+                return false
+            }
+
+        case .idle:
+            // 若后台续期到期已将本地 Metal GPU 运行时卸载至 .idle，当后续后台语音轮次需要推理时按 CPU 重新加载模型保持不断流。
+            let targetModelID = agentEngine.config.selectedModelID
+            if preLiveLandBackend == nil, agentEngine.config.preferredBackend == "gpu" {
+                preLiveLandBackend = "gpu"
+            }
+            print("[LiveLand] runtime idle in background after GPU teardown; loading \(targetModelID) on cpu")
+            do {
+                try await agentEngine.coordinator.load(modelID: targetModelID, backend: "cpu")
+                return true
+            } catch {
+                print("[LiveLand] background CPU load failed: \(error.localizedDescription)")
+                return false
+            }
+
+        default:
+            print("[LiveLand] background GPU unavailable and coordinator is not .ready (\(agentEngine.coordinator.sessionState))")
             return false
         }
     }
@@ -707,20 +729,30 @@ final class LiveLandVoiceRuntime {
             preLiveLandBackend = nil
             return
         }
-        guard case .ready(_, let currentBackend) = agentEngine.coordinator.sessionState else {
+        switch agentEngine.coordinator.sessionState {
+        case .ready(_, let currentBackend):
+            guard currentBackend != backend else {
+                preLiveLandBackend = nil
+                return
+            }
+            print("[LiveLand] restoring runtime backend \(currentBackend) -> \(backend)")
+            do {
+                try await agentEngine.coordinator.switchBackend(to: backend)
+                preLiveLandBackend = nil
+            } catch {
+                print("[LiveLand] restore backend failed: \(error.localizedDescription)")
+            }
+        case .idle:
+            let modelID = agentEngine.config.selectedModelID
+            print("[LiveLand] reloading runtime \(modelID) on \(backend) after foreground restore")
+            do {
+                try await agentEngine.coordinator.load(modelID: modelID, backend: backend)
+                preLiveLandBackend = nil
+            } catch {
+                print("[LiveLand] reload backend failed: \(error.localizedDescription)")
+            }
+        default:
             return
-        }
-        guard currentBackend != backend else {
-            preLiveLandBackend = nil
-            return
-        }
-
-        print("[LiveLand] restoring runtime backend \(currentBackend) -> \(backend)")
-        do {
-            try await agentEngine.coordinator.switchBackend(to: backend)
-            preLiveLandBackend = nil
-        } catch {
-            print("[LiveLand] restore backend failed: \(error.localizedDescription)")
         }
     }
 

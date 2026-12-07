@@ -116,6 +116,8 @@ class AgentEngine {
     let plannerRevision = "planner-v3-local-selection"
     var lastTurnMatchedSkillIds: [String] = []
     var lastTurnRawModelOutputs: [String] = []
+    @ObservationIgnored var lastHeadlessStreamedText: String = ""
+    @ObservationIgnored var lastHeadlessAbortDescription: String?
     var lastTurnPromptDiagnostics: [String] = []
     var lastTurnStreamingPrompt: String?
     let legacyContextBudgetPlanner: ContextBudgetPlanner
@@ -625,21 +627,10 @@ class AgentEngine {
         }
         let engineInference = self.inference
         LiveLandBackgroundContinuation.shared.onExpiration = { [weak self, engineInference] in
-            // 第一时间同步向底层 C/C++ 推理引擎发出取消信号，确保严格早于 BGTask.setTaskCompleted。
+            // 第一时间在当前回调线程向底层 C/C++ 推理引擎发出取消信号，随后异步等待生成事务排空与本地 Metal GPU 卸载完成后再交回 setTaskCompleted。
             engineInference.cancel()
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.coordinator.isBackgroundGPUContinuationActive = false
-                    self.coordinator.handleBackgroundExpiration()
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.coordinator.isBackgroundGPUContinuationActive = false
-                    self.coordinator.handleBackgroundExpiration()
-                }
-            }
+            guard let self else { return }
+            await self.coordinator.cancelAndUnloadForBackgroundExpiration()
         }
 
         loadSkillEntries()

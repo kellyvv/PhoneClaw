@@ -863,6 +863,12 @@ public actor ResumableAssetDownloader {
         return size > 0
     }
 
+    /// 计算资产下载所需的峰值可用磁盘空间（包含 Range 续传期间临时文件与已有 `.part` 分片追加合并前的瞬时双倍剩余空间开销）。
+    public func estimatedRequiredDiskBytes(for asset: DownloadAsset) async throws -> Int64 {
+        let manifest = try? await manifestStore.readManifest(for: asset.id)
+        return try await remainingExpectedBytes(for: asset, manifest: manifest)
+    }
+
     private func preflightDiskSpace(for asset: DownloadAsset, manifest: DownloadManifest?) async throws {
         let required = try await remainingExpectedBytes(for: asset, manifest: manifest)
         guard required > 0 else { return }
@@ -875,6 +881,7 @@ public actor ResumableAssetDownloader {
             uniquingKeysWith: { _, latest in latest }
         )
         var required: Int64 = 0
+        var maxRangeMergeScratchBytes: Int64 = 0
         for file in asset.files {
             guard let expected = file.expectedSize, expected > 0 else { continue }
             let finalURL = try DownloadPathSecurity.containedFileURL(
@@ -888,19 +895,27 @@ public actor ResumableAssetDownloader {
             let partialURL = try await manifestStore.partialFileURL(for: asset.id, relativePath: file.relativePath)
             let partialBytes = fileSize(partialURL)
             let alreadyOnDisk: Int64
+            let usesRangeAppendMerge: Bool
             if partialBytes > expected {
                 // 超出期望大小的异常脏分片会在续传计划中重置重下，不计入可复用空间。
                 alreadyOnDisk = 0
+                usesRangeAppendMerge = false
             } else {
                 let resumeDataURL = try await manifestStore.resumeDataURL(for: asset.id, relativePath: file.relativePath)
                 let hasResumeData = fileSize(resumeDataURL) > 0
                 let recordedResumeBytes = hasResumeData ? max(0, manifestEntries[file.relativePath]?.downloadedBytes ?? 0) : 0
                 alreadyOnDisk = min(expected, max(max(0, partialBytes), recordedResumeBytes))
+                // 当已有非空 .part 分片且未走 URLSession resumeData 时，transfer 先将剩余字节写入临时文件，
+                // 再由 appendDownloadedFile 追加进 .part 后才删除临时文件，因此该文件合并瞬间需额外占用一份 remaining 临时空间。
+                usesRangeAppendMerge = partialBytes > 0 && !hasResumeData
             }
             let remaining = max(0, expected - alreadyOnDisk)
             required += remaining
+            if usesRangeAppendMerge {
+                maxRangeMergeScratchBytes = max(maxRangeMergeScratchBytes, remaining)
+            }
         }
-        return required
+        return required + maxRangeMergeScratchBytes
     }
 
     private func totalExpectedBytes(for asset: DownloadAsset) -> Int64? {

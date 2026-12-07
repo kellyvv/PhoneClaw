@@ -39,19 +39,39 @@ final class GatewayModel {
             .map { makeProvider(from: $0) }
     }
 
+    /// 按需从已解锁的钥匙串水合瞬态未加载的 API Key，并同步回写至内存权威 `providerConfigs` 后再确认追踪状态。
+    @discardableResult
+    private func hydrateTransientAPIKeyIfNeeded(for config: inout ProviderConfig) -> String {
+        var cleanKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanKey.isEmpty,
+              let recovered = Self.recoverTransientAPIKeyIfAvailable(forAccount: config.uuid.uuidString) else {
+            return cleanKey
+        }
+        cleanKey = recovered
+        config.apiKey = recovered
+        if let index = providerConfigs.firstIndex(where: { $0.uuid == config.uuid }) {
+            if providerConfigs[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                providerConfigs[index].apiKey = recovered
+            }
+            Self.confirmTransientAPIKeyHydrated(forAccount: config.uuid.uuidString)
+        }
+        return cleanKey
+    }
+
     func makeProvider(from config: ProviderConfig) -> any GatewayProvider {
-        let name = config.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseURL = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch config.kind {
+        var resolvedConfig = config
+        let name = resolvedConfig.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseURL = resolvedConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch resolvedConfig.kind {
         case .codexCLI:
             return LocalCLIProvider(
                 id: name,
                 command: baseURL,
                 mode: .codex,
-                advertisedModels: Self.configuredModels(from: config.modelsText)
+                advertisedModels: Self.configuredModels(from: resolvedConfig.modelsText)
             )
         case .antigravityCLI:
-            let antigravityModels = Self.configuredModels(from: config.modelsText)
+            let antigravityModels = Self.configuredModels(from: resolvedConfig.modelsText)
                 .filter { $0 != "antigravity" }
             return LocalCLIProvider(
                 id: name,
@@ -64,26 +84,15 @@ final class GatewayModel {
         default:
             break
         }
-        var apiKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if apiKey.isEmpty,
-           let recovered = Self.recoverTransientAPIKeyIfAvailable(forAccount: config.uuid.uuidString) {
-            apiKey = recovered
-            // 同步回写至内存权威配置数组后再翻转追踪器状态，杜绝后续 saveConfigs 看到空 apiKey 误删真实密钥。
-            if let index = providerConfigs.firstIndex(where: { $0.uuid == config.uuid }) {
-                if providerConfigs[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    providerConfigs[index].apiKey = recovered
-                }
-                Self.confirmTransientAPIKeyHydrated(forAccount: config.uuid.uuidString)
-            }
-        }
+        let apiKey = hydrateTransientAPIKeyIfNeeded(for: &resolvedConfig)
         return OpenAICompatibleProvider(
             id: name,
             base: baseURL,
             apiKey: apiKey.isEmpty ? nil : apiKey,
-            advertisedModels: Self.configuredModels(from: config.modelsText),
-            extraHeaders: Self.providerExtraHeaders(for: config.kind),
-            restrictToAdvertisedModels: config.kind == .ollama,
-            supportsOllamaTags: config.kind == .ollama
+            advertisedModels: Self.configuredModels(from: resolvedConfig.modelsText),
+            extraHeaders: Self.providerExtraHeaders(for: resolvedConfig.kind),
+            restrictToAdvertisedModels: resolvedConfig.kind == .ollama,
+            supportsOllamaTags: resolvedConfig.kind == .ollama
         )
     }
 
@@ -277,21 +286,23 @@ final class GatewayModel {
     }
 
     func testProvider(_ config: ProviderConfig) async {
-        let cleanName = config.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedConfig = config
+        _ = hydrateTransientAPIKeyIfNeeded(for: &resolvedConfig)
+        let cleanName = resolvedConfig.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else {
-            providerTestResults[config.uuid] = "Provider id 不能为空"
+            providerTestResults[resolvedConfig.uuid] = "Provider id 不能为空"
             return
         }
-        if config.kind.needsAPIKey, config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            providerTestResults[config.uuid] = "需要 API Key"
+        if resolvedConfig.kind.needsAPIKey, resolvedConfig.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            providerTestResults[resolvedConfig.uuid] = "需要 API Key"
             return
         }
-        if config.kind.usesCommand, config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            providerTestResults[config.uuid] = "需要 CLI 命令"
+        if resolvedConfig.kind.usesCommand, resolvedConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            providerTestResults[resolvedConfig.uuid] = "需要 CLI 命令"
             return
         }
-        providerTestResults[config.uuid] = "测试中..."
-        let provider = makeProvider(from: config)
+        providerTestResults[resolvedConfig.uuid] = "测试中..."
+        let provider = makeProvider(from: resolvedConfig)
         let health = await provider.health()
         if health.reachable {
             let modelInfo = health.models.isEmpty ? "未返回模型" : "\(health.models.count) 个模型"
@@ -345,6 +356,7 @@ final class GatewayModel {
         for original in configs {
             guard original.kind.isMainRuntimeSource || original.kind == .echo else { continue }
             var cfg = original
+            _ = hydrateTransientAPIKeyIfNeeded(for: &cfg)
             cfg.name = cfg.name.trimmingCharacters(in: .whitespacesAndNewlines)
             cfg.baseURL = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             cfg.apiKey = cfg.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -688,17 +700,21 @@ final class GatewayModel {
                     secretTracker.lock.unlock()
                     persisted[index].apiKey = ""
                 } else {
-                    // 钥匙串写入失败时，必须通过受控保底编码保留当前非空密钥（或历史未迁移明文），防止密钥静默蒸发。
-                    let fallbackPlaintext = !key.isEmpty
-                        ? key
-                        : (secretTracker.unmigratedPlaintextByAccount[account] ?? existingStoredPlaintext[account])
-                    secretTracker.lock.lock()
-                    if let fallbackPlaintext, !fallbackPlaintext.isEmpty {
-                        secretTracker.unmigratedPlaintextByAccount[account] = fallbackPlaintext
-                        secretTracker.knownNonEmptyAccounts.insert(account)
-                    }
-                    secretTracker.lock.unlock()
-                    if let fallbackPlaintext, !fallbackPlaintext.isEmpty {
+                    // 钥匙串写入失败时，必须在锁内读取历史未迁移明文并通过受控保底编码保留，防止密钥静默蒸发或字典并发数据竞争。
+                    let fallbackPlaintext: String? = {
+                        secretTracker.lock.lock()
+                        defer { secretTracker.lock.unlock() }
+                        let candidate = !key.isEmpty
+                            ? key
+                            : (secretTracker.unmigratedPlaintextByAccount[account] ?? existingStoredPlaintext[account])
+                        if let candidate, !candidate.isEmpty {
+                            secretTracker.unmigratedPlaintextByAccount[account] = candidate
+                            secretTracker.knownNonEmptyAccounts.insert(account)
+                            return candidate
+                        }
+                        return nil
+                    }()
+                    if let fallbackPlaintext {
                         persisted[index].apiKey = fallbackPlaintext
                         preservedPlaintextIDs.insert(persisted[index].uuid)
                     } else {

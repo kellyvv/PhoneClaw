@@ -3,6 +3,9 @@ import Combine
 import CoreImage
 import MTMDEngine
 import PhoneClawCore
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - MiniCPM-V Backend
 //
@@ -89,12 +92,24 @@ final class MiniCPMVBackend: InferenceService {
     @ObservationIgnored private var loadedUsesGPU: Bool = false
     @ObservationIgnored private var preferGPU: Bool = true
     @ObservationIgnored private let loadLifecycleLock = NSLock()
+    @ObservationIgnored private var isLoadInFlight = false
     @ObservationIgnored private var unloadRequestedDuringLoad = false
     @ObservationIgnored private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
 
-    nonisolated private func markLoadStarted() {
+    nonisolated private func tryBeginLoadLifecycle() -> Bool {
         loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        guard !isLoadInFlight else { return false }
+        isLoadInFlight = true
         unloadRequestedDuringLoad = false
+        return true
+    }
+
+    nonisolated private func requestUnloadDuringLoadIfActive() {
+        loadLifecycleLock.lock()
+        if isLoadInFlight {
+            unloadRequestedDuringLoad = true
+        }
         loadLifecycleLock.unlock()
     }
 
@@ -107,6 +122,7 @@ final class MiniCPMVBackend: InferenceService {
     nonisolated private func finishLoadAndTakeWaiters() -> [CheckedContinuation<Void, Never>] {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
+        isLoadInFlight = false
         unloadRequestedDuringLoad = false
         let waiters = activeLoadWaiters
         activeLoadWaiters.removeAll()
@@ -116,7 +132,7 @@ final class MiniCPMVBackend: InferenceService {
     private func waitIfLoadingDuringUnload() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             loadLifecycleLock.lock()
-            if isLoading {
+            if isLoadInFlight {
                 unloadRequestedDuringLoad = true
                 activeLoadWaiters.append(continuation)
                 loadLifecycleLock.unlock()
@@ -125,6 +141,20 @@ final class MiniCPMVBackend: InferenceService {
                 continuation.resume()
             }
         }
+    }
+
+    @MainActor
+    private func isBackgroundMetalGPUAllowedNow() -> Bool {
+        #if canImport(UIKit)
+        guard UIApplication.shared.applicationState == .background else {
+            return true
+        }
+        return LiveLandBackgroundContinuation.shared.isGPUContinuationActive
+            || isLiveMode
+            || BackgroundVoiceActivityRegistry.shared.hasActiveBackgroundGPUVoiceSession
+        #else
+        return true
+        #endif
     }
 
     /// KV reuse 状态: 当前 wrapper KV cache 里已 prefill 过的 (role, content) 序列。
@@ -218,7 +248,13 @@ final class MiniCPMVBackend: InferenceService {
 
     func load(modelID: String) async throws {
         if loadedModelID == modelID, isLoaded { return }
-        if isLoading { return }
+        guard !isLoading, tryBeginLoadLifecycle() else { return }
+        defer {
+            let waiters = finishLoadAndTakeWaiters()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
         guard let bundle = bundleResolver(modelID) else {
             throw ModelBackendError.modelFileMissing(modelID)
@@ -235,16 +271,14 @@ final class MiniCPMVBackend: InferenceService {
         // 详见下方 MTMDParams 构造处的 doc)。GGUFBundle 字段保留作为未来
         // 重启 ANE 时的接口位, 不删。
 
+        let targetUseGPU = preferGPU
+        if targetUseGPU, !(await MainActor.run { self.isBackgroundMetalGPUAllowedNow() }) {
+            throw CoordinatorError.backgroundGPUExecutionDisallowed
+        }
+
         await MainActor.run {
             self.isLoading = true
             self.statusMessage = tr("加载 MiniCPM-V...", "Loading MiniCPM-V...", "MiniCPM-V を読み込み中...")
-        }
-        markLoadStarted()
-        defer {
-            let waiters = finishLoadAndTakeWaiters()
-            for waiter in waiters {
-                waiter.resume()
-            }
         }
 
         // 如果之前有其它模型, 先清掉
@@ -275,7 +309,6 @@ final class MiniCPMVBackend: InferenceService {
         // bundle.coremlPath 正常情况下应该是 nil。这里显式传空字符串作 defense-
         // in-depth: 即使 bundle 解析逻辑未来误把残留 mlmodelc 认出来, 也不进
         // vendor。残留文件由 LiteRTModelStore.cleanupObsoleteCoreMLV46 启动期清。
-        let targetUseGPU = preferGPU
         let params = MTMDParams(
             modelPath: bundle.modelPath.path,
             mmprojPath: bundle.mmprojPath.path,
@@ -304,11 +337,23 @@ final class MiniCPMVBackend: InferenceService {
                 }
                 throw CancellationError()
             }
+            if targetUseGPU, !(await MainActor.run { self.isBackgroundMetalGPUAllowedNow() }) {
+                await w.cleanup()
+                await MainActor.run {
+                    if self.wrapper === w {
+                        self.wrapper = nil
+                    }
+                    self.isLoading = false
+                    self.isLoaded = false
+                    self.loadedUsesGPU = false
+                }
+                throw CoordinatorError.backgroundGPUExecutionDisallowed
+            }
         } catch {
             await MainActor.run {
                 self.isLoading = false
                 self.loadedUsesGPU = false
-                if !(error is CancellationError) {
+                if !(error is CancellationError) && (error as? CoordinatorError) != .backgroundGPUExecutionDisallowed {
                     self.statusMessage = tr("加载失败: \(error.localizedDescription)",
                                             "Load failed: \(error.localizedDescription)",
                                             "読み込みに失敗しました: \(error.localizedDescription)")
@@ -338,11 +383,7 @@ final class MiniCPMVBackend: InferenceService {
         isLoaded = false
         loadedUsesGPU = false
         loadedModelID = nil
-        if isLoading {
-            loadLifecycleLock.lock()
-            unloadRequestedDuringLoad = true
-            loadLifecycleLock.unlock()
-        }
+        requestUnloadDuringLoadIfActive()
         statusMessage = tr("已卸载", "Unloaded", "アンロード済み")
         prefilledSegments = []  // KV reuse 跟踪状态归零
         onModelUnloaded?()
@@ -397,11 +438,7 @@ final class MiniCPMVBackend: InferenceService {
 
     func cancel() {
         isGenerating = false
-        if isLoading {
-            loadLifecycleLock.lock()
-            unloadRequestedDuringLoad = true
-            loadLifecycleLock.unlock()
-        }
+        requestUnloadDuringLoadIfActive()
         Task { @MainActor [weak self] in
             self?.wrapper?.stopGeneration()
         }
@@ -650,6 +687,7 @@ final class MiniCPMVBackend: InferenceService {
                                     PCLog.debug("[MEM] ⚠️ MiniCPMV text headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
                                     state.completedSuccessfully = true
                                     state.c?.cancel()
+                                    self?.wrapper?.stopGeneration()
                                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                                     let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
                                         ? Double(state.chunkCount) / elapsed
@@ -887,6 +925,7 @@ final class MiniCPMVBackend: InferenceService {
                                     PCLog.debug("[MEM] ⚠️ MiniCPMV multimodal headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
                                     state.completedSuccessfully = true
                                     state.c?.cancel()
+                                    self?.wrapper?.stopGeneration()
                                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                                     let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
                                         ? Double(state.chunkCount) / elapsed
@@ -1237,6 +1276,7 @@ final class MiniCPMVBackend: InferenceService {
                             state.completedSuccessfully = true
                             state.closeTextHandled = true
                             state.c?.cancel()
+                            self?.wrapper?.stopGeneration()
                             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                             let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
                                 ? Double(state.chunkCount) / elapsed

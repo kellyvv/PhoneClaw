@@ -271,7 +271,7 @@ final class GatewayBackwardCompatibilityTests: XCTestCase {
     }
 
     @MainActor
-    func testTransientRecoverySyncsInMemoryProviderConfigsAndNeverDeletesSecretOnSubsequentSave() throws {
+    func testTransientRecoverySyncsInMemoryProviderConfigsAndNeverDeletesSecretOnSubsequentSave() async throws {
         let suiteName = "ai.phoneclaw.gateway.tests.transient-sync.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
@@ -324,6 +324,55 @@ final class GatewayBackwardCompatibilityTests: XCTestCase {
                 mockKeychain.load(service: KeychainServiceNames.gatewayProviders, account: providerUUID.uuidString),
                 realAPIKey,
                 "瞬态恢复后执行 saveConfigs 严禁误删钥匙串中的真实 API Key"
+            )
+        }
+
+        // 进一步验证：锁屏启动后需要 API Key 的 Provider（如 openRouter）在解锁后直接调用 testProvider，
+        // 必须先自动从钥匙串水合恢复密钥，绝不能被上游 needsAPIKey 检查提前拦截报错“需要 API Key”！
+        GatewayModel.resetSecretTrackerForTesting()
+        let cloudUUID = UUID(uuidString: "DDDDDDDD-2222-3333-4444-555555555555")!
+        let cloudKey = "sk-or-recovered-after-unlock-888"
+        try await KeychainCredentialStore.withTestingBackend(mockKeychain) {
+            XCTAssertTrue(
+                mockKeychain.save(
+                    cloudKey,
+                    service: KeychainServiceNames.gatewayProviders,
+                    account: cloudUUID.uuidString
+                )
+            )
+            // 先在锁屏下用包含 ollama 的记录触发瞬态加载，随后往 model.providerConfigs 注入锁屏态空密钥的 openRouter 配置
+            let seed = [
+                ProviderConfig(
+                    uuid: cloudUUID,
+                    name: "ollama",
+                    baseURL: "http://127.0.0.1:1",
+                    kind: .ollama,
+                    apiKey: "",
+                    modelsText: "",
+                    enabled: true
+                )
+            ]
+            defaults.set(try JSONEncoder().encode(seed), forKey: "PhoneClaw.gateway.providers")
+            mockKeychain.simulatedLoadError = errSecInteractionNotAllowed
+            let model2 = GatewayModel(defaults: defaults, autoStart: false)
+            if let idx = model2.providerConfigs.firstIndex(where: { $0.uuid == cloudUUID }) {
+                model2.providerConfigs[idx].kind = .openRouter
+                model2.providerConfigs[idx].baseURL = "http://127.0.0.1:1"
+            }
+            let lockedCloudConfig = try XCTUnwrap(model2.providerConfigs.first(where: { $0.uuid == cloudUUID }))
+            XCTAssertEqual(lockedCloudConfig.apiKey, "")
+
+            // 解锁后直接调用 testProvider（不提前手动调 makeProvider）
+            mockKeychain.simulatedLoadError = nil
+            await model2.testProvider(lockedCloudConfig)
+            XCTAssertNotEqual(
+                model2.providerTestResults[cloudUUID],
+                "需要 API Key",
+                "解锁后 testProvider 必须先自动水合瞬态 API Key，不得误报缺少 API Key"
+            )
+            XCTAssertEqual(
+                model2.providerConfigs.first(where: { $0.uuid == cloudUUID })?.apiKey,
+                cloudKey
             )
         }
     }

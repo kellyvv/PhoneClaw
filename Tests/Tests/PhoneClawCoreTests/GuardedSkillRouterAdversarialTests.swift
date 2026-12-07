@@ -360,7 +360,11 @@ final class GuardedSkillRouterAdversarialTests: XCTestCase {
             "录音内容是什么",
             "目前油价是什么",
             "目前金价是什么",
-            "解释一下 github.com 首页写了什么"
+            "解释一下 github.com 首页写了什么",
+            "为什么备忘录没有保存会议内容？",
+            "为什么提醒事项需要权限？",
+            "为什么日程表会消失？",
+            "为什么联系人会重复？"
         ]
         for prompt in mustNotBypassOrDirectAnswer {
             XCTAssertFalse(

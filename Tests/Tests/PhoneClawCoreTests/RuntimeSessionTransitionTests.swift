@@ -510,6 +510,101 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         XCTAssertEqual(backend.unloadAsyncCallCount, 1, "并发 unload 在收敛后仅应执行一次底层卸载")
         XCTAssertFalse(recordedTransitions.isEmpty)
     }
+
+    func testBackgroundGPUContinuationGateAwaitsAsyncTeardownBeforeCompletionAndWakesLaunchWaiter() async {
+        final class FakeTaskToken {}
+        final class EventRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+
+            func append(_ item: String) {
+                lock.lock()
+                items.append(item)
+                lock.unlock()
+            }
+
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let gate = BackgroundGPUContinuationGate()
+        let recorder = EventRecorder()
+        let staleTask = FakeTaskToken()
+        let activeTask = FakeTaskToken()
+
+        // 1. 退后台提交 .gpu 请求后、handle(task:) 尚未到达前 isGPUActive 为 false，
+        //    但 waitForPendingGPULaunchIfNeeded 会等待系统唤醒并在任务启动瞬间返回 true（绝不提前误拆 GPU）。
+        _ = gate.markSessionBeginning(canSubmit: true)
+        gate.markRequestSubmitted(identifier: "com.phoneclaw.liveland", requestsGPU: true)
+        XCTAssertFalse(gate.isGPUActive(supportsBackgroundGPU: true))
+
+        let waitTask = Task {
+            await gate.waitForPendingGPULaunchIfNeeded(supportsBackgroundGPU: true, timeout: 1.5)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let launched1 = gate.markTaskLaunched(
+            staleTask,
+            fallbackIdentifier: "com.phoneclaw.liveland",
+            supportsBackgroundGPU: true
+        )
+        XCTAssertTrue(launched1.keepRunning)
+        XCTAssertTrue(launched1.grantedGPU)
+        let waitGranted = await waitTask.value
+        XCTAssertTrue(waitGranted, "系统回调启动 .gpu 任务时必须立即唤醒后台等待器返回 true")
+        XCTAssertTrue(gate.isGPUActive(supportsBackgroundGPU: true))
+
+        // 2. 切换至新一轮活跃任务 activeTask 后，旧任务 staleTask 的迟到过期回调严禁触发 onExpiration 或关闭新会话。
+        _ = gate.endSession()
+        _ = gate.markSessionBeginning(canSubmit: true)
+        gate.markRequestSubmitted(identifier: "com.phoneclaw.liveland", requestsGPU: true)
+        _ = gate.markTaskLaunched(
+            activeTask,
+            fallbackIdentifier: "com.phoneclaw.liveland",
+            supportsBackgroundGPU: true
+        )
+        XCTAssertTrue(gate.isGPUActive(supportsBackgroundGPU: true))
+
+        gate.onExpiration = {
+            recorder.append("teardown_started")
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            recorder.append("gpu_unloaded")
+        }
+
+        let staleDone = expectation(description: "stale task completed without firing onExpiration")
+        gate.handleExpiration(for: staleTask, graceTimeout: 1.0) { wasActive in
+            XCTAssertFalse(wasActive)
+            recorder.append("stale_completed")
+            staleDone.fulfill()
+        }
+        await fulfillment(of: [staleDone], timeout: 1.0)
+        XCTAssertEqual(recorder.snapshot(), ["stale_completed"])
+        XCTAssertTrue(gate.isGPUActive(supportsBackgroundGPU: true), "陈旧任务过期回调严禁关闭当前活跃的 GPU 续期会话")
+
+        // 3. 当前活跃任务到期时：立即撤销 GPU 豁免，严格等待异步 onExpiration 完成取消与 GPU 卸载后，最后才回调 setTaskCompleted！
+        let activeDone = expectation(description: "active task completed strictly after async GPU unload")
+        gate.handleExpiration(for: activeTask, graceTimeout: 2.0) { wasActive in
+            XCTAssertTrue(wasActive)
+            recorder.append("set_task_completed")
+            activeDone.fulfill()
+        }
+        XCTAssertFalse(gate.isGPUActive(supportsBackgroundGPU: true), "到期瞬间必须立即撤销后台 GPU 豁免")
+
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertFalse(
+            recorder.snapshot().contains("set_task_completed"),
+            "在异步 Metal GPU 卸载完成前严禁提前调用 setTaskCompleted"
+        )
+
+        await fulfillment(of: [activeDone], timeout: 2.0)
+        XCTAssertEqual(
+            recorder.snapshot(),
+            ["stale_completed", "teardown_started", "gpu_unloaded", "set_task_completed"],
+            "到期回调必须严格遵守 teardown_started -> gpu_unloaded -> set_task_completed 顺序"
+        )
+    }
 }
 
 @MainActor

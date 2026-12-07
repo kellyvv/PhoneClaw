@@ -894,20 +894,34 @@ extension AgentEngine {
             guard let nextText = nextTextResult else {
                 let activeTxn = coordinator.currentTransaction
                 if activeTxn?.state == .cancelling || activeTxn?.terminationReason == .userCancelled {
-                    if messages.indices.contains(followUpIndex) {
+                    // 带界面流已在 streamLLM(..., msgIndex:) 内部结算消息；仅无界面流需在此结算占位符。
+                    if groundedWebFollowUp, messages.indices.contains(followUpIndex) {
+                        if !lastHeadlessStreamedText.isEmpty {
+                            messages[followUpIndex].update(
+                                role: .assistant,
+                                content: lastHeadlessStreamedText,
+                                skillName: messages[followUpIndex].skillName
+                            )
+                        }
                         settleCancelledMessage(at: followUpIndex)
                     }
                     return
                 }
                 if activeTxn?.terminationReason == .memoryPressure {
-                    if messages.indices.contains(followUpIndex) {
+                    // 严禁对带界面流二次调用 settleMemoryAbortedMessage（否则会把已写入的 .system 错误气泡篡改为 .assistant）。
+                    if groundedWebFollowUp, messages.indices.contains(followUpIndex) {
+                        let floorMB = catalog.availableModels
+                            .first(where: { $0.id == config.selectedModelID })?
+                            .runtimeProfile.headroomFloorMB ?? MLXModelProfiles.gemma4_e2b.headroomFloorMB
+                        let fallbackDesc = lastHeadlessAbortDescription
+                            ?? LiteRTMemoryGuardError.headroomExhausted(
+                                availableMB: MemoryStats.headroomMB,
+                                floorMB: floorMB
+                            ).localizedDescription
                         _ = settleMemoryAbortedMessage(
                             at: followUpIndex,
-                            streamedBuffer: "",
-                            fallbackErrorDescription: LiteRTMemoryGuardError.headroomExhausted(
-                                availableMB: MemoryStats.headroomMB,
-                                floorMB: 0
-                            ).localizedDescription
+                            streamedBuffer: lastHeadlessStreamedText,
+                            fallbackErrorDescription: fallbackDesc
                         )
                     }
                     return

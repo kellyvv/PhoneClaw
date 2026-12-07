@@ -386,24 +386,33 @@ public enum GuardedSkillRouter {
     }
 
     private static func isGenericScientificHealthConceptQuery(_ normalized: String) -> Bool {
-        let personalOrTemporalInstanceSignals = [
+        let personalOrDeviceInstanceSignals = [
             "我", "咱们", "my", "mine", "me",
             "今天", "昨晚", "昨天", "明天", "本周", "本週", "这周", "這週", "上周", "上週", "本月",
             "最近", "最新", "现在", "現在", "当前", "當前", "目前", "实时", "即時",
             "数据", "數據", "记录", "記錄", "情况", "情況", "报告", "報告", "统计", "統計",
             "多少", "几小时", "幾小時", "多久",
+            // 严禁把包含本地设备/应用/日程/提醒/通讯录/容器实体词的问句误判为通用生物科普
+            "备忘录", "備忘錄", "笔记", "筆記", "便签", "便條", "提醒", "待办", "待辦",
+            "日程", "日历", "日曆", "行事曆", "行程", "会议", "會議", "约会", "約會",
+            "联系人", "聯絡人", "通讯录", "通訊錄", "电话", "電話", "号码", "號碼", "邮箱", "郵箱", "邮件", "郵件", "短信", "簡訊",
+            "剪贴板", "粘贴板", "剪切板", "剪貼簿", "录音", "錄音", "相册", "相簿", "照片", "文件", "檔案", "闹钟", "鬧鐘", "蓝牙", "藍牙",
+            "网页", "網頁", "网站", "網站", "链接", "連結", "天气", "天氣", "新闻", "新聞", "股价", "股價", "汇率", "匯率", "油价", "金价",
             "today", "yesterday", "last night", "tonight", "this week", "last week", "this month",
             "recent", "recently", "latest", "current", "currently",
             "data", "log", "record", "records", "stats", "summary", "check", "show", "how many", "how much",
-            "今日", "昨日", "昨夜", "今週", "先週", "最近", "データ", "記録"
+            "clipboard", "pasteboard", "reminder", "reminders", "calendar", "schedule", "meeting", "contact", "contacts",
+            "note", "notes", "memo", "recording", "recordings", "photo", "photos", "bluetooth", "alarm",
+            "今日", "昨日", "昨夜", "今週", "先週", "最近", "データ", "記録", "メモ", "予定", "連絡先", "リマインダー"
         ]
-        if containsAny(normalized, personalOrTemporalInstanceSignals) {
+        if containsAny(normalized, personalOrDeviceInstanceSignals) || containsURLOrDomainReference(normalized) {
             return false
         }
+        // 必须显式具备泛指生物主语（严禁设为可选 ?）且聚焦生理/健康概念词，杜绝无界 .* 吞入“会议”的“会”等业务词。
         let genericSciencePatterns = [
-            #"^(?:为什么|為什麼)(?:人|人类|人類|动物|動物|婴儿|嬰兒|大人|小孩|我们|哺乳动物)?.*(?:需要|要|会|會)"#,
-            #"(?:人|人类|人類)(?:为什么|為什麼)(?:需要|要|会|會)"#,
-            #"^(?:why do|why does)\s+(?:people|humans|animals|babies|mammals|adults|children)\s+"#,
+            #"^(?:为什么|為什麼)(?:人|人类|人類|动物|動物|婴儿|嬰兒|大人|小孩|哺乳动物)(?:需要|要|会|會|每天要|必须要)[^?？]{0,16}(?:睡眠|睡觉|睡覺|做梦|做夢|运动|運動|锻炼|鍛煉|心率|心跳|血压|血壓|卡路里|新陈代谢|呼吸)"#,
+            #"(?:人|人类|人類|动物|動物)(?:为什么|為什麼)(?:需要|要|会|會)[^?？]{0,16}(?:睡眠|睡觉|睡覺|做梦|做夢|运动|運動|锻炼|鍛煉|心跳|呼吸)"#,
+            #"^(?:why do|why does)\s+(?:people|humans|animals|babies|mammals|adults|children)\s+(?:need|require|have)\s+(?:to\s+)?(?:sleep|exercise|dream|workout|breathe)"#,
             #"^why is\s+(?:sleep|exercise|heart rate|blood pressure)\s+important"#
         ]
         return matchesAnyRegex(normalized, patterns: genericSciencePatterns)

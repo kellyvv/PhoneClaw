@@ -672,3 +672,281 @@ public enum LiteRTMemoryGuardError: LocalizedError, Equatable, Sendable {
         return .en
     }
 }
+
+// MARK: - 灵动岛后台 GPU 续期任务跨平台并发状态门控
+
+/// 统一管理 `BGContinuedProcessingTask(.gpu)` 的请求握手等待、活跃任务身份校验与异步到期排空顺序。
+/// 抽离为纯 Foundation 核心门控，使“先异步取消并卸载 Metal GPU、最后才回调 setTaskCompleted”
+/// 以及“退后台等待系统唤醒 handle(task:) 不提前误拆 GPU”均可在跨平台单测与线程竞争检测下直接实证。
+public final class BackgroundGPUContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessionActive = false
+    private var activeTask: AnyObject?
+    private var activeTaskGrantsGPU = false
+    private var pendingRequestIdentifier: String?
+    private var pendingRequestGrantsGPU = false
+    private var launchWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var _onExpiration: (@Sendable () async -> Void)?
+
+    public init() {}
+
+    public var onExpiration: (@Sendable () async -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onExpiration
+        }
+        set {
+            lock.lock()
+            _onExpiration = newValue
+            lock.unlock()
+        }
+    }
+
+    public func isGPUActive(supportsBackgroundGPU: Bool) -> Bool {
+        guard supportsBackgroundGPU else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionActive && activeTask != nil && activeTaskGrantsGPU
+    }
+
+    public var currentActiveTask: AnyObject? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTask
+    }
+
+    public func markSessionBeginning(canSubmit: Bool) -> (existingTask: AnyObject?, existingIdentifier: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if canSubmit {
+            sessionActive = true
+        } else if activeTask == nil && pendingRequestIdentifier == nil {
+            sessionActive = false
+        }
+        return (activeTask, pendingRequestIdentifier)
+    }
+
+    public func markRequestSubmitted(identifier: String, requestsGPU: Bool) {
+        lock.lock()
+        pendingRequestIdentifier = identifier
+        pendingRequestGrantsGPU = requestsGPU
+        lock.unlock()
+    }
+
+    public func markRequestSubmitFailed(identifier: String) {
+        var waitersToResume: [CheckedContinuation<Bool, Never>] = []
+        lock.lock()
+        if pendingRequestIdentifier == identifier {
+            pendingRequestIdentifier = nil
+            pendingRequestGrantsGPU = false
+        }
+        if activeTask == nil && pendingRequestIdentifier == nil {
+            sessionActive = false
+        }
+        if !pendingRequestGrantsGPU && !activeTaskGrantsGPU {
+            waitersToResume = Array(launchWaiters.values)
+            launchWaiters.removeAll()
+        }
+        lock.unlock()
+        for waiter in waitersToResume {
+            waiter.resume(returning: false)
+        }
+    }
+
+    public func markTaskLaunched(
+        _ task: AnyObject,
+        fallbackIdentifier: String,
+        supportsBackgroundGPU: Bool
+    ) -> (keepRunning: Bool, requestIdentifier: String, grantedGPU: Bool) {
+        let grantedGPU: Bool
+        let keepRunning: Bool
+        let reqID: String
+        let waitersToResume: [CheckedContinuation<Bool, Never>]
+
+        lock.lock()
+        activeTask = task
+        grantedGPU = sessionActive && pendingRequestGrantsGPU && supportsBackgroundGPU
+        activeTaskGrantsGPU = grantedGPU
+        keepRunning = sessionActive
+        reqID = pendingRequestIdentifier ?? fallbackIdentifier
+        pendingRequestIdentifier = reqID
+        pendingRequestGrantsGPU = false
+        waitersToResume = Array(launchWaiters.values)
+        launchWaiters.removeAll()
+        lock.unlock()
+
+        for waiter in waitersToResume {
+            waiter.resume(returning: grantedGPU)
+        }
+        return (keepRunning, reqID, grantedGPU)
+    }
+
+    public func endSession() -> AnyObject? {
+        lock.lock()
+        sessionActive = false
+        let task = activeTask
+        activeTask = nil
+        activeTaskGrantsGPU = false
+        pendingRequestGrantsGPU = false
+        pendingRequestIdentifier = nil
+        let waiters = Array(launchWaiters.values)
+        launchWaiters.removeAll()
+        lock.unlock()
+
+        for waiter in waiters {
+            waiter.resume(returning: false)
+        }
+        return task
+    }
+
+    public func claimCompletionIfActive(_ task: AnyObject) -> Bool {
+        lock.lock()
+        let isActive = activeTask === task
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        if isActive {
+            sessionActive = false
+            activeTask = nil
+            activeTaskGrantsGPU = false
+            pendingRequestGrantsGPU = false
+            pendingRequestIdentifier = nil
+            waiters = Array(launchWaiters.values)
+            launchWaiters.removeAll()
+        }
+        lock.unlock()
+
+        for waiter in waiters {
+            waiter.resume(returning: false)
+        }
+        return isActive
+    }
+
+    /// 若刚提交了 `.gpu` 后台续期请求但系统 `handle(task:)` 尚未异步回调，执行有界等待（默认 450ms），
+    /// 获批到达时立即唤醒返回 `true`，杜绝退后台第 0 毫秒误判未获批而把 GPU 模型强行卸载降级为 CPU。
+    public func waitForPendingGPULaunchIfNeeded(
+        supportsBackgroundGPU: Bool,
+        timeout: TimeInterval = 0.45
+    ) async -> Bool {
+        guard supportsBackgroundGPU else { return false }
+        let clampedTimeout = min(max(timeout, 0.01), 5.0)
+        let waiterID = UUID()
+
+        enum ImmediateDecision {
+            case ready(Bool)
+            case wait
+        }
+
+        let decision: ImmediateDecision = {
+            lock.lock()
+            defer { lock.unlock() }
+            if sessionActive && activeTask != nil && activeTaskGrantsGPU {
+                return .ready(true)
+            }
+            if sessionActive && activeTask == nil && pendingRequestGrantsGPU {
+                return .wait
+            }
+            return .ready(false)
+        }()
+
+        if case .ready(let granted) = decision {
+            return granted
+        }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            var immediate: Bool?
+            lock.lock()
+            if sessionActive && activeTask != nil && activeTaskGrantsGPU {
+                immediate = true
+            } else if sessionActive && activeTask == nil && pendingRequestGrantsGPU {
+                launchWaiters[waiterID] = continuation
+            } else {
+                immediate = false
+            }
+            lock.unlock()
+
+            if let immediate {
+                continuation.resume(returning: immediate)
+                return
+            }
+
+            Task { [weak self] in
+                let nanos = UInt64(clampedTimeout * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                guard let self else { return }
+                let (timedOutWaiter, currentActive) = self.takeTimedOutLaunchWaiter(id: waiterID)
+                timedOutWaiter?.resume(returning: currentActive)
+            }
+        }
+    }
+
+    private func takeTimedOutLaunchWaiter(id waiterID: UUID) -> (CheckedContinuation<Bool, Never>?, Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let waiter = launchWaiters.removeValue(forKey: waiterID)
+        let active = sessionActive && activeTask != nil && activeTaskGrantsGPU
+        return (waiter, active)
+    }
+
+    /// 处理系统后台任务到期回调：
+    /// 1. 陈旧任务迟到回调仅完结旧任务自身，严禁误关新会话或触发 `onExpiration`；
+    /// 2. 当前活跃任务立即撤销后台 GPU 豁免，异步等待 `await onExpiration()` 完成推理取消与 GPU 运行时卸载（带安全超时门闩），
+    ///    严格在清理完成后才调用 `completeTask(true)` 交回系统完成信号。
+    public func handleExpiration(
+        for task: AnyObject,
+        graceTimeout: TimeInterval = 2.5,
+        completeTask: @escaping @Sendable (_ wasActiveTask: Bool) -> Void
+    ) {
+        lock.lock()
+        let isActive = activeTask === task
+        let callback = isActive ? _onExpiration : nil
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        if isActive {
+            sessionActive = false
+            activeTask = nil
+            activeTaskGrantsGPU = false
+            pendingRequestGrantsGPU = false
+            pendingRequestIdentifier = nil
+            waiters = Array(launchWaiters.values)
+            launchWaiters.removeAll()
+        }
+        lock.unlock()
+
+        for waiter in waiters {
+            waiter.resume(returning: false)
+        }
+
+        guard isActive else {
+            completeTask(false)
+            return
+        }
+
+        guard let callback else {
+            completeTask(true)
+            return
+        }
+
+        let onceGate = OSAllocatedUnfairLock(initialState: false)
+        let finishOnce: @Sendable () -> Void = {
+            let shouldRun = onceGate.withLock { alreadyCompleted -> Bool in
+                guard !alreadyCompleted else { return false }
+                alreadyCompleted = true
+                return true
+            }
+            if shouldRun {
+                completeTask(true)
+            }
+        }
+
+        let clampedGrace = min(max(graceTimeout, 0.05), 10.0)
+        Task(priority: .userInitiated) {
+            let timeoutTask = Task {
+                let nanos = UInt64(clampedGrace * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                finishOnce()
+            }
+            await callback()
+            timeoutTask.cancel()
+            finishOnce()
+        }
+    }
+}

@@ -148,12 +148,19 @@ public final class BindingStore {
             stateLock.unlock()
 
             if wasTransientBeforeSave || isStillTransient {
-                // 锁屏期间读出的空 secret 回写（含解锁瞬间 TOCTOU），严禁删除钥匙串真实凭证。
+                // 锁屏期间读出的空 secret 回写（含解锁瞬间及并发局域网端点自愈的连续多次回写）：
+                // 严禁删除钥匙串真实凭证，且必须恢复瞬态保护标记防止上方内部 all() 副作用抹除后被第二次并发回写误删。
+                stateLock.lock()
+                transientlyUnavailableMacIDs.insert(binding.macID)
+                stateLock.unlock()
             } else if case .transientError = credentialStore.loadResult(
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
             ) {
-                // 当前钥匙串瞬态不可达时不盲目删除。
+                // 当前钥匙串瞬态不可达时不盲目删除，并记入瞬态保护集合。
+                stateLock.lock()
+                transientlyUnavailableMacIDs.insert(binding.macID)
+                stateLock.unlock()
             } else {
                 credentialStore.delete(
                     service: KeychainServiceNames.remoteBindings,

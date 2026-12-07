@@ -224,6 +224,17 @@ public enum KeychainCredentialStore: Sendable {
         return try operation()
     }
 
+    /// 在指定测试后端作用域内执行异步操作并自动恢复原后端。
+    public static func withTestingBackend<T>(
+        _ store: any CredentialStoring,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        let previous = testingOverride.currentHooks()
+        setTestingBackend(store)
+        defer { testingOverride.setHooks(previous) }
+        return try await operation()
+    }
+
     public static func loadResult(service: String, account: String) -> KeychainLoadResult {
         if let hooks = testingOverride.currentHooks() {
             return hooks.loadResult(service, account)

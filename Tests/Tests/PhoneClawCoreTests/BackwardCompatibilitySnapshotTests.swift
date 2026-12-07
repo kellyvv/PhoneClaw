@@ -578,16 +578,21 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
         XCTAssertEqual(lockedList.count, 1)
         XCTAssertEqual(lockedList[0].secret, "")
 
-        // 钥匙串在 save 前一毫秒解锁！旧实现此时 loadResult 返回 .value，会误把空 secret 当成清空指令直接 delete 真密钥
+        // 钥匙串在 save 前一毫秒解锁！并发存在的两路局域网端点自愈（均持锁屏时读到的空 secret 快照）先后执行 save：
+        // 旧实现在第一次 save 内部调 all() 顺手抹除了瞬态保护标记，导致第二次并发 save 直接调用 delete 永久误删真密钥！
         keychain.simulatedLoadError = nil
-        var updatedEndpointCopy = lockedList[0]
-        updatedEndpointCopy.endpoint = "http://192.168.1.88:18080"
-        store.save(updatedEndpointCopy)
+        var concurrentHealedCopy1 = lockedList[0]
+        concurrentHealedCopy1.endpoint = "http://192.168.1.87:18080"
+        var concurrentHealedCopy2 = lockedList[0]
+        concurrentHealedCopy2.endpoint = "http://192.168.1.88:18080"
+
+        store.save(concurrentHealedCopy1)
+        store.save(concurrentHealedCopy2)
 
         XCTAssertEqual(
             keychain.load(service: KeychainServiceNames.remoteBindings, account: macID),
             realToken,
-            "锁屏读取为空后在解锁瞬间回写非密钥元数据，严禁触发 TOCTOU 误删真实配对令牌"
+            "锁屏读取为空后在解锁瞬间连续并发回写非密钥元数据，严禁触发 TOCTOU 误删真实配对令牌"
         )
         XCTAssertEqual(store.all().first?.secret, realToken)
         XCTAssertEqual(store.all().first?.endpoint, "http://192.168.1.88:18080")
@@ -750,7 +755,9 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
         // 6. BackgroundDownloadSession 主动取消任务后，紧随到达的 didCompleteWithError 不得误入冷恢复写回幽灵 resumeData
         let cancelDir = tempRoot.appendingPathComponent("cancel-ghost", isDirectory: true)
         try FileManager.default.createDirectory(at: cancelDir, withIntermediateDirectories: true)
+        let controlResumeURL = cancelDir.appendingPathComponent("control.resume")
         let ghostResumeURL = cancelDir.appendingPathComponent("ghost.resume")
+        let inFlightResumeURL = cancelDir.appendingPathComponent("inflight.resume")
         let ghostPartialURL = cancelDir.appendingPathComponent("ghost.part")
         let ghostManifestURL = cancelDir.appendingPathComponent("manifest.json")
 
@@ -759,6 +766,33 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
 
         let dummySession = URLSession(configuration: .ephemeral)
         defer { dummySession.invalidateAndCancel() }
+
+        // 正向对照组：未主动取消的冷恢复任务收到携带 resumeData 的错误回调时，确实应写出 resumeData 文件
+        let uncancelledTask = dummySession.downloadTask(with: URL(string: "https://example.com/control.bin")!)
+        let controlCtx = BackgroundDownloadTaskContext(
+            assetID: "gemma4-e2b",
+            relativePath: "control.bin",
+            sourceLabel: "primary",
+            sourceURL: URL(string: "https://example.com/control.bin")!,
+            partialFilePath: ghostPartialURL.path,
+            resumeDataFilePath: controlResumeURL.path,
+            manifestFilePath: ghostManifestURL.path,
+            rangeOffset: 0,
+            usesResumeData: false
+        )
+        uncancelledTask.taskDescription = controlCtx.taskDescription
+        let transientNetError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNetworkConnectionLost,
+            userInfo: [NSURLSessionDownloadTaskResumeData: Data("VALID_COLD_RESUME".utf8)]
+        )
+        bgSession.urlSession(dummySession, task: uncancelledTask, didCompleteWithError: transientNetError)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: controlResumeURL.path),
+            "正向对照：未取消的合法上下文任务应正常落盘冷恢复 resumeData"
+        )
+
+        // 反例 A：已主动调用 cancel 的任务（即使不在 transfers 中）收到延迟 didCompleteWithError 不得复活幽灵文件
         let dummyTask = dummySession.downloadTask(with: URL(string: "https://example.com/model.bin")!)
         let ctx = BackgroundDownloadTaskContext(
             assetID: "gemma4-e2b",
@@ -772,8 +806,6 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
             usesResumeData: false
         )
         dummyTask.taskDescription = ctx.taskDescription
-
-        // 先执行 cancel 记录已取消任务 ID，再模拟系统延迟回调携带 resumeData 的 NSURLErrorCancelled
         bgSession.cancel(taskIdentifier: dummyTask.taskIdentifier)
         let cancelledError = NSError(
             domain: NSURLErrorDomain,
@@ -784,6 +816,60 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: ghostResumeURL.path),
             "已主动取消的下载任务在收到延迟 didCompleteWithError 时严禁误入冷恢复复活幽灵文件"
+        )
+
+        // 反例 B：通过 start(...) 正常登记进 transfers 后立刻 cancel()，系统自身回调同样不得写出冷恢复幽灵文件
+        let inFlightCtx = BackgroundDownloadTaskContext(
+            assetID: "gemma4-e2b",
+            relativePath: "inflight.bin",
+            sourceLabel: "primary",
+            sourceURL: URL(string: "https://127.0.0.1:1/inflight.bin")!,
+            partialFilePath: ghostPartialURL.path,
+            resumeDataFilePath: inFlightResumeURL.path,
+            manifestFilePath: ghostManifestURL.path,
+            rangeOffset: 0,
+            usesResumeData: false
+        )
+        let handle = bgSession.start(
+            request: URLRequest(url: URL(string: "https://127.0.0.1:1/inflight.bin")!),
+            resumeData: nil,
+            context: inFlightCtx,
+            progress: { _, _ in }
+        )
+        let waitTask = Task { try await handle.wait() }
+        waitTask.cancel()
+        _ = await waitTask.result
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inFlightResumeURL.path))
+
+        // 7. Range 续传磁盘空间预检：全新下载 4,000 字节预算为 4,000；已有 3,000 字节 .part 分片（剩 1,000 字节需临时文件追加合并）预算必须为 2,000 字节
+        let spaceRoot = tempRoot.appendingPathComponent("range-space", isDirectory: true)
+        let destRoot = tempRoot.appendingPathComponent("range-dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: spaceRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destRoot, withIntermediateDirectories: true)
+        let spaceStore = DownloadManifestStore(rootDirectory: spaceRoot)
+        let downloader = ResumableAssetDownloader(manifestStore: spaceStore, backgroundSession: bgSession)
+        let rangeAsset = DownloadAsset(
+            id: "range-budget-asset",
+            displayName: "Range Budget Asset",
+            destinationDirectory: destRoot,
+            files: [
+                DownloadFile(
+                    relativePath: "weights.litertlm",
+                    expectedSize: 4_000,
+                    sources: [DownloadFile.Source(label: "primary", url: URL(string: "https://example.com/weights.litertlm")!)]
+                )
+            ]
+        )
+        let freshRequired = try await downloader.estimatedRequiredDiskBytes(for: rangeAsset)
+        XCTAssertEqual(freshRequired, 4_000)
+
+        let existingPartURL = try await spaceStore.partialFileURL(for: "range-budget-asset", relativePath: "weights.litertlm")
+        try Data(repeating: 0xAA, count: 3_000).write(to: existingPartURL)
+        let rangeRequired = try await downloader.estimatedRequiredDiskBytes(for: rangeAsset)
+        XCTAssertEqual(
+            rangeRequired,
+            2_000,
+            "Range 续传剩余 1,000 字节时需同时容纳临时下载文件与 .part 追加增长，峰值磁盘空间预检必须为 2,000 字节"
         )
     }
 }

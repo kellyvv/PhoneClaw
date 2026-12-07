@@ -471,6 +471,10 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     /// Safe to call multiple times — subsequent calls are no-ops.
     public func destroySynchronously() {
         guard !isAbandonedAfterStuckGeneration else { return }
+        // 在进入 inferenceQueue.sync 阻塞等待前，先通过独立会话锁向正在运行的持久化/一次性流发送 C 取消信号，
+        // 防止流回调阻塞在 streamDone.wait() 上导致同步销毁干等整段生成结束甚至触发主线程看门狗。
+        cancelSessionGeneration()
+        cancelConversation()
         inferenceQueue.sync { [self] in
             chatSessionLock.lock()
             if let s = chatSession {
