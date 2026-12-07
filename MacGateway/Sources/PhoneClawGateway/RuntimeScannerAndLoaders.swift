@@ -14,56 +14,116 @@ struct LocalRuntimeScan: Equatable {
 
 enum LocalRuntimeScanner {
     static func scan(kind: ProviderKind) -> LocalRuntimeScan {
+        scan(
+            kind: kind,
+            homeDirectory: URL(fileURLWithPath: NSHomeDirectory()),
+            systemBinDirectories: ["/opt/homebrew/bin", "/usr/local/bin"],
+            applicationDirectories: ["/Applications"],
+            fileManager: .default,
+            shellLookup: { shellCommandPath($0) }
+        )
+    }
+
+    static func scan(
+        kind: ProviderKind,
+        homeDirectory: URL,
+        systemBinDirectories: [String] = ["/opt/homebrew/bin", "/usr/local/bin"],
+        applicationDirectories: [String] = ["/Applications"],
+        fileManager: FileManager = .default,
+        shellLookup: ((String) -> String?)? = nil
+    ) -> LocalRuntimeScan {
         switch kind {
         case .codexCLI:
             return LocalRuntimeScan(
-                executablePath: resolveExecutable("codex", extraPaths: codexExecutablePathsFromNVM()),
+                executablePath: resolveExecutable(
+                    "codex",
+                    homeDirectory: homeDirectory,
+                    systemBinDirectories: systemBinDirectories,
+                    extraPaths: codexExecutablePathsFromNVM(homeDirectory: homeDirectory, fileManager: fileManager),
+                    fileManager: fileManager,
+                    shellLookup: shellLookup
+                ),
                 appPath: nil
             )
         case .antigravityCLI:
             return LocalRuntimeScan(
-                executablePath: resolveExecutable("agy", extraPaths: []),
+                executablePath: resolveExecutable(
+                    "agy",
+                    homeDirectory: homeDirectory,
+                    systemBinDirectories: systemBinDirectories,
+                    extraPaths: [],
+                    fileManager: fileManager,
+                    shellLookup: shellLookup
+                ),
                 appPath: nil
             )
         case .ollama:
+            let ollamaAppPaths = applicationDirectories.map { "\($0)/Ollama.app/Contents/Resources/ollama" }
             return LocalRuntimeScan(
-                executablePath: resolveExecutable("ollama", extraPaths: [
-                    "/Applications/Ollama.app/Contents/Resources/ollama",
-                ]),
-                appPath: installedAppPath("Ollama.app")
+                executablePath: resolveExecutable(
+                    "ollama",
+                    homeDirectory: homeDirectory,
+                    systemBinDirectories: systemBinDirectories,
+                    extraPaths: ollamaAppPaths,
+                    fileManager: fileManager,
+                    shellLookup: shellLookup
+                ),
+                appPath: installedAppPath(
+                    "Ollama.app",
+                    homeDirectory: homeDirectory,
+                    applicationDirectories: applicationDirectories,
+                    fileManager: fileManager
+                )
             )
         default:
             return LocalRuntimeScan(executablePath: nil, appPath: nil)
         }
     }
 
-    private static func resolveExecutable(_ command: String, extraPaths: [String] = []) -> String? {
-        for candidate in commonExecutablePaths(for: command) + extraPaths {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
+    private static func resolveExecutable(
+        _ command: String,
+        homeDirectory: URL,
+        systemBinDirectories: [String],
+        extraPaths: [String] = [],
+        fileManager: FileManager = .default,
+        shellLookup: ((String) -> String?)? = nil
+    ) -> String? {
+        for candidate in commonExecutablePaths(
+            for: command,
+            homeDirectory: homeDirectory,
+            systemBinDirectories: systemBinDirectories
+        ) + extraPaths {
+            if fileManager.isExecutableFile(atPath: candidate) {
                 return candidate
             }
         }
-        if let shellPath = shellCommandPath(command),
-           FileManager.default.isExecutableFile(atPath: shellPath) {
+        if let shellPath = shellLookup?(command),
+           fileManager.isExecutableFile(atPath: shellPath) {
             return shellPath
         }
         return nil
     }
 
-    private static func commonExecutablePaths(for command: String) -> [String] {
-        [
-            "/opt/homebrew/bin/\(command)",
-            "/usr/local/bin/\(command)",
-            "\(NSHomeDirectory())/.local/bin/\(command)",
+    private static func commonExecutablePaths(
+        for command: String,
+        homeDirectory: URL,
+        systemBinDirectories: [String]
+    ) -> [String] {
+        systemBinDirectories.map { "\($0)/\(command)" } + [
+            homeDirectory.appendingPathComponent(".local/bin/\(command)").path,
         ]
     }
 
-    private static func installedAppPath(_ appName: String) -> String? {
-        let paths = [
-            "/Applications/\(appName)",
-            "\(NSHomeDirectory())/Applications/\(appName)",
+    private static func installedAppPath(
+        _ appName: String,
+        homeDirectory: URL,
+        applicationDirectories: [String],
+        fileManager: FileManager
+    ) -> String? {
+        let paths = applicationDirectories.map { "\($0)/\(appName)" } + [
+            homeDirectory.appendingPathComponent("Applications/\(appName)").path,
         ]
-        return paths.first { FileManager.default.fileExists(atPath: $0) }
+        return paths.first { fileManager.fileExists(atPath: $0) }
     }
 
     private static func shellCommandPath(_ command: String) -> String? {
@@ -89,10 +149,13 @@ enum LocalRuntimeScanner {
             .map(String.init)
     }
 
-    private static func codexExecutablePathsFromNVM() -> [String] {
-        let versionsURL = URL(fileURLWithPath: NSHomeDirectory())
+    static func codexExecutablePathsFromNVM(
+        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory()),
+        fileManager: FileManager = .default
+    ) -> [String] {
+        let versionsURL = homeDirectory
             .appendingPathComponent(".nvm/versions/node")
-        guard let versions = try? FileManager.default.contentsOfDirectory(
+        guard let versions = try? fileManager.contentsOfDirectory(
             at: versionsURL,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
@@ -139,8 +202,8 @@ enum CodexCLIModelListLoader {
         }
     }
 
-    static func load() -> [CodexCLIModelOption] {
-        let cacheURL = URL(fileURLWithPath: NSHomeDirectory())
+    static func load(homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory())) -> [CodexCLIModelOption] {
+        let cacheURL = homeDirectory
             .appendingPathComponent(".codex/models_cache.json")
         if let data = try? Data(contentsOf: cacheURL),
            let cache = try? JSONDecoder().decode(ModelsCache.self, from: data) {
@@ -166,27 +229,65 @@ enum CodexCLIModelListLoader {
             if !models.isEmpty { return models }
         }
 
-        if let configured = configuredModelName() {
+        if let configured = configuredModelName(homeDirectory: homeDirectory) {
             return [CodexCLIModelOption(id: configured, title: configured, priority: 0)]
         }
         return []
     }
 
-    private static func configuredModelName() -> String? {
-        let url = URL(fileURLWithPath: NSHomeDirectory())
+    private static func configuredModelName(homeDirectory: URL) -> String? {
+        let url = homeDirectory
             .appendingPathComponent(".codex/config.toml")
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("model ") || line.hasPrefix("model=") else { continue }
+            let line = stripTOMLInlineComment(String(rawLine))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            // 进入任意 TOML [table] 段后不再属于顶层默认配置，停止扫描防止误读子 profile 的 model。
+            if line.hasPrefix("[") { break }
             let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else { continue }
+            guard parts.count == 2,
+                  parts[0].trimmingCharacters(in: .whitespaces) == "model" else {
+                continue
+            }
             let value = parts[1]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             if !value.isEmpty { return value }
         }
         return nil
+    }
+
+    static func stripTOMLInlineComment(_ line: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        let scalars = line.unicodeScalars
+        for idx in scalars.indices {
+            let ch = scalars[idx]
+            if inDouble {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+            } else if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                }
+            } else {
+                if ch == "\"" {
+                    inDouble = true
+                } else if ch == "'" {
+                    inSingle = true
+                } else if ch == "#" {
+                    return String(scalars[..<idx])
+                }
+            }
+        }
+        return line
     }
 }
 
@@ -290,7 +391,11 @@ enum OllamaModelListLoader {
     }
 
     private static func openAIEndpointURL(baseURL: String, endpoint: String) -> URL? {
-        guard var components = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard var components = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
             return nil
         }
         let path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -304,7 +409,11 @@ enum OllamaModelListLoader {
     }
 
     private static func rootEndpointURL(baseURL: String, endpoint: String) -> URL? {
-        guard var components = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard var components = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
             return nil
         }
         var pathParts = components.path

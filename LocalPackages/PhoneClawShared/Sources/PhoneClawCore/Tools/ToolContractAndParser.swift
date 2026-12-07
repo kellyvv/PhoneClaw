@@ -99,10 +99,14 @@ public struct RuntimeToolCall: @unchecked Sendable {
 
     private static func escapedJSONString(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
-              let json = String(data: data, encoding: .utf8) else {
-            return value.replacingOccurrences(of: "\"", with: "\\\"")
+              let json = String(data: data, encoding: .utf8),
+              json.count >= 4 else {
+            return value
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
         }
-        return String(json.dropFirst().dropLast())
+        // JSONSerialization 对 [value] 生成 `["..."]`，需剥离首尾的 `["` 与 `"]` 才可嵌入外层双引号。
+        return String(json.dropFirst(2).dropLast(2))
     }
 }
 
@@ -234,7 +238,7 @@ public struct ToolContractDescriptor: Sendable, Equatable {
             return !array.isEmpty
         case let dictionary as [String: Any]:
             return !dictionary.isEmpty
-        case nil:
+        case nil, is NSNull:
             return false
         default:
             return true
@@ -263,6 +267,12 @@ public final class ToolContractRegistry {
             guard !normalizedAlias.isEmpty else { continue }
             aliasIndex[normalizedAlias] = descriptor.name
         }
+    }
+
+    public func unregister(name: String) {
+        let canonical = canonicalName(for: name) ?? name
+        tools.removeValue(forKey: canonical)
+        aliasIndex = aliasIndex.filter { $0.value != canonical }
     }
 
     public func find(name: String) -> ToolContractDescriptor? {
@@ -431,7 +441,15 @@ public enum ToolCallTextParser {
                 canonicalLookup: { registry.canonicalName(for: $0) }
             )
             if canonical == "load_skill" {
-                let normalizedArgs = loadSkillNormalizer?(call.arguments) ?? call.arguments
+                let normalizedArgs: [String: Any]
+                if let loadSkillNormalizer {
+                    guard let normalized = loadSkillNormalizer(call.arguments) else {
+                        return nil
+                    }
+                    normalizedArgs = normalized
+                } else {
+                    normalizedArgs = call.arguments
+                }
                 return RuntimeToolCall(
                     name: canonical,
                     arguments: normalizedArgs,
