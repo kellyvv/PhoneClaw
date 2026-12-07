@@ -98,6 +98,12 @@ class ToolRegistry {
         contractRegistry.register(tool.contractDescriptor)
     }
 
+    func unregister(name: String) {
+        let canonical = canonicalName(for: name) ?? name
+        tools.removeValue(forKey: canonical)
+        contractRegistry.unregister(name: canonical)
+    }
+
     func find(name: String) -> RegisteredTool? {
         if let tool = tools[name] {
             return tool

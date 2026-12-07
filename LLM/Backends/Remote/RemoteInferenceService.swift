@@ -34,7 +34,7 @@ import FoundationModels
 //     故意不进 ModelConfig，不污染正式配置层。
 
 @Observable
-final class RemoteInferenceService: InferenceService {
+final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
     // MARK: - Endpoint Config (P0 throwaway)
 
@@ -42,48 +42,165 @@ final class RemoteInferenceService: InferenceService {
     static let modelNameDefaultsKey = "PhoneClaw.remote.modelName"   // e.g. gemma2:9b (Ollama tag)
 
     /// OpenAI 兼容网关 base (内部拼 /chat/completions、/models)。nil = 未配置。
-    var baseURL: URL?
+    var baseURL: URL? {
+        get {
+            access(keyPath: \.baseURL)
+            return withStateLock { _baseURL }
+        }
+        set {
+            withMutation(keyPath: \.baseURL) {
+                withStateLock { _baseURL = newValue }
+            }
+        }
+    }
     /// 发给网关的 `model` 字段 (Ollama tag)，跟手机侧 descriptor.id 解耦。
-    var remoteModelName: String
+    var remoteModelName: String {
+        get {
+            access(keyPath: \.remoteModelName)
+            return withStateLock { _remoteModelName }
+        }
+        set {
+            withMutation(keyPath: \.remoteModelName) {
+                withStateLock { _remoteModelName = newValue }
+            }
+        }
+    }
     /// 配对握手拿到的 token;非 nil 时所有请求带 `Authorization: Bearer`。
-    var authToken: String?
+    var authToken: String? {
+        get {
+            access(keyPath: \.authToken)
+            return withStateLock { _authToken }
+        }
+        set {
+            withMutation(keyPath: \.authToken) {
+                withStateLock { _authToken = newValue }
+            }
+        }
+    }
     /// 注入的端点解析器: 给 modelID 返回 (绑定解析出的 url, token, 远程模型名)。
     /// AgentEngine 用它把"选中的远程模型"映射到对应 Mac;nil 则回退 UserDefaults (P0)。
-    @ObservationIgnored var endpointResolver: (@Sendable (String) async -> (url: URL, token: String?, modelName: String)?)?
+    var endpointResolver: (@Sendable (String) async -> (url: URL, token: String?, modelName: String)?)? {
+        get { withStateLock { _endpointResolver } }
+        set { withStateLock { _endpointResolver = newValue } }
+    }
 
     // MARK: - Observable State
 
-    private(set) var isLoaded = false
-    private(set) var isLoading = false
-    private(set) var isGenerating = false
-    var statusMessage = ""
-    private(set) var stats = InferenceStats()
+    var isLoaded: Bool {
+        access(keyPath: \.isLoaded)
+        return withStateLock { _isLoaded }
+    }
+    var isLoading: Bool {
+        access(keyPath: \.isLoading)
+        return withStateLock { _isLoading }
+    }
+    var isGenerating: Bool {
+        access(keyPath: \.isGenerating)
+        return withStateLock { _isGenerating }
+    }
+    var statusMessage: String {
+        get {
+            access(keyPath: \.statusMessage)
+            return withStateLock { _statusMessage }
+        }
+        set {
+            withMutation(keyPath: \.statusMessage) {
+                withStateLock { _statusMessage = newValue }
+            }
+        }
+    }
+    var stats: InferenceStats {
+        access(keyPath: \.stats)
+        return withStateLock { _stats }
+    }
 
     // MARK: - Sampling
 
-    var samplingTopK = 64
-    var samplingTopP: Float = 0.95
-    var samplingTemperature: Float = 1.0
-    var maxOutputTokens = 1024
+    var samplingTopK: Int {
+        get {
+            access(keyPath: \.samplingTopK)
+            return withStateLock { _samplingTopK }
+        }
+        set {
+            withMutation(keyPath: \.samplingTopK) {
+                withStateLock { _samplingTopK = newValue }
+            }
+        }
+    }
+    var samplingTopP: Float {
+        get {
+            access(keyPath: \.samplingTopP)
+            return withStateLock { _samplingTopP }
+        }
+        set {
+            withMutation(keyPath: \.samplingTopP) {
+                withStateLock { _samplingTopP = newValue }
+            }
+        }
+    }
+    var samplingTemperature: Float {
+        get {
+            access(keyPath: \.samplingTemperature)
+            return withStateLock { _samplingTemperature }
+        }
+        set {
+            withMutation(keyPath: \.samplingTemperature) {
+                withStateLock { _samplingTemperature = newValue }
+            }
+        }
+    }
+    var maxOutputTokens: Int {
+        get {
+            access(keyPath: \.maxOutputTokens)
+            return withStateLock { _maxOutputTokens }
+        }
+        set {
+            withMutation(keyPath: \.maxOutputTokens) {
+                withStateLock { _maxOutputTokens = newValue }
+            }
+        }
+    }
 
     // MARK: - Internals
 
-    @ObservationIgnored private var streamTask: Task<Void, Never>?
-    @ObservationIgnored private let loadLifecycleLock = NSLock()
-    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private let stateLock = NSLock()
+    @ObservationIgnored private var _baseURL: URL?
+    @ObservationIgnored private var _remoteModelName: String
+    @ObservationIgnored private var _authToken: String?
+    @ObservationIgnored private var _endpointResolver: (@Sendable (String) async -> (url: URL, token: String?, modelName: String)?)?
+    @ObservationIgnored private var _isLoaded = false
+    @ObservationIgnored private var _isLoading = false
+    @ObservationIgnored private var _isGenerating = false
+    @ObservationIgnored private var _statusMessage = ""
+    @ObservationIgnored private var _stats = InferenceStats()
+    @ObservationIgnored private var _samplingTopK = 64
+    @ObservationIgnored private var _samplingTopP: Float = 0.95
+    @ObservationIgnored private var _samplingTemperature: Float = 1.0
+    @ObservationIgnored private var _maxOutputTokens = 1024
+    @ObservationIgnored private var _streamTask: Task<Void, Never>?
+    @ObservationIgnored private var _activeStreamID: UUID?
+    @ObservationIgnored private var _loadGeneration: UInt64 = 0
     @ObservationIgnored private let session: URLSession
 
+    nonisolated private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
     nonisolated private func bumpLoadGeneration() -> UInt64 {
-        loadLifecycleLock.lock()
-        defer { loadLifecycleLock.unlock() }
-        loadGeneration &+= 1
-        return loadGeneration
+        withStateLock {
+            _loadGeneration &+= 1
+            return _loadGeneration
+        }
+    }
+
+    nonisolated private func currentLoadGeneration() -> UInt64 {
+        withStateLock { _loadGeneration }
     }
 
     nonisolated private func isCurrentLoadGeneration(_ generation: UInt64) -> Bool {
-        loadLifecycleLock.lock()
-        defer { loadLifecycleLock.unlock() }
-        return loadGeneration == generation
+        withStateLock { _loadGeneration == generation }
     }
     private static let defaultRemoteContextBudgetTokens = 8192
 
@@ -92,21 +209,26 @@ final class RemoteInferenceService: InferenceService {
     init(
         baseURL: URL? = RemoteInferenceService.storedEndpoint(),
         remoteModelName: String = RemoteInferenceService.storedModelName(),
-        authToken: String? = nil
+        authToken: String? = nil,
+        urlSession: URLSession? = nil
     ) {
-        self.baseURL = baseURL
-        self.remoteModelName = remoteModelName
-        self.authToken = authToken
-        let cfg = URLSessionConfiguration.ephemeral
-        // 这是"多久没收到新数据就超时"。对流式 LLM,危险窗口在**首 token 之前**:
-        // 大模型(12B/云端 120B)prefill 一段长 prompt(agent 的总结/工具回合 prompt 可达数千字)
-        // 再吐第一个 token,常 >30s。卡这里会让长 prompt 轮整轮无输出(本机 LiteRT 无此闸)。
-        // 放宽到 180s 容忍 TTFT;开始流式后 token 间隔很小,不会误伤。整体仍有 resource 600s 兜底。
-        cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 600
-        cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
-        self.stats.backend = "remote"
+        self._baseURL = baseURL
+        self._remoteModelName = remoteModelName
+        self._authToken = authToken
+        if let urlSession {
+            self.session = urlSession
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            // 这是"多久没收到新数据就超时"。对流式 LLM,危险窗口在**首 token 之前**:
+            // 大模型(12B/云端 120B)prefill 一段长 prompt(agent 的总结/工具回合 prompt 可达数千字)
+            // 再吐第一个 token,常 >30s。卡这里会让长 prompt 轮整轮无输出(本机 LiteRT 无此闸)。
+            // 放宽到 180s 容忍 TTFT;开始流式后 token 间隔很小,不会误伤。整体仍有 resource 600s 兜底。
+            cfg.timeoutIntervalForRequest = 180
+            cfg.timeoutIntervalForResource = 600
+            cfg.waitsForConnectivity = false
+            self.session = URLSession(configuration: cfg)
+        }
+        self._stats.backend = "remote"
     }
 
     static func storedEndpoint() -> URL? {
@@ -123,11 +245,23 @@ final class RemoteInferenceService: InferenceService {
 
     /// 远程模型没有「加载」概念 —— 刷新配置 + 确认网关可达即视为已加载。
     func load(modelID: String) async throws {
-        let generation = bumpLoadGeneration()
-        isLoading = true
+        let generation = withMutation(keyPath: \.isLoaded) {
+            withMutation(keyPath: \.isLoading) {
+                withStateLock { () -> UInt64 in
+                    _loadGeneration &+= 1
+                    _isLoaded = false
+                    _isLoading = true
+                    return _loadGeneration
+                }
+            }
+        }
         defer {
-            if isCurrentLoadGeneration(generation) {
-                isLoading = false
+            withMutation(keyPath: \.isLoading) {
+                withStateLock {
+                    if _loadGeneration == generation {
+                        _isLoading = false
+                    }
+                }
             }
         }
 
@@ -142,6 +276,12 @@ final class RemoteInferenceService: InferenceService {
                 baseURL = r.url
                 authToken = r.token
                 remoteModelName = r.modelName
+            } else if modelID.hasPrefix("remote::") {
+                // 已配置绑定解析器却无法解析目标 remote:: 模型时，清除陈旧端点避免静默串台到上一台 Mac。
+                baseURL = nil
+                authToken = nil
+                remoteModelName = ""
+                throw RemoteInferenceError.notConfigured
             } else {
                 baseURL = RemoteInferenceService.storedEndpoint() ?? baseURL
                 if remoteModelName.isEmpty {
@@ -157,65 +297,112 @@ final class RemoteInferenceService: InferenceService {
                 remoteModelName = RemoteInferenceService.storedModelName()
             }
         }
-        guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+
+        let targetSnapshot: (baseURL: URL?, authToken: String?, modelName: String)? = withStateLock {
+            guard _loadGeneration == generation, !Task.isCancelled else {
+                return nil
+            }
+            return (_baseURL, _authToken, _remoteModelName)
+        }
+        guard let targetSnapshot else {
             throw CancellationError()
         }
-        guard let baseURL else {
+        guard let resolvedBaseURL = targetSnapshot.baseURL else {
             throw RemoteInferenceError.notConfigured
         }
-        statusMessage = tr("正在连接 Mac · \(remoteModelName)", "Connecting to Mac · \(remoteModelName)", "Mac に接続中 · \(remoteModelName)")
-        try await pingReachable(baseURL)
+        let resolvedAuthToken = targetSnapshot.authToken
+        let resolvedModelName = targetSnapshot.modelName
+
+        statusMessage = tr("正在连接 Mac · \(resolvedModelName)", "Connecting to Mac · \(resolvedModelName)", "Mac に接続中 · \(resolvedModelName)")
+        try await pingReachable(resolvedBaseURL, authToken: resolvedAuthToken)
         guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
             throw CancellationError()
         }
-        try await prepareRemoteModelIfSupported(baseURL)
-        guard isCurrentLoadGeneration(generation), !Task.isCancelled else {
+        try await prepareRemoteModelIfSupported(
+            resolvedBaseURL,
+            authToken: resolvedAuthToken,
+            modelName: resolvedModelName
+        )
+        let finalized = withMutation(keyPath: \.isLoaded) {
+            withMutation(keyPath: \.statusMessage) {
+                withStateLock { () -> Bool in
+                    guard _loadGeneration == generation, !Task.isCancelled else {
+                        return false
+                    }
+                    _isLoaded = true
+                    _statusMessage = tr("已连接 Mac · \(resolvedModelName)", "Connected to Mac · \(resolvedModelName)", "Mac に接続済み · \(resolvedModelName)")
+                    return true
+                }
+            }
+        }
+        guard finalized else {
             throw CancellationError()
         }
-        isLoaded = true
-        statusMessage = tr("已连接 Mac · \(remoteModelName)", "Connected to Mac · \(remoteModelName)", "Mac に接続済み · \(remoteModelName)")
-        PCLog.debug("[Remote] loaded \(baseURL.absoluteString) model=\(remoteModelName)")
+        PCLog.debug("[Remote] loaded \(resolvedBaseURL.absoluteString) model=\(resolvedModelName)")
     }
 
     func unload() {
-        _ = bumpLoadGeneration()
-        isLoading = false
-        isGenerating = false
-        isLoaded = false
-        statusMessage = ""
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.streamTask?.cancel()
-            self.streamTask = nil
+        let taskToCancel = withMutation(keyPath: \.isLoading) {
+            withMutation(keyPath: \.isGenerating) {
+                withMutation(keyPath: \.isLoaded) {
+                    withMutation(keyPath: \.statusMessage) {
+                        withStateLock { () -> Task<Void, Never>? in
+                            _loadGeneration &+= 1
+                            _isLoading = false
+                            _isGenerating = false
+                            _isLoaded = false
+                            _statusMessage = ""
+                            _activeStreamID = nil
+                            let task = _streamTask
+                            _streamTask = nil
+                            return task
+                        }
+                    }
+                }
+            }
         }
+        taskToCancel?.cancel()
     }
 
     func unloadAsync() async {
-        _ = bumpLoadGeneration()
-        let runningTask = await MainActor.run { () -> Task<Void, Never>? in
-            let task = self.streamTask
-            self.streamTask = nil
-            task?.cancel()
-            return task
+        let (unloadGeneration, taskToCancel) = withStateLock { () -> (UInt64, Task<Void, Never>?) in
+            _loadGeneration &+= 1
+            _activeStreamID = nil
+            let task = _streamTask
+            _streamTask = nil
+            return (_loadGeneration, task)
         }
-        await runningTask?.value
-        await MainActor.run {
-            self.isLoading = false
-            self.isGenerating = false
-            self.isLoaded = false
-            self.statusMessage = ""
+        taskToCancel?.cancel()
+        await taskToCancel?.value
+        withMutation(keyPath: \.isLoading) {
+            withMutation(keyPath: \.isGenerating) {
+                withMutation(keyPath: \.isLoaded) {
+                    withMutation(keyPath: \.statusMessage) {
+                        withStateLock {
+                            guard _loadGeneration == unloadGeneration else { return }
+                            _isLoading = false
+                            _isGenerating = false
+                            _isLoaded = false
+                            _statusMessage = ""
+                        }
+                    }
+                }
+            }
         }
     }
 
     func cancel() {
-        _ = bumpLoadGeneration()
-        isGenerating = false
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.streamTask?.cancel()
-            self.streamTask = nil
-            self.isGenerating = false
+        let taskToCancel = withMutation(keyPath: \.isGenerating) {
+            withStateLock { () -> Task<Void, Never>? in
+                _loadGeneration &+= 1
+                _isGenerating = false
+                _activeStreamID = nil
+                let task = _streamTask
+                _streamTask = nil
+                return task
+            }
         }
+        taskToCancel?.cancel()
     }
 
     // Live：P0 不支持远程 Live。enter / exit 走 no-op (不抛，免得切模型时炸)。
@@ -270,38 +457,162 @@ final class RemoteInferenceService: InferenceService {
 
     // MARK: - Streaming Core
 
+    private actor LazyStreamDriver {
+        private var iterator: AsyncThrowingStream<String, Error>.AsyncIterator?
+        private let makeStream: @Sendable () -> AsyncThrowingStream<String, Error>
+
+        init(makeStream: @escaping @Sendable () -> AsyncThrowingStream<String, Error>) {
+            self.makeStream = makeStream
+        }
+
+        func next() async throws -> String? {
+            var iter: AsyncThrowingStream<String, Error>.AsyncIterator
+            if let existing = iterator {
+                iter = existing
+                iterator = nil
+            } else {
+                iter = makeStream().makeAsyncIterator()
+            }
+            defer { iterator = iter }
+            return try await iter.next()
+        }
+    }
+
     private func streamChat(messages: [GatewayChatMessage]) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task { @MainActor [weak self] in
+        let streamGeneration = currentLoadGeneration()
+        let streamID = UUID()
+        let driver = LazyStreamDriver { [weak self] in
+            self?.makeEagerStreamChat(
+                messages: messages,
+                streamGeneration: streamGeneration,
+                streamID: streamID
+            ) ?? AsyncThrowingStream { $0.finish() }
+        }
+        return AsyncThrowingStream {
+            try await driver.next()
+        }
+    }
+
+    private func makeEagerStreamChat(
+        messages: [GatewayChatMessage],
+        streamGeneration: UInt64,
+        streamID: UUID
+    ) -> AsyncThrowingStream<String, Error> {
+        return AsyncThrowingStream { continuation in
+            let registered = self.withStateLock { () -> Bool in
+                guard self._loadGeneration == streamGeneration else { return false }
+                self._activeStreamID = streamID
+                return true
+            }
+            guard registered else {
+                continuation.finish()
+                return
+            }
+
+            let task = Task { [weak self] in
                 guard let self else { continuation.finish(); return }
-                guard let baseURL = self.baseURL else {
-                    continuation.finish(throwing: RemoteInferenceError.notConfigured)
+
+                enum StartCheck {
+                    case cancelled
+                    case notConfigured
+                    case ready(
+                        baseURL: URL,
+                        authToken: String?,
+                        modelName: String,
+                        temperature: Float,
+                        topP: Float,
+                        maxTokens: Int
+                    )
+                }
+
+                let startCheck = self.withMutation(keyPath: \.isGenerating) {
+                    self.withStateLock { () -> StartCheck in
+                        guard self._loadGeneration == streamGeneration,
+                              self._activeStreamID == streamID,
+                              !Task.isCancelled else {
+                            return .cancelled
+                        }
+                        guard let baseURL = self._baseURL else {
+                            self._activeStreamID = nil
+                            self._streamTask = nil
+                            return .notConfigured
+                        }
+                        self._isGenerating = true
+                        return .ready(
+                            baseURL: baseURL,
+                            authToken: self._authToken,
+                            modelName: self._remoteModelName,
+                            temperature: self._samplingTemperature,
+                            topP: self._samplingTopP,
+                            maxTokens: self._maxOutputTokens
+                        )
+                    }
+                }
+
+                guard case .ready(
+                    let baseURL,
+                    let authToken,
+                    let modelName,
+                    let temperature,
+                    let topP,
+                    let maxTokens
+                ) = startCheck else {
+                    if case .notConfigured = startCheck {
+                        continuation.finish(throwing: RemoteInferenceError.notConfigured)
+                    } else {
+                        continuation.finish()
+                    }
                     return
                 }
 
-                self.isGenerating = true
                 let startTime = CFAbsoluteTimeGetCurrent()
                 var ttftMs: Double?
                 var chunkCount = 0
+
+                func finalizeGenerationMetrics() {
+                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                    self.withMutation(keyPath: \.isGenerating) {
+                        self.withMutation(keyPath: \.stats) {
+                            self.withStateLock {
+                                if self._activeStreamID == streamID {
+                                    self._activeStreamID = nil
+                                    self._streamTask = nil
+                                    if self._loadGeneration == streamGeneration {
+                                        self._isGenerating = false
+                                    }
+                                }
+                                self._stats.ttftMs = ttftMs ?? 0
+                                self._stats.totalChunks = chunkCount
+                                self._stats.chunksPerSec = (elapsed > 0 && chunkCount > 0) ? Double(chunkCount) / elapsed : 0
+                            }
+                        }
+                    }
+                }
 
                 do {
                     var req = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    if let token = self.authToken {
+                    if let token = authToken {
                         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     }
                     let body = GatewayChatCompletionRequest(
-                        model: self.remoteModelName,
+                        model: modelName,
                         messages: messages,
                         stream: true,
                         streamOptions: nil,
-                        temperature: Double(self.samplingTemperature),
-                        topP: Double(self.samplingTopP),
-                        maxTokens: self.maxOutputTokens
+                        temperature: Double(temperature),
+                        topP: Double(topP),
+                        maxTokens: maxTokens
                     )
                     req.httpBody = try JSONEncoder().encode(body)
+
+                    guard self.isCurrentLoadGeneration(streamGeneration), !Task.isCancelled else {
+                        finalizeGenerationMetrics()
+                        continuation.finish()
+                        return
+                    }
 
                     let (bytes, response) = try await self.session.bytes(for: req)
                     guard let http = response as? HTTPURLResponse else {
@@ -327,27 +638,39 @@ final class RemoteInferenceService: InferenceService {
                         chunkCount += 1
                         continuation.yield(content)
                     }
+                    // 先完成指标与 isGenerating 状态复位，再结束流，避免调用方刚退出 for-await 读到陈旧状态。
+                    finalizeGenerationMetrics()
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    finalizeGenerationMetrics()
+                    if Task.isCancelled || !self.isCurrentLoadGeneration(streamGeneration) {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
                 }
-
-                // 收尾：perf 埋点 + 状态复位 (都在 main)。
-                let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                self.isGenerating = false
-                self.stats.ttftMs = ttftMs ?? 0
-                self.stats.totalChunks = chunkCount
-                self.stats.chunksPerSec = (elapsed > 0 && chunkCount > 0) ? Double(chunkCount) / elapsed : 0
             }
-            // streamTask 仅在 main 上读写 (cancel/unload 也 hop 到 main)，避免数据竞争。
-            Task { @MainActor [weak self] in self?.streamTask = task }
+
+            // 同步登记 streamTask，并与代际号 / streamID 共同关闭 cancel 竞态窗口与任务已完成后的滞后覆盖。
+            let shouldCancelImmediately = self.withStateLock { () -> Bool in
+                if self._loadGeneration == streamGeneration {
+                    if self._activeStreamID == streamID {
+                        self._streamTask = task
+                    }
+                    return false
+                }
+                return true
+            }
+            if shouldCancelImmediately {
+                task.cancel()
+            }
             continuation.onTermination = { _ in task.cancel() }
         }
     }
 
     // MARK: - Reachability
 
-    private func pingReachable(_ base: URL) async throws {
+    private func pingReachable(_ base: URL, authToken: String?) async throws {
         var req = URLRequest(url: base.appendingPathComponent("models"))
         req.httpMethod = "GET"
         req.timeoutInterval = 6
@@ -365,8 +688,12 @@ final class RemoteInferenceService: InferenceService {
         }
     }
 
-    private func prepareRemoteModelIfSupported(_ base: URL) async throws {
-        let cleanModel = remoteModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func prepareRemoteModelIfSupported(
+        _ base: URL,
+        authToken: String?,
+        modelName: String
+    ) async throws {
+        let cleanModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanModel.isEmpty else { return }
 
         statusMessage = tr("正在请求 Mac 加载模型 · \(cleanModel)", "Asking Mac to load · \(cleanModel)", "Mac にモデル読込を要求中 · \(cleanModel)")

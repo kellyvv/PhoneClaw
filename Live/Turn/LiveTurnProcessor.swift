@@ -97,14 +97,18 @@ final class LiveTurnProcessor {
     private func makeEventStream(
         tokenStream: AsyncThrowingStream<String, Error>
     ) -> AsyncThrowingStream<LiveOutputEvent, Error> {
-        AsyncThrowingStream { continuation in
-            Task { [weak self] in
-                guard let self else { return }
+        let tokenLimit = maxOutputTokens
+        return AsyncThrowingStream { continuation in
+            let task = Task {
                 let parser = LiveOutputParser()
                 var emittedTokens = 0
 
                 do {
                     for try await delta in tokenStream {
+                        if Task.isCancelled {
+                            continuation.finish()
+                            return
+                        }
                         emittedTokens += 1
                         for event in parser.consume(delta: delta) {
                             continuation.yield(event)
@@ -113,17 +117,24 @@ final class LiveTurnProcessor {
                                 return
                             }
                         }
-                        if emittedTokens >= self.maxOutputTokens {
+                        if emittedTokens >= tokenLimit {
                             break
                         }
                     }
-                    for event in parser.finish() {
-                        continuation.yield(event)
+                    if !Task.isCancelled {
+                        for event in parser.finish() {
+                            continuation.yield(event)
+                        }
                     }
+                    continuation.finish()
+                } catch is CancellationError {
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
             }
         }
     }

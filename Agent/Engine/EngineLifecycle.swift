@@ -98,26 +98,78 @@ extension AgentEngine {
         // MTP 偏好需要在 coordinator.load() 之前同步 — coordinator 内部不管 MTP,
         // 但 inference.load() 读取这个设置来构造 engine.
         inference.setEnableSpeculativeDecoding(config.enableSpeculativeDecoding)
-        if selectedModelCanLoad() {
+
+        let startupModelID = config.selectedModelID
+        let hasRemoteBindings = !lan.bindings.all().isEmpty
+
+        if startupModelID.hasPrefix("remote::") {
+            if hasBoundRemoteModel(startupModelID) {
+                startupTask = Task { [weak self] in
+                    await self?.reconnectRemoteModelOnStartup(expectedModelID: startupModelID)
+                }
+            } else {
+                log("[Model] selected remote model \(startupModelID) has no active Mac binding; waiting for user selection")
+                if hasRemoteBindings {
+                    startupTask = Task { [weak self] in
+                        await self?.refreshRemoteModels()
+                    }
+                }
+            }
+        } else if selectedModelCanLoad() {
             let selectedModelID = config.selectedModelID
             let backend = startupAutoloadBackend(
                 modelID: selectedModelID,
                 preferredBackend: config.preferredBackend
             )
-            Task {
+            startupTask = Task { [weak self] in
+                guard let self else { return }
                 // Coordinator handles: setPreferredBackend → inference.load
                 // 同时维护 RuntimeSessionState: idle → loading → ready | failed
                 do {
-                    try await coordinator.load(
+                    try await self.coordinator.load(
                         modelID: selectedModelID,
                         backend: backend
                     )
                 } catch {
                     log("[Model] startup autoload failed: \(error.localizedDescription)")
                 }
+                if hasRemoteBindings {
+                    await self.refreshRemoteModels()
+                }
             }
         } else {
             log("[Model] selected model \(config.selectedModelID) is not installed; waiting for user selection/download")
+            if hasRemoteBindings {
+                startupTask = Task { [weak self] in
+                    await self?.refreshRemoteModels()
+                }
+            }
+        }
+    }
+
+    func reconnectRemoteModelOnStartup(expectedModelID: String) async {
+        await refreshRemoteModels()
+
+        // 若刷新期间用户已手动切模，或 refreshRemoteModels 已自动切到同机替代模型并触发 reloadModel，则不重复抢占。
+        guard config.selectedModelID == expectedModelID else {
+            return
+        }
+        guard selectedModelCanLoad() else {
+            log("[Model] remote model \(expectedModelID) unavailable during startup reconnect; preserving selection")
+            return
+        }
+        _ = applyModelSelection()
+        guard shouldLoadRuntimeModel(expectedModelID) else {
+            return
+        }
+        do {
+            try await coordinator.load(
+                modelID: expectedModelID,
+                backend: config.preferredBackend
+            )
+            _ = catalog.select(modelID: expectedModelID)
+        } catch {
+            log("[Model] startup remote reconnect failed for \(expectedModelID): \(error.localizedDescription)")
         }
     }
 
@@ -296,6 +348,24 @@ extension AgentEngine {
         return modelCanLoad(model.id)
     }
 
+    func remoteMacID(from modelID: String) -> String? {
+        let parts = modelID.components(separatedBy: "::")
+        guard parts.count == 3,
+              parts[0] == "remote",
+              !parts[1].isEmpty,
+              !parts[2].isEmpty else {
+            return nil
+        }
+        return parts[1]
+    }
+
+    func hasBoundRemoteModel(_ modelID: String) -> Bool {
+        guard let macID = remoteMacID(from: modelID) else {
+            return false
+        }
+        return lan.bindings.binding(macID: macID) != nil
+    }
+
     @discardableResult
     func reconcileSelectedModelIfUnavailable(refreshInstallStates: Bool = false) -> Bool {
         if refreshInstallStates {
@@ -305,6 +375,13 @@ extension AgentEngine {
         if let currentModel = availableModels.first(where: { $0.id == config.selectedModelID }),
            modelCanLoad(currentModel.id) {
             _ = catalog.select(modelID: currentModel.id)
+            return false
+        }
+
+        // 冷启动阶段远程模型目录尚未从 Mac 网关拉取，只要对应 Mac 绑定仍存在，就必须保留用户选择，
+        // 避免误判为未安装并静默覆写回本地模型。
+        if hasBoundRemoteModel(config.selectedModelID) {
+            _ = catalog.select(modelID: config.selectedModelID)
             return false
         }
 

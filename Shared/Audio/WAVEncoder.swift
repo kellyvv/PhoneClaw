@@ -41,7 +41,13 @@ enum WAVEncoder {
         appendLittleEndian(UInt32(dataSize), to: &data)
 
         for sample in samples {
-            let limited = min(max(sample, -1.0), 1.0)
+            // NaN 会绕过 min/max 比较并导致 Int16(scaled) 运行时崩溃；非有限值安全映射为 0 或饱和端值。
+            let limited: Float
+            if sample.isNaN {
+                limited = 0.0
+            } else {
+                limited = min(max(sample, -1.0), 1.0)
+            }
             let scaled = limited * Float(Int16.max)
             let pcmSample = roundSamples ? Int16(scaled.rounded()) : Int16(scaled)
             appendLittleEndian(pcmSample, to: &data)

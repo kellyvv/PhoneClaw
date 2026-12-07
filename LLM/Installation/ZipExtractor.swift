@@ -1,5 +1,6 @@
 import Foundation
 import Compression
+import zlib
 
 // MARK: - ZipExtractor
 //
@@ -62,7 +63,6 @@ enum ZipExtractor {
         guard FileManager.default.fileExists(atPath: archiveURL.path) else {
             throw ZipExtractorError.fileNotFound(archiveURL)
         }
-        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
 
         // 整档读到内存:
         //   优点: 实现简单 (mmap-like 随机访问), 不用流式解析 ECDR/CDH.
@@ -83,8 +83,36 @@ enum ZipExtractor {
                                                 offset: centralDirectory.offset,
                                                 count: centralDirectory.count)
 
-        for entry in entries {
-            try extractEntry(entry, archiveData: data, to: destinationDirectory)
+        // 先对全部条目执行路径穿越 / 符号链接 / 压缩特性预校验，再落盘，防止恶意归档残留部分已解压文件。
+        let canonicalDestination = destinationDirectory.standardizedFileURL
+        let validatedEntries = try entries.map { entry -> (ZipEntry, URL) in
+            let outURL = try validatedOutputURL(for: entry, in: canonicalDestination)
+            return (entry, outURL)
+        }
+
+        let fileManager = FileManager.default
+        let destinationExistedBefore = fileManager.fileExists(atPath: canonicalDestination.path)
+        try fileManager.createDirectory(at: canonicalDestination, withIntermediateDirectories: true)
+
+        var createdPaths: [URL] = []
+        do {
+            for (entry, outURL) in validatedEntries {
+                try extractEntry(
+                    entry,
+                    archiveData: data,
+                    to: outURL,
+                    rootDestination: canonicalDestination,
+                    createdPaths: &createdPaths
+                )
+            }
+        } catch {
+            for url in createdPaths.reversed() {
+                try? fileManager.removeItem(at: url)
+            }
+            if !destinationExistedBefore {
+                try? fileManager.removeItem(at: canonicalDestination)
+            }
+            throw error
         }
     }
 
@@ -107,11 +135,14 @@ enum ZipExtractor {
 
         var ecdrOffset: Int?
         let scanStart = data.count - maxScan
-        // 倒着扫, 找到第一个 ECDR signature 就行 (zip 规范 ECDR 必须是文件末尾)
+        // 倒着扫, 找到满足 commentLen 边界的 ECDR signature，避免误命中注释中的伪签名
         for i in stride(from: data.count - 22, through: scanStart, by: -1) {
             if data.readUInt32LE(at: i) == signature {
-                ecdrOffset = i
-                break
+                let commentLen = Int(data.readUInt16LE(at: i + 20))
+                if i + 22 + commentLen == data.count {
+                    ecdrOffset = i
+                    break
+                }
             }
         }
         guard let ecdr = ecdrOffset else {
@@ -144,10 +175,12 @@ enum ZipExtractor {
     private struct ZipEntry {
         let fileName: String
         let compressionMethod: UInt16   // 0=STORED, 8=DEFLATE
+        let crc32: UInt32               // CDH offset 16..19 期望的解压后 IEEE CRC-32
         let compressedSize: Int
         let uncompressedSize: Int
         let localHeaderOffset: Int       // 偏移到 local file header
         let isDirectory: Bool            // 文件名以 "/" 结尾
+        let isSymlink: Bool              // Unix symlink 外部属性 (0o120000)
     }
 
     private static func parseCentralDirectory(data: Data, offset: Int, count: Int) throws -> [ZipEntry] {
@@ -166,20 +199,26 @@ enum ZipExtractor {
             }
 
             // CDH 结构 (节选, 全字段见 PKWARE APPNOTE.TXT):
+            //   8..9   general purpose bit flag (2)
             //   10..11 compression method (2)
+            //   16..19 crc-32 (4)
             //   20..23 compressed size (4)
             //   24..27 uncompressed size (4)
             //   28..29 file name length (2)
             //   30..31 extra field length (2)
             //   32..33 file comment length (2)
+            //   38..41 external file attributes (4)
             //   42..45 local header offset (4)
             //   46..   file name (variable)
+            let flags = data.readUInt16LE(at: cursor + 8)
             let method = data.readUInt16LE(at: cursor + 10)
+            let expectedCRC32 = data.readUInt32LE(at: cursor + 16)
             let compSize = Int(data.readUInt32LE(at: cursor + 20))
             let uncompSize = Int(data.readUInt32LE(at: cursor + 24))
             let nameLen = Int(data.readUInt16LE(at: cursor + 28))
             let extraLen = Int(data.readUInt16LE(at: cursor + 30))
             let commentLen = Int(data.readUInt16LE(at: cursor + 32))
+            let externalAttrs = data.readUInt32LE(at: cursor + 38)
             let localOffset = Int(data.readUInt32LE(at: cursor + 42))
 
             // Zip64 哨兵
@@ -196,13 +235,25 @@ enum ZipExtractor {
                 throw ZipExtractorError.invalidArchive("CDH \(entryIdx) non-UTF8 filename")
             }
 
+            if (flags & 0x0001) != 0 {
+                throw ZipExtractorError.unsupportedFeature("encrypted entry \(name)")
+            }
+            if method == 0, compSize != uncompSize {
+                throw ZipExtractorError.invalidArchive("STORED size mismatch on \(name)")
+            }
+
+            let unixFileType = (externalAttrs >> 16) & 0o170000
+            let isSymlink = unixFileType == 0o120000
+
             entries.append(ZipEntry(
                 fileName: name,
                 compressionMethod: method,
+                crc32: expectedCRC32,
                 compressedSize: compSize,
                 uncompressedSize: uncompSize,
                 localHeaderOffset: localOffset,
-                isDirectory: name.hasSuffix("/")
+                isDirectory: name.hasSuffix("/"),
+                isSymlink: isSymlink
             ))
 
             cursor = nameStart + nameLen + extraLen + commentLen
@@ -213,18 +264,78 @@ enum ZipExtractor {
 
     // MARK: - Per-entry extraction
 
-    private static func extractEntry(_ entry: ZipEntry, archiveData: Data, to destinationDirectory: URL) throws {
-        // Zip-Slip 防御: 拒绝绝对路径或包含 ".." 的相对路径
-        if entry.fileName.hasPrefix("/")
+    private static func validatedOutputURL(for entry: ZipEntry, in canonicalDestination: URL) throws -> URL {
+        // Zip-Slip 防御: 拒绝符号链接、空路径、NUL 字节、绝对路径、反斜杠、包含 ".." 的路径以及规范化后逃逸出目标目录的路径。
+        if entry.isSymlink
+            || entry.fileName.isEmpty
+            || entry.fileName.contains("\0")
+            || entry.fileName.hasPrefix("/")
             || entry.fileName.contains("\\")
             || entry.fileName.split(separator: "/").contains(where: { $0 == ".." }) {
             throw ZipExtractorError.pathTraversal(entry.fileName)
         }
 
-        let outURL = destinationDirectory.appendingPathComponent(entry.fileName)
+        let outURL = canonicalDestination
+            .appendingPathComponent(entry.fileName)
+            .standardizedFileURL
+        let destPath = canonicalDestination.path
+        let destPrefix = destPath.hasSuffix("/") ? destPath : destPath + "/"
+        guard outURL.path.hasPrefix(destPrefix) else {
+            throw ZipExtractorError.pathTraversal(entry.fileName)
+        }
+        return outURL
+    }
 
+    static func crc32Checksum(of data: Data) -> UInt32 {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.bindMemory(to: Bytef.self).baseAddress else {
+                return 0
+            }
+            var crc = zlib.crc32(0, nil, 0)
+            var offset = 0
+            let total = rawBuffer.count
+            let maxChunk = Int(uInt.max)
+            while offset < total {
+                let chunk = min(total - offset, maxChunk)
+                crc = zlib.crc32(crc, base.advanced(by: offset), uInt(chunk))
+                offset += chunk
+            }
+            return UInt32(truncatingIfNeeded: crc)
+        }
+    }
+
+    private static func missingAncestorDirectories(
+        of directory: URL,
+        stoppingAt root: URL,
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        var missing: [URL] = []
+        var current = directory.standardizedFileURL
+        let rootPath = root.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        while current.path != rootPath && current.path.hasPrefix(rootPrefix) {
+            if fileManager.fileExists(atPath: current.path) {
+                break
+            }
+            missing.append(current)
+            current = current.deletingLastPathComponent().standardizedFileURL
+        }
+        return missing.reversed()
+    }
+
+    private static func extractEntry(
+        _ entry: ZipEntry,
+        archiveData: Data,
+        to outURL: URL,
+        rootDestination: URL,
+        createdPaths: inout [URL]
+    ) throws {
+        let fileManager = FileManager.default
         if entry.isDirectory {
-            try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+            let missingDirs = missingAncestorDirectories(of: outURL, stoppingAt: rootDestination, fileManager: fileManager)
+            try fileManager.createDirectory(at: outURL, withIntermediateDirectories: true)
+            createdPaths.append(contentsOf: missingDirs)
             return
         }
 
@@ -273,11 +384,29 @@ enum ZipExtractor {
             throw ZipExtractorError.unsupportedFeature("compression method \(entry.compressionMethod) on \(entry.fileName)")
         }
 
+        let actualCRC32 = crc32Checksum(of: outData)
+        guard actualCRC32 == entry.crc32 else {
+            throw ZipExtractorError.extractionFailed(
+                String(
+                    format: "CRC-32 mismatch on %@: got 0x%08x, want 0x%08x",
+                    entry.fileName,
+                    actualCRC32,
+                    entry.crc32
+                )
+            )
+        }
+
         // 父目录可能没显式 directory entry, 这里保险一下
         let parent = outURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let missingDirs = missingAncestorDirectories(of: parent, stoppingAt: rootDestination, fileManager: fileManager)
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        createdPaths.append(contentsOf: missingDirs)
 
+        let fileExistedBefore = fileManager.fileExists(atPath: outURL.path)
         try outData.write(to: outURL, options: .atomic)
+        if !fileExistedBefore {
+            createdPaths.append(outURL)
+        }
     }
 
     /// DEFLATE 解压: Apple Compression.framework 的 ZLIB algorithm 接收 raw

@@ -19,6 +19,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct PhoneClawApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    static func isRunningUnitTestHost(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil
+    }
+
     init() {
         // ⚠️ CRITICAL: LiteRTBootstrap MUST be the first call, orchestrated via AppStartupOrchestrator.
         // LiteRT's accelerator registry is a process-level singleton that seals
@@ -40,12 +48,21 @@ struct PhoneClawApp: App {
         )
 
         #if DEBUG
-        AudioBypassTest.runIfRequested()
+        if !Self.isRunningUnitTestHost() {
+            AudioBypassTest.runIfRequested()
+        }
         #endif
     }
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            if Self.isRunningUnitTestHost() {
+                // 单元测试宿主模式下挂载空占位视图，避免后台并发构造完整 ContentView / AgentEngine 污染全局状态。
+                Color.clear
+                    .accessibilityIdentifier("PhoneClawUnitTestHostView")
+            } else {
+                ContentView()
+            }
         }
     }
 }

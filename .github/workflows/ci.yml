@@ -34,11 +34,11 @@ jobs:
       - name: L0 - Check project file and static invariants
         run: |
           plutil -lint PhoneClaw.xcodeproj/project.pbxproj Info.plist LiveLand/Widget/Info.plist MacGateway/Info.plist
-          if grep -rn "debug_mic\.wav" App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway LocalPackages; then
+          if grep -rn "debug_mic\.wav" App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway LocalPackages PhoneClawTests; then
             echo "Found forbidden debug_mic.wav reference"
             exit 1
           fi
-          bad_symlinks="$(find App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway Tests LocalPackages Experiments \( -name .build -o -name DerivedData -o -name .oracle-venv -o -name .venv \) -prune -o -type l -print 2>/dev/null || true)"
+          bad_symlinks="$(find App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway Tests PhoneClawTests LocalPackages Experiments \( -name .build -o -name DerivedData -o -name .oracle-venv -o -name .venv \) -prune -o -type l -print 2>/dev/null || true)"
           if [ -n "$bad_symlinks" ]; then
             echo "Found forbidden business symlink(s):"
             echo "$bad_symlinks"
@@ -54,7 +54,7 @@ jobs:
       - name: L2 - Build PhoneClawGateway.app
         run: bash MacGateway/build-app.sh
 
-      - name: L2 - Build PhoneClaw (iOS Device Generic)
+      - name: L2 - Build PhoneClaw for testing (iOS Device Generic)
         run: |
           xcodebuild \
             -project PhoneClaw.xcodeproj \
@@ -63,7 +63,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath "${{ runner.temp }}/DerivedDataDevice" \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            build-for-testing
 
       - name: L2 - Build PhoneClaw (iOS Simulator)
         run: |
@@ -75,6 +75,35 @@ jobs:
             -derivedDataPath "${{ runner.temp }}/DerivedData" \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: L2 - Run PhoneClawTests (iOS Simulator)
+        run: |
+          SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((ver, d["name"], d["udid"]))
+          candidates.sort(reverse=True)
+          if not candidates:
+              sys.exit("No available iOS iPhone Simulator found")
+          print(candidates[0][2])
+          ')"
+          echo "Using iOS Simulator UDID: ${SIM_UDID}"
+          xcodebuild \
+            -project PhoneClaw.xcodeproj \
+            -scheme PhoneClaw \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "${{ runner.temp }}/DerivedData" \
+            -only-testing:PhoneClawTests \
+            CODE_SIGNING_ALLOWED=NO \
+            test
 
       - name: L2 - Build PhoneClawLiveActivityWidget (iOS Simulator)
         run: |

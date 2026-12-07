@@ -85,7 +85,7 @@ struct AssistantTextBlock: Identifiable {
                 continue
             }
 
-            if rawLine.first?.isWhitespace == true, appendToLastList(rawLine) {
+            if paragraph.isEmpty, rawLine.first?.isWhitespace == true, appendToLastList(rawLine) {
                 continue
             }
 
@@ -147,8 +147,12 @@ struct AssistantTextBlock: Identifiable {
         let marker = line[index]
         guard marker == "." || marker == "、" || marker == ")" || marker == "）" else { return nil }
         index = line.index(after: index)
-        guard index < line.endIndex, line[index].isWhitespace else { return nil }
+        guard index < line.endIndex else { return nil }
+        if marker == "." || marker == ")" {
+            guard line[index].isWhitespace else { return nil }
+        }
         let text = line[index...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
         return (number, text)
     }
 
@@ -294,7 +298,7 @@ extension AssistantTextBlock {
                 flushParagraph()
                 continue
             }
-            if rawLine.first?.isWhitespace == true, appendToLastList(rawLine) {
+            if paragraph.isEmpty, rawLine.first?.isWhitespace == true, appendToLastList(rawLine) {
                 continue
             }
             let line = trimmedLine
@@ -365,6 +369,7 @@ private final class StreamingMarkdownParseCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var stableBlocks: [AssistantTextBlock] = []
+    private var stablePrefixLines: [String] = []
     private var stableLineCount = 0
     private var firstLine = ""
     private var boundaryLine = ""
@@ -378,6 +383,7 @@ private final class StreamingMarkdownParseCache: @unchecked Sendable {
         // 前缀对不上（换消息 / 重试 / 编辑）就丢弃缓存，退化为全量，正确性不受影响。
         if !isPrefixConsistent(with: lines) {
             stableBlocks = []
+            stablePrefixLines = []
             stableLineCount = 0
         }
 
@@ -388,7 +394,10 @@ private final class StreamingMarkdownParseCache: @unchecked Sendable {
             for block in newlyStable {
                 stableBlocks.append(AssistantTextBlock(id: stableBlocks.count, kind: block.kind))
             }
-            stableLineCount += advance
+            if advance > 0 {
+                stablePrefixLines.append(contentsOf: lines[stableLineCount..<(stableLineCount + advance)])
+                stableLineCount += advance
+            }
         }
 
         firstLine = lines.first ?? ""
@@ -404,11 +413,12 @@ private final class StreamingMarkdownParseCache: @unchecked Sendable {
         return result
     }
 
-    /// O(1) 前缀校验：首行与定稿边界行不变即认为是同一条消息的增量。
+    /// 先用首行与定稿边界行做 O(1) 快速淘汰，再校验定稿前缀行完全一致，防止不同消息偶合首行和空边界行时返回陈旧缓存。
     private func isPrefixConsistent(with lines: [String]) -> Bool {
         guard stableLineCount > 0 else { return true }
         guard lines.count >= stableLineCount else { return false }
         guard (lines.first ?? "") == firstLine else { return false }
-        return lines[stableLineCount - 1] == boundaryLine
+        guard lines[stableLineCount - 1] == boundaryLine else { return false }
+        return lines.prefix(stableLineCount).elementsEqual(stablePrefixLines)
     }
 }

@@ -15,13 +15,16 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     static let taskIdentifier = "com.kellyvv.phoneclaw.liveland-continuation"
 
     private let lock = NSLock()
-    private let gate = BackgroundGPUContinuationGate()
+    let gate = BackgroundGPUContinuationGate()
+    private let supportsBackgroundGPUOverride: Bool?
     private var registered = false
     private var registrationAccepted = false
     private var activeTitle = "PhoneClaw LiveLand"
     private var activeSubtitle = "Listening"
 
-    private init() {}
+    init(supportsBackgroundGPUOverride: Bool? = nil) {
+        self.supportsBackgroundGPUOverride = supportsBackgroundGPUOverride
+    }
 
     /// 系统到期回收后台续期任务时触发的异步回调：
     /// 严格在等待该异步回调完成推理取消与本地 Metal GPU 运行时卸载后，才向系统调用 `setTaskCompleted(success: false)`。
@@ -31,6 +34,9 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     }
 
     var supportsBackgroundGPU: Bool {
+        if let supportsBackgroundGPUOverride {
+            return supportsBackgroundGPUOverride
+        }
         #if canImport(BackgroundTasks)
         if #available(iOS 26.0, *) {
             return BGTaskScheduler.supportedResources.contains(.gpu)
@@ -251,7 +257,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     }
     #endif
 
-    private func progressUnit(for phase: String) -> Int64 {
+    func progressUnit(for phase: String) -> Int64 {
         switch phase {
         case "starting": return 5
         case "listening": return 15
@@ -266,7 +272,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
         }
     }
 
-    private func clipped(_ text: String) -> String {
+    func clipped(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Active" }
         guard trimmed.count > 80 else { return trimmed }

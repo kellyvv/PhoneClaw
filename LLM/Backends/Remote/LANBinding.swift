@@ -24,10 +24,12 @@ import PhoneClawRemoteProtocol
 final class LANConnectionManager {
     let discovery = LANDiscoveryService()
     @ObservationIgnored let bindings: BindingStore
+    @ObservationIgnored private let session: URLSession
     @ObservationIgnored var lastPairError: String?   // 诊断:配对失败卡在哪一步(UI 显示)
 
-    init(bindings: BindingStore = BindingStore()) {
+    init(bindings: BindingStore = BindingStore(), session: URLSession = .shared) {
         self.bindings = bindings
+        self.session = session
     }
 
     func startDiscovery() { discovery.start() }
@@ -84,7 +86,7 @@ final class LANConnectionManager {
         var req = URLRequest(url: base.appendingPathComponent("models"))
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 8
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
         if let listResponse = try? JSONDecoder().decode(GatewayModelsListResponse.self, from: data) {
             return listResponse.data.map { item in
@@ -213,7 +215,7 @@ final class LANConnectionManager {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONEncoder().encode(GatewayPairRequest(name: deviceName))
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let pairResponse = try? JSONDecoder().decode(GatewayPairResponse.self, from: data) else { return nil }
             return pairResponse.token

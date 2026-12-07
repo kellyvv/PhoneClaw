@@ -93,7 +93,8 @@ final class LiveOutputParser {
             print("[LiveOutputParser] WARN: stream ended mid tool_call, discarded")
 
         case .finished:
-            break
+            // 已提前终结（例如收到 ○/◐ 或闭合 </tool_call> 时已发射过 .done），不再重复发射 .done。
+            return []
         }
 
         state = .finished

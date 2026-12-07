@@ -100,6 +100,7 @@ class AgentEngine {
     @ObservationIgnored private var isSessionPersistenceEnabled = true
     @ObservationIgnored var activeTurnContext: GenerationTurnContext?
     @ObservationIgnored var activeTurnTask: Task<Void, Never>?
+    @ObservationIgnored var startupTask: Task<Void, Never>?
     @ObservationIgnored var isLiveLandTurnActive = false
     @ObservationIgnored var activityEventSink: ((AgentActivityEvent) async -> Void)?
     @ObservationIgnored var toolCallTraceSink: ((RuntimeToolCall) async -> Void)?
@@ -232,7 +233,17 @@ class AgentEngine {
         _ = reconcileSelectedModelIfUnavailable()
         _ = applyModelSelection()
 
-        if !config.selectedModelID.hasPrefix("remote::") {
+        if config.selectedModelID.hasPrefix("remote::"),
+           !selectedModelCanLoad() {
+            if !lan.bindings.all().isEmpty {
+                await refreshRemoteModels(autoReload: false)
+                _ = applyModelSelection()
+            }
+            guard selectedModelCanLoad() else {
+                log("[LiveLand] remote model unavailable: \(config.selectedModelID)")
+                return "当前远程 Mac 模型不可用，请确认 Mac 网关在线后再试。"
+            }
+        } else if !config.selectedModelID.hasPrefix("remote::") {
             let state = installer.installState(for: config.selectedModelID)
             guard state == .downloaded || state == .bundled else {
                 log("[LiveLand] model unavailable: \(config.selectedModelID) state=\(state)")
@@ -491,7 +502,8 @@ class AgentEngine {
     init(
         inference: InferenceService? = nil,
         catalog: ModelCatalog? = nil,
-        installer: ModelInstaller? = nil
+        installer: ModelInstaller? = nil,
+        lan: LANConnectionManager? = nil
     ) {
         // LiteRT 是 iOS-only (xcframework 没有 macOS slice)。Mac harness / CLI
         // 编译时 LiteRTLMSwift 不在作用域, 相应的 LiteRTCatalog / LiteRTBackend /
@@ -514,7 +526,7 @@ class AgentEngine {
         self.legacyContextBudgetPlanner = LegacyBudgetPlanner()
         self.hotfixContextBudgetPlanner = HotfixBudgetPlanner()
         self.toolResultCanonicalizer = LegacyToolCanonicalizer()
-        let lan = LANConnectionManager()
+        let lan = lan ?? LANConnectionManager()
         self.lan = lan
 
         if let inference {
@@ -603,6 +615,7 @@ class AgentEngine {
                 miniCPMV: miniCPMV,
                 remote: remote,
                 foundationModels: foundationModels,
+                catalog: resolvedCatalog,
                 modelLookup: { modelID in
                     resolvedCatalog.availableModels.first(where: { $0.id == modelID })
                 }
@@ -637,17 +650,37 @@ class AgentEngine {
     }
 
     /// 把所有已绑定 Mac 的远程模型刷进 catalog (UI 配对后 / 启动后调用)。
-    func refreshRemoteModels() async {
+    func refreshRemoteModels(autoReload: Bool = true) async {
         var all: [ModelDescriptor] = []
+        var modelsByMacID: [String: [ModelDescriptor]] = [:]
         for binding in lan.bindings.all() {
-            all += await lan.remoteModels(for: binding)
+            let models = await lan.remoteModels(for: binding)
+            modelsByMacID[binding.macID] = models
+            all += models
         }
         catalog.setRemoteModels(all)
-        if config.selectedModelID.hasPrefix("remote::"),
-           !all.contains(where: { $0.id == config.selectedModelID }),
-           let replacement = all.first {
+        guard config.selectedModelID.hasPrefix("remote::"),
+              !all.contains(where: { $0.id == config.selectedModelID }) else {
+            return
+        }
+
+        let replacement: ModelDescriptor?
+        if let selectedMacID = remoteMacID(from: config.selectedModelID),
+           lan.bindings.binding(macID: selectedMacID) != nil {
+            // 已绑定目标 Mac 仍在线但不再提供原模型 → 仅切到同机替代模型；
+            // 若目标 Mac 暂时离线（返回空列表），绝不静默切到另一台 Mac 并覆写用户偏好。
+            replacement = modelsByMacID[selectedMacID]?.first
+        } else {
+            // 目标 Mac 已解除绑定 → 允许回退到其他仍在线的已绑定 Mac 模型。
+            replacement = all.first
+        }
+
+        if let replacement {
             config.selectedModelID = replacement.id
-            reloadModel()
+            _ = catalog.select(modelID: replacement.id)
+            if autoReload {
+                reloadModel()
+            }
         }
     }
 }

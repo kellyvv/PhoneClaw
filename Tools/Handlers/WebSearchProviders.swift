@@ -242,6 +242,11 @@ extension WebTools {
         return stripHTML(text)
     }
 
+    static func parseBingRSS(_ data: Data, source: String) -> [SearchResult] {
+        let parser = BingRSSParser(source: source)
+        return parser.parse(data: data)
+    }
+
     static func extractTitle(from html: String) -> String {
         guard let title = firstCapture(
             pattern: #"(?is)<title[^>]*>(.*?)</title>"#,
@@ -295,6 +300,10 @@ private final class BingRSSParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         buffer += string
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        buffer += String(decoding: CDATABlock, as: UTF8.self)
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {

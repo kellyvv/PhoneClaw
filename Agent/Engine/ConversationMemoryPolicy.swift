@@ -211,7 +211,8 @@ struct ConversationMemoryPolicy {
     private static func truncatedAssistantContent(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > 240 else { return trimmed }
-        let prefix = String(trimmed.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // 截断结果严格 <= 240 字符（239 + "…"），防止下一轮裁剪仍满足 count > 240 造成死循环。
+        let prefix = String(trimmed.prefix(239)).trimmingCharacters(in: .whitespacesAndNewlines)
         return prefix + "…"
     }
 
