@@ -29,16 +29,16 @@ jobs:
       - name: L0 - Check skill translation sync
         run: |
           bash scripts/check-skill-sync.sh
-          bash scripts/check-skill-sync.sh --staged-only
+          bash scripts/check-skill-sync.sh translate
 
       - name: L0 - Check project file and static invariants
         run: |
-          plutil -lint PhoneClaw.xcodeproj/project.pbxproj Info.plist
+          plutil -lint PhoneClaw.xcodeproj/project.pbxproj Info.plist LiveLand/Widget/Info.plist MacGateway/Info.plist
           if grep -rn "debug_mic\.wav" App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway LocalPackages; then
             echo "Found forbidden debug_mic.wav reference"
             exit 1
           fi
-          bad_symlinks="$(find App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway Tests LocalPackages Experiments -type l 2>/dev/null || true)"
+          bad_symlinks="$(find App Agent LLM Live LiveLand Shared Skills Tools UI MacGateway Tests LocalPackages Experiments \( -name .build -o -name DerivedData -o -name .oracle-venv -o -name .venv \) -prune -o -type l -print 2>/dev/null || true)"
           if [ -n "$bad_symlinks" ]; then
             echo "Found forbidden business symlink(s):"
             echo "$bad_symlinks"

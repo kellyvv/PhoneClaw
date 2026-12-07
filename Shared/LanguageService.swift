@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 import SwiftUI
 
 // MARK: - PhoneClaw Language Service
@@ -77,7 +78,7 @@ final class LanguageService {
 
     static let shared = LanguageService()
 
-    private static let defaultsKey = "PhoneClaw.appLanguage"
+    private static let defaultsKey = PhoneClawDefaultsKeys.appLanguage
 
     /// 当前生效的语言上下文。读这个值即可, 无需再问 Locale。
     private(set) var current: LocalizationContext

@@ -87,7 +87,14 @@ public struct BackgroundDownloadTaskContext: Codable, Sendable, Equatable {
               let context = try? JSONDecoder().decode(Self.self, from: data),
               context.schemaVersion == 1,
               DownloadPathSecurity.isValidAssetID(context.assetID),
-              DownloadPathSecurity.isValidRelativePath(context.relativePath) else {
+              DownloadPathSecurity.isValidRelativePath(context.relativePath),
+              DownloadPathSecurity.isValidHTTPSourceURL(context.sourceURL),
+              DownloadPathSecurity.nativeBinaryViolationReason(forPath: context.relativePath) == nil else {
+            return nil
+        }
+        let remotePath = context.sourceURL.path
+        if !remotePath.isEmpty, remotePath != "/",
+           DownloadPathSecurity.nativeBinaryViolationReason(forPath: remotePath, allowLeadingSlash: true) != nil {
             return nil
         }
         return context
@@ -134,6 +141,9 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
     private let stateQueue = DispatchQueue(label: "com.phoneclaw.background-downloads.state")
     private let customConfiguration: URLSessionConfiguration?
     private var transfers: [Int: BackgroundTransfer] = [:]
+    private var recentlyCancelledTaskIDs: Set<Int> = []
+    private var recentlyCancelledOrder: [Int] = []
+    private static let maxTrackedCancelledTasks = 512
     private var manifestRootPaths: Set<String> = []
     private var backgroundCompletionHandlers: [String: () -> Void] = [:]
 
@@ -209,6 +219,7 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         let box = BackgroundDownloadResultBox()
         let transfer = BackgroundTransfer(task: task, resultBox: box, progress: progress)
         stateQueue.sync {
+            recentlyCancelledTaskIDs.remove(task.taskIdentifier)
             transfers[task.taskIdentifier] = transfer
         }
         task.resume()
@@ -229,8 +240,19 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         _ = session
     }
 
+    private func recordCancelledTaskLocked(_ taskIdentifier: Int) {
+        if recentlyCancelledTaskIDs.insert(taskIdentifier).inserted {
+            recentlyCancelledOrder.append(taskIdentifier)
+            if recentlyCancelledOrder.count > Self.maxTrackedCancelledTasks {
+                let evicted = recentlyCancelledOrder.removeFirst()
+                recentlyCancelledTaskIDs.remove(evicted)
+            }
+        }
+    }
+
     internal func cancel(taskIdentifier: Int) {
         let (transfer, staleFileURL): (BackgroundTransfer?, URL?) = stateQueue.sync {
+            recordCancelledTaskLocked(taskIdentifier)
             guard let transfer = transfers[taskIdentifier] else {
                 return (nil, nil)
             }
@@ -243,9 +265,12 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
             try? FileManager.default.removeItem(at: staleFileURL)
         }
         guard let transfer else { return }
+        // 注意：严禁在 cancel 闭包中提前将 taskIdentifier 从 transfers 移除，
+        // 否则紧随到达的 didCompleteWithError(NSURLErrorCancelled) 或在途 didFinishDownloadingTo
+        // 会因查不到记录误入冷恢复路径，将已取消的旧 resumeData / partial 文件重新写回磁盘。
+        // 统一交由终结回调 didCompleteWithError 移除 transfers 条目。
         transfer.task.cancel { [weak self] resumeData in
             let lateFileURL: URL? = self?.stateQueue.sync {
-                _ = self?.transfers.removeValue(forKey: taskIdentifier)
                 let url = transfer.fileURL
                 transfer.fileURL = nil
                 transfer.isTerminated = true
@@ -279,13 +304,18 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        let (transfer, isAlreadyTerminated): (BackgroundTransfer?, Bool) = stateQueue.sync {
+        let (transfer, isAlreadyTerminated, wasExplicitlyCancelled): (BackgroundTransfer?, Bool, Bool) = stateQueue.sync {
+            let cancelled = recentlyCancelledTaskIDs.contains(downloadTask.taskIdentifier)
             guard let transfer = transfers[downloadTask.taskIdentifier] else {
-                return (nil, false)
+                return (nil, false, cancelled)
             }
-            return (transfer, transfer.isTerminated)
+            return (transfer, transfer.isTerminated || cancelled, cancelled)
         }
         guard let transfer else {
+            if wasExplicitlyCancelled {
+                try? FileManager.default.removeItem(at: location)
+                return
+            }
             guard storeColdDownloadedFile(from: location, for: downloadTask) else {
                 Self.logWarning(
                     "background_download_unclaimed_file",
@@ -338,17 +368,21 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        let (transfer, downloadedFileURL, wasTerminated): (BackgroundTransfer?, URL?, Bool) = stateQueue.sync {
+        let (transfer, downloadedFileURL, wasTerminated, wasExplicitlyCancelled): (BackgroundTransfer?, URL?, Bool, Bool) = stateQueue.sync {
+            let cancelled = recentlyCancelledTaskIDs.contains(task.taskIdentifier)
             guard let transfer = transfers.removeValue(forKey: task.taskIdentifier) else {
-                return (nil, nil, false)
+                return (nil, nil, false, cancelled)
             }
-            let terminated = transfer.isTerminated
+            let terminated = transfer.isTerminated || cancelled
             let url = transfer.fileURL
             transfer.fileURL = nil
             transfer.isTerminated = true
-            return (transfer, url, terminated)
+            return (transfer, url, terminated, cancelled)
         }
         guard let transfer else {
+            if wasExplicitlyCancelled {
+                return
+            }
             handleColdTaskCompletion(task: task, error: error)
             return
         }
@@ -435,9 +469,15 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         }
 
         do {
+            let workspace = try validateColdContextPaths(context)
             try FileManager.default.createDirectory(
                 at: context.resumeDataFileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
+            )
+            try DownloadPathSecurity.assertContained(
+                context.resumeDataFileURL,
+                within: workspace,
+                label: context.relativePath
             )
             try resumeData.write(to: context.resumeDataFileURL, options: [.atomic])
             Self.logDebug("[Download] preserved cold resumeData task_id=\(task.taskIdentifier) asset=\(context.assetID) file=\(context.relativePath)")
@@ -449,19 +489,104 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         }
     }
 
+    /// 校验冷恢复上下文中的全部文件路径：
+    /// 1. 若会话已注册 `manifestRootPaths`（生产环境），强制断言全部文件精确落在已注册根的 `.downloads/<assetID>/` 内；
+    /// 2. 若未注册 `manifestRootPaths`（如隔离内存配置单测），强制拒绝路径穿越段、原生二进制后缀、符号链接逃逸及跨目录分散写入。
+    private func expectedWorkspaceDirectory(for context: BackgroundDownloadTaskContext) throws -> (workspace: URL, enforceCanonicalNames: Bool) {
+        guard DownloadPathSecurity.isValidAssetID(context.assetID),
+              DownloadPathSecurity.isValidRelativePath(context.relativePath),
+              DownloadPathSecurity.isValidHTTPSourceURL(context.sourceURL),
+              DownloadPathSecurity.nativeBinaryViolationReason(forPath: context.relativePath) == nil else {
+            throw DownloadFailure.fileSystem("Invalid cold rehydration task context")
+        }
+
+        for rawPath in [context.partialFilePath, context.resumeDataFilePath, context.manifestFilePath].compactMap({ $0 }) {
+            guard !rawPath.isEmpty,
+                  !rawPath.contains("\0"),
+                  !rawPath.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+                throw DownloadFailure.fileSystem("Illegal traversal segment in cold download path: \(rawPath)")
+            }
+        }
+
+        let registeredRoots = stateQueue.sync { manifestRootPaths }
+        let candidatePartial = context.partialFileURL.standardizedFileURL
+
+        if !registeredRoots.isEmpty {
+            for rootPath in registeredRoots {
+                let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
+                let downloadsRoot = rootURL.appendingPathComponent(DownloadManifestStore.workspaceDirectoryName, isDirectory: true)
+                let workspace = downloadsRoot.appendingPathComponent(context.assetID, isDirectory: true)
+                let prefix = workspace.path.hasSuffix("/") ? workspace.path : workspace.path + "/"
+                if candidatePartial.path.hasPrefix(prefix) {
+                    try DownloadPathSecurity.assertContained(workspace, within: downloadsRoot, label: context.assetID)
+                    return (workspace, true)
+                }
+            }
+            throw DownloadFailure.fileSystem("Cold download context escapes registered manifest roots: \(context.assetID)")
+        }
+
+        let relativeDepth = context.relativePath.split(separator: "/").count
+        var inferredWorkspace = candidatePartial
+        for _ in 0..<relativeDepth {
+            inferredWorkspace.deleteLastPathComponent()
+        }
+        guard inferredWorkspace.path != "/" && !inferredWorkspace.path.isEmpty else {
+            throw DownloadFailure.fileSystem("Invalid cold download workspace directory")
+        }
+        return (inferredWorkspace, false)
+    }
+
+    private func validateColdContextPaths(_ context: BackgroundDownloadTaskContext) throws -> URL {
+        let (workspace, enforceCanonicalNames) = try expectedWorkspaceDirectory(for: context)
+        if enforceCanonicalNames {
+            let expectedPartial = try DownloadPathSecurity.containedFileURL(
+                in: workspace,
+                relativePath: context.relativePath,
+                appendingExtension: "part"
+            )
+            guard context.partialFileURL.standardizedFileURL.path == expectedPartial.standardizedFileURL.path else {
+                throw DownloadFailure.fileSystem("Cold partial file path mismatch for \(context.relativePath)")
+            }
+            let expectedResume = try DownloadPathSecurity.containedFileURL(
+                in: workspace,
+                relativePath: context.relativePath,
+                appendingExtension: "resumeData"
+            )
+            guard context.resumeDataFileURL.standardizedFileURL.path == expectedResume.standardizedFileURL.path else {
+                throw DownloadFailure.fileSystem("Cold resumeData file path mismatch for \(context.relativePath)")
+            }
+            if let manifestURL = context.manifestFileURL {
+                let expectedManifest = workspace.appendingPathComponent(DownloadManifestStore.manifestFileName, isDirectory: false)
+                guard manifestURL.standardizedFileURL.path == expectedManifest.standardizedFileURL.path else {
+                    throw DownloadFailure.fileSystem("Cold manifest file path mismatch for \(context.assetID)")
+                }
+                try DownloadPathSecurity.assertContained(manifestURL, within: workspace, label: DownloadManifestStore.manifestFileName)
+            }
+        } else {
+            try DownloadPathSecurity.assertContained(context.partialFileURL, within: workspace, label: context.relativePath)
+            try DownloadPathSecurity.assertContained(context.resumeDataFileURL, within: workspace, label: context.relativePath)
+            if let manifestURL = context.manifestFileURL {
+                try DownloadPathSecurity.assertContained(manifestURL, within: workspace, label: DownloadManifestStore.manifestFileName)
+            }
+        }
+        return workspace
+    }
+
     public func rehydrateColdCompletedFile(
         from location: URL,
         context: BackgroundDownloadTaskContext,
         statusCode: Int?
     ) throws {
-        guard DownloadPathSecurity.isValidAssetID(context.assetID),
-              DownloadPathSecurity.isValidRelativePath(context.relativePath) else {
-            throw DownloadFailure.fileSystem("Invalid cold rehydration task context paths")
+        let workspace = try validateColdContextPaths(context)
+        if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
+            try? FileManager.default.removeItem(at: location)
+            throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
         }
         try FileManager.default.createDirectory(
             at: context.partialFileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        try DownloadPathSecurity.assertContained(context.partialFileURL, within: workspace, label: context.relativePath)
         if context.rangeOffset > 0, !context.usesResumeData {
             guard let statusCode else {
                 throw DownloadFailure.invalidResponse("Missing HTTP status for cold range rehydration")

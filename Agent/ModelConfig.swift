@@ -5,11 +5,11 @@ import PhoneClawCore
 
 @Observable
 class ModelConfig {
-    static let selectedModelDefaultsKey = "PhoneClaw.selectedModelID"
-    static let enableThinkingDefaultsKey = "PhoneClaw.enableThinking"
-    static let preferredBackendDefaultsKey = "PhoneClaw.preferredBackend"
-    private static let preferredBackendDefaultGPUMigrationKey = "PhoneClaw.preferredBackendDefaultGPU.v1"
-    static let enableSpeculativeDecodingDefaultsKey = "PhoneClaw.enableSpeculativeDecoding"
+    static let selectedModelDefaultsKey = PhoneClawDefaultsKeys.selectedModelID
+    static let enableThinkingDefaultsKey = PhoneClawDefaultsKeys.enableThinking
+    static let preferredBackendDefaultsKey = PhoneClawDefaultsKeys.preferredBackend
+    private static let preferredBackendDefaultGPUMigrationKey = PhoneClawDefaultsKeys.preferredBackendDefaultGPUMigration
+    static let enableSpeculativeDecodingDefaultsKey = PhoneClawDefaultsKeys.enableSpeculativeDecoding
     static let defaultPreferredBackend = "gpu"
 
     // 采样参数不再暴露给用户调节。topK/topP/temperature 用 Gemma 4 推荐默认。

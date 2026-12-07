@@ -58,20 +58,28 @@ final class MacGateway {
     private var listener: NWListener?
     private let lock = NSLock()
     private var paired: [PairedDevice]
+    private var transientlyUnhydratedDeviceIDs: Set<String>
+    private var lastTransientHydrationRetryAt: CFAbsoluteTime = 0
+    private let pairedDefaults: UserDefaults
+    private static let transientHydrationRetryCooldown: TimeInterval = 1.0
 
     init(
         port: UInt16, macID: String, name: String,
         providers: [GatewayProvider], defaultProviderID: String,
+        defaults: UserDefaults = .standard,
         onPairRequest: (@Sendable (String) async -> Bool)? = nil,
         onPairedChanged: (@Sendable () -> Void)? = nil,
         onRuntimeEvent: (@Sendable (String) -> Void)? = nil
     ) {
         self.port = port; self.macID = macID; self.name = name
         self.providers = providers; self.defaultProviderID = defaultProviderID
+        self.pairedDefaults = defaults
         self.onPairRequest = onPairRequest
         self.onPairedChanged = onPairedChanged
         self.onRuntimeEvent = onRuntimeEvent
-        self.paired = Self.loadPaired(macID: macID)
+        let loaded = Self.loadPairedWithStatus(macID: macID, defaults: defaults)
+        self.paired = loaded.devices
+        self.transientlyUnhydratedDeviceIDs = loaded.transientDeviceIDs
     }
 
     func start() throws {
@@ -297,31 +305,80 @@ final class MacGateway {
         )
     }
 
-    private func markDeviceSeenIfAuthorized(token: String) -> Bool {
+    /// 在锁外按需水合因锁屏瞬态错误尚未读入内存的已配对设备令牌，杜绝持全局锁执行同步钥匙串 IPC 及对 `.itemNotFound` 僵尸项无限重试。
+    private func hydrateTransientDevicesOutsideLock(allowThrottleBypass: Bool = false) {
+        let nowMono = CFAbsoluteTimeGetCurrent()
+        let pendingIDs: [String] = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !transientlyUnhydratedDeviceIDs.isEmpty else { return [] }
+            if !allowThrottleBypass,
+               lastTransientHydrationRetryAt > 0,
+               (nowMono - lastTransientHydrationRetryAt) < Self.transientHydrationRetryCooldown {
+                return []
+            }
+            return paired
+                .filter { $0.token.isEmpty && transientlyUnhydratedDeviceIDs.contains($0.id) }
+                .map(\.id)
+        }()
+        guard !pendingIDs.isEmpty else { return }
+
+        var fetchedResults: [(id: String, result: KeychainLoadResult)] = []
+        fetchedResults.reserveCapacity(pendingIDs.count)
+        for deviceID in pendingIDs {
+            let result = GatewayCredentialStore.loadPairedDeviceTokenResult(
+                macID: macID,
+                deviceID: deviceID
+            )
+            fetchedResults.append((deviceID, result))
+        }
+
+        lock.lock()
+        var encounteredTransientFailure = false
+        for (deviceID, result) in fetchedResults {
+            guard let index = paired.firstIndex(where: { $0.id == deviceID }) else {
+                transientlyUnhydratedDeviceIDs.remove(deviceID)
+                continue
+            }
+            switch result {
+            case .value(let reloaded):
+                let cleanReloaded = reloaded.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanReloaded.isEmpty {
+                    paired[index].token = cleanReloaded
+                }
+                transientlyUnhydratedDeviceIDs.remove(deviceID)
+            case .itemNotFound:
+                // 条目确已不存在，移出待水合集合防止后续错误请求反复查询钥匙串 IPC。
+                transientlyUnhydratedDeviceIDs.remove(deviceID)
+            case .transientError:
+                encounteredTransientFailure = true
+            }
+        }
+        if encounteredTransientFailure {
+            lastTransientHydrationRetryAt = CFAbsoluteTimeGetCurrent()
+        } else {
+            lastTransientHydrationRetryAt = 0
+        }
+        lock.unlock()
+    }
+
+    func markDeviceSeenIfAuthorized(token: String) -> Bool {
         let candidate = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else { return false }
         let now = Date()
+
+        lock.lock()
+        let directMatchIndex = paired.firstIndex(where: { !$0.token.isEmpty && $0.token == candidate })
+        let hasPendingHydration = !transientlyUnhydratedDeviceIDs.isEmpty
+        lock.unlock()
+
+        if directMatchIndex == nil && hasPendingHydration {
+            hydrateTransientDevicesOutsideLock(allowThrottleBypass: false)
+        }
+
         var changed = false
         lock.lock()
-        var matchedIndex = paired.firstIndex(where: { !$0.token.isEmpty && $0.token == candidate })
-        if matchedIndex == nil {
-            // 若启动时因钥匙串瞬态失败导致内存中尚未缓存 token，在此按需实时重试读取钥匙串，解锁后自动恢复。
-            for index in paired.indices where paired[index].token.isEmpty && paired[index].id.hasPrefix("device-") {
-                if case .value(let reloaded) = GatewayCredentialStore.loadPairedDeviceTokenResult(
-                    macID: macID,
-                    deviceID: paired[index].id
-                ) {
-                    let cleanReloaded = reloaded.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cleanReloaded.isEmpty {
-                        paired[index].token = cleanReloaded
-                        if matchedIndex == nil && cleanReloaded == candidate {
-                            matchedIndex = index
-                        }
-                    }
-                }
-            }
-        }
-        guard let idx = matchedIndex else {
+        guard let idx = paired.firstIndex(where: { !$0.token.isEmpty && $0.token == candidate }) else {
             lock.unlock()
             return false
         }
@@ -345,6 +402,14 @@ final class MacGateway {
     func revoke(token: String) {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else { return }
+
+        lock.lock()
+        let needsHydration = !paired.contains(where: { $0.token == cleanToken }) && !transientlyUnhydratedDeviceIDs.isEmpty
+        lock.unlock()
+        if needsHydration {
+            hydrateTransientDevicesOutsideLock(allowThrottleBypass: true)
+        }
+
         lock.lock()
         let revoked = paired.filter { $0.token == cleanToken }
         guard !revoked.isEmpty else {
@@ -353,10 +418,14 @@ final class MacGateway {
         }
         paired.removeAll { $0.token == cleanToken }
         for device in revoked {
-            GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: device.id)
+            transientlyUnhydratedDeviceIDs.remove(device.id)
         }
         persistPairedLocked()
         lock.unlock()
+
+        for device in revoked {
+            GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: device.id)
+        }
         onPairedChanged?()
     }
 
@@ -370,11 +439,13 @@ final class MacGateway {
             return
         }
         paired.removeAll { $0.id == deviceID }
+        transientlyUnhydratedDeviceIDs.remove(deviceID)
+        persistPairedLocked()
+        lock.unlock()
+
         for device in revoked {
             GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: device.id)
         }
-        persistPairedLocked()
-        lock.unlock()
         onPairedChanged?()
     }
 
@@ -390,16 +461,20 @@ final class MacGateway {
         let replaced = paired.filter { $0.name == name }
         paired.removeAll { $0.name == name }
         for oldDevice in replaced {
-            GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: oldDevice.id)
+            transientlyUnhydratedDeviceIDs.remove(oldDevice.id)
         }
         paired.append(device)
         persistPairedLocked()
         lock.unlock()
+
+        for oldDevice in replaced {
+            GatewayCredentialStore.deletePairedDeviceToken(macID: macID, deviceID: oldDevice.id)
+        }
         return true
     }
 
     private func persistPairedLocked() {
-        Self.savePaired(paired, macID: macID)
+        Self.savePaired(paired, macID: macID, defaults: pairedDefaults)
     }
 
     private static func pairedDefaultsKey(macID: String) -> String {
@@ -407,11 +482,19 @@ final class MacGateway {
     }
 
     static func loadPaired(macID: String, defaults: UserDefaults = .standard) -> [PairedDevice] {
+        loadPairedWithStatus(macID: macID, defaults: defaults).devices
+    }
+
+    private static func loadPairedWithStatus(
+        macID: String,
+        defaults: UserDefaults = .standard
+    ) -> (devices: [PairedDevice], transientDeviceIDs: Set<String>) {
         guard let data = defaults.data(forKey: pairedDefaultsKey(macID: macID)),
               let list = try? JSONDecoder().decode([PairedDevice].self, from: data) else {
-            return []
+            return ([], [])
         }
         var migrated = false
+        var transientDeviceIDs = Set<String>()
         let hydrated: [PairedDevice] = list.map { device in
             let loadResult = GatewayCredentialStore.loadPairedDeviceTokenResult(
                 macID: macID,
@@ -430,9 +513,10 @@ final class MacGateway {
                 }
             }
 
-            // 已迁移的新格式设备（id 以 "device-" 开头）：遇到钥匙串瞬态失败甚至条目缺失时，
-            // 严禁将其从持久化列表中过滤删除，保留设备元数据以便钥匙串恢复后实时重读 token。
             if device.id.hasPrefix("device-") {
+                if case .transientError = loadResult {
+                    transientDeviceIDs.insert(device.id)
+                }
                 return PairedDevice(
                     id: device.id,
                     name: device.name,
@@ -442,8 +526,6 @@ final class MacGateway {
                 )
             }
 
-            // 旧格式记录使用 `id == 明文 token` 存于 UserDefaults：
-            // 仅当成功写入钥匙串后才替换为非敏感 id 并回写擦除明文；若写入失败则保留原记录。
             let legacyToken = device.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !legacyToken.isEmpty else {
                 return device
@@ -470,7 +552,7 @@ final class MacGateway {
         if migrated {
             savePaired(hydrated, macID: macID, defaults: defaults)
         }
-        return hydrated
+        return (hydrated, transientDeviceIDs)
     }
 
     private static func savePaired(_ list: [PairedDevice], macID: String, defaults: UserDefaults = .standard) {

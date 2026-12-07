@@ -4,7 +4,7 @@
 
 A local-first AI Agent framework for phones and edge devices.
 
-![Swift](https://img.shields.io/badge/Swift-5.10-orange?style=flat-square)
+![Swift](https://img.shields.io/badge/Swift-6.0-orange?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-17%2B-blue?style=flat-square)
 ![License](https://img.shields.io/badge/License-Apache%202.0-green?style=flat-square)
 
@@ -180,7 +180,7 @@ PhoneClaw is a mobile-native Agent framework for phones, on-device models, and e
 
 **Mobile Memory Optimization**: Includes model switching, system prompt editing, cache cleanup, and history trimming tuned for phone-scale on-device inference limits.
 
-**Bilingual Experience**: Choose Auto, Chinese, or English in settings. The UI, default system prompt, built-in Skills, tool results, and permission text switch together.
+**Multilingual Experience (Chinese / English / Japanese)**: Choose Auto, Chinese, English, or Japanese in settings. The UI, default system prompt, built-in Skills, tool results, and permission text switch together.
 
 ## Technical Notes
 
@@ -235,7 +235,7 @@ PhoneClaw is a mobile-native Agent framework for phones, on-device models, and e
 
 ## Requirements
 
-- macOS + Xcode 16 or later
+- macOS + Xcode 26 or later (compatible with standard Xcode 26 SDK)
 - iOS 17.0 or later
 - A real device with a developer account (Apple ID)
 
@@ -251,7 +251,7 @@ Model recommendation:
 
 Recommended install: [TestFlight](https://testflight.apple.com/join/YuUSwq78). After installing, download a model in `Model Settings`, then enable the Skills you need.
 
-Building from source requires macOS + Xcode 16+, iOS 17+, a real device, and an Apple ID (all dependencies are resolved automatically via Swift Package Manager).
+Building from source requires macOS + Xcode 26+, iOS 17+, a real device, and an Apple ID (all dependencies are resolved automatically via Swift Package Manager).
 
 ### 1. Clone the repository
 

@@ -45,8 +45,16 @@ class LiveAudioIO: AudioInputStreaming {
     }
 
     private let continuationLock = NSLock()
+    /// 串行化 playerNode.stop / scheduleBuffer / play 调用，防止并发重入时旧代际在锁外 stop() 掐断新语音。
+    /// 锁序严格单向：playerOperationLock → continuationLock（完成回调仅获取 continuationLock，绝无死锁）。
+    private let playerOperationLock = NSLock()
     private var playbackContinuation: CheckedContinuation<Void, Never>?
     private var playbackGeneration: UInt64 = 0
+
+    /// 保护引擎启停代际，防止已 stop() 取消的巡检或异步中断恢复将引擎诈尸重启造成后台幽灵录音。
+    private let lifecycleLock = NSLock()
+    private var isStarted = false
+    private var lifecycleGeneration: UInt64 = 0
 
     /// 当前实例对应的后台语音活跃会话唯一标识
     private let voiceSessionID = UUID()
@@ -92,9 +100,14 @@ class LiveAudioIO: AudioInputStreaming {
 
     /// 同步启动入口（默认使用 `.duplexVoiceChat` 配置，兼容 LiveModeEngine 与调试测试）。
     func start() throws {
+        let capturedGen: UInt64 = lifecycleLock.withLock {
+            lifecycleGeneration &+= 1
+            isStarted = true
+            return lifecycleGeneration
+        }
         do {
             try Self.configureAndActivateAudioSession(for: configuration)
-            try startEngine()
+            try startEngine(expectedLifecycleGeneration: capturedGen)
             BackgroundVoiceActivityRegistry.shared.acquireSession(
                 id: voiceSessionID,
                 grantsBackgroundGPUExemption: configuration.sessionMode == .voiceChat
@@ -109,9 +122,21 @@ class LiveAudioIO: AudioInputStreaming {
     /// 注意：纯采集模式仅保护音频会话不被误停，不授予无条件后台 Metal GPU 豁免（后台 GPU 严格受 `LiveLandBackgroundContinuation` 续期控制）。
     func startForLiveLand() async throws {
         configuration = .inputOnlyMeasurement
+        let capturedGen: UInt64 = lifecycleLock.withLock {
+            lifecycleGeneration &+= 1
+            isStarted = true
+            return lifecycleGeneration
+        }
         do {
             try await Self.configureAndActivateAudioSessionOffMainThread(for: configuration)
-            try startEngine()
+            let stillActive = lifecycleLock.withLock {
+                isStarted && lifecycleGeneration == capturedGen
+            }
+            guard stillActive else {
+                cleanupAfterFailedStart()
+                throw CancellationError()
+            }
+            try startEngine(expectedLifecycleGeneration: capturedGen)
             BackgroundVoiceActivityRegistry.shared.acquireSession(
                 id: voiceSessionID,
                 grantsBackgroundGPUExemption: false
@@ -151,7 +176,13 @@ class LiveAudioIO: AudioInputStreaming {
         }.value
     }
 
-    private func startEngine() throws {
+    private func isLifecycleActive(generation: UInt64) -> Bool {
+        lifecycleLock.withLock {
+            isStarted && lifecycleGeneration == generation
+        }
+    }
+
+    private func startEngine(expectedLifecycleGeneration: UInt64) throws {
         let session = AVAudioSession.sharedInstance()
         if let existingObserver = interruptionObserver {
             NotificationCenter.default.removeObserver(existingObserver)
@@ -260,8 +291,17 @@ class LiveAudioIO: AudioInputStreaming {
         idleCheckTask?.cancel()
         idleCheckTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self else { break }
+                do {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                } catch {
+                    // 收到取消异常立即退出，严禁吞掉取消后误判 !engine.isRunning 诈尸拉起引擎！
+                    break
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.isLifecycleActive(generation: expectedLifecycleGeneration) else {
+                    break
+                }
 
                 if !self.engine.isRunning {
                     do {
@@ -269,6 +309,10 @@ class LiveAudioIO: AudioInputStreaming {
                             try await Self.configureAndActivateAudioSessionOffMainThread(for: self.configuration)
                         } else {
                             try AVAudioSession.sharedInstance().setActive(true)
+                        }
+                        guard !Task.isCancelled,
+                              self.isLifecycleActive(generation: expectedLifecycleGeneration) else {
+                            break
                         }
                         try self.engine.start()
                         self.idleStateLock.withLock {
@@ -316,6 +360,10 @@ class LiveAudioIO: AudioInputStreaming {
     }
 
     func stop() {
+        lifecycleLock.withLock {
+            isStarted = false
+            lifecycleGeneration &+= 1
+        }
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
             interruptionObserver = nil
@@ -330,17 +378,24 @@ class LiveAudioIO: AudioInputStreaming {
         idleCheckTask?.cancel()
         idleCheckTask = nil
 
-        if configuration.enableOutputPlayback {
-            playerNode.stop()
-            engine.mainMixerNode.removeTap(onBus: 0)
+        let contToResume: CheckedContinuation<Void, Never>? = playerOperationLock.withLock {
+            let cont = takePlaybackContinuationForStop()
+            if configuration.enableOutputPlayback {
+                playerNode.stop()
+                engine.mainMixerNode.removeTap(onBus: 0)
+            }
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            if playerNode.engine != nil {
+                engine.detach(playerNode)
+            }
+            return cont
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
 
         BackgroundVoiceActivityRegistry.shared.releaseSession(id: voiceSessionID)
         Self.restoreAmbientAudioSessionIfNoActiveVoice()
 
-        invalidatePlaybackAndResumeContinuation()
+        contToResume?.resume()
         print("\(logTag) Engine stopped")
         #if DEBUG
         print("\(logTag) stop() caller stack:")
@@ -351,21 +406,32 @@ class LiveAudioIO: AudioInputStreaming {
     }
 
     private func cleanupAfterFailedStart() {
+        lifecycleLock.withLock {
+            isStarted = false
+            lifecycleGeneration &+= 1
+        }
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
             interruptionObserver = nil
         }
         idleCheckTask?.cancel()
         idleCheckTask = nil
-        if configuration.enableOutputPlayback {
-            playerNode.stop()
-            engine.mainMixerNode.removeTap(onBus: 0)
+        let contToResume: CheckedContinuation<Void, Never>? = playerOperationLock.withLock {
+            let cont = takePlaybackContinuationForStop()
+            if configuration.enableOutputPlayback {
+                playerNode.stop()
+                engine.mainMixerNode.removeTap(onBus: 0)
+            }
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            if playerNode.engine != nil {
+                engine.detach(playerNode)
+            }
+            return cont
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
         BackgroundVoiceActivityRegistry.shared.releaseSession(id: voiceSessionID)
         Self.restoreAmbientAudioSessionIfNoActiveVoice()
-        invalidatePlaybackAndResumeContinuation()
+        contToResume?.resume()
     }
 
     private static func restoreAmbientAudioSessionIfNoActiveVoice() {
@@ -385,7 +451,13 @@ class LiveAudioIO: AudioInputStreaming {
         switch type {
         case .began:
             print("\(logTag) ⚠️ Audio session interrupted")
+            // 系统中断开始时引擎暂停，立即停止当前播放并唤醒挂起的 playbackContinuation 防止永久泄漏挂死。
+            stopPlayback()
         case .ended:
+            let (isCurrentlyStarted, capturedGen): (Bool, UInt64) = lifecycleLock.withLock {
+                (isStarted, lifecycleGeneration)
+            }
+            guard isCurrentlyStarted else { return }
             let shouldResume = (userInfo[AVAudioSessionInterruptionOptionKey] as? UInt)
                 .map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) }
                 ?? true
@@ -393,9 +465,10 @@ class LiveAudioIO: AudioInputStreaming {
                 if configuration.activateSessionOffMainThread {
                     let config = configuration
                     Task { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.isLifecycleActive(generation: capturedGen) else { return }
                         do {
                             try await Self.configureAndActivateAudioSessionOffMainThread(for: config)
+                            guard self.isLifecycleActive(generation: capturedGen) else { return }
                             try self.engine.start()
                             print("\(self.logTag) ✅ Engine resumed after interruption")
                         } catch {
@@ -431,56 +504,78 @@ class LiveAudioIO: AudioInputStreaming {
 
     func playBuffer(_ buffer: AVAudioPCMBuffer) async {
         guard configuration.enableOutputPlayback else { return }
-        guard playerNode.engine != nil else {
+        guard lifecycleLock.withLock({ isStarted }) else { return }
+
+        // 在 playerOperationLock 保护下原子递增代际并执行 playerNode.stop()，
+        // 严防重入交错时旧代际在锁外滞后调用 stop() 掐断新代际正在播放的语音。
+        let (capturedGeneration, staleContinuation, nodeReady): (UInt64, CheckedContinuation<Void, Never>?, Bool) = playerOperationLock.withLock {
+            guard playerNode.engine != nil else {
+                return (0, nil, false)
+            }
+            let (gen, old) = continuationLock.withLock { () -> (UInt64, CheckedContinuation<Void, Never>?) in
+                playbackGeneration &+= 1
+                _isPlaying = true
+                let previous = playbackContinuation
+                playbackContinuation = nil
+                return (playbackGeneration, previous)
+            }
+            // 严禁在播放阶段重连 playerNode，保持 start() 时建立的 22050Hz 固定连接以保护 AEC。
+            playerNode.stop()
+            return (gen, old, true)
+        }
+        staleContinuation?.resume()
+        guard nodeReady else {
             print("\(logTag) ⚠️ Playback requested before duplex output node was attached")
             return
         }
 
-        // 重入保护：先在锁内递增代际并安全唤醒旧续体，防止前一次 playerNode.stop() 的异步回调
-        // 误将新一轮播放标记为结束或泄漏前一次的 CheckedContinuation。
-        let (capturedGeneration, staleContinuation): (UInt64, CheckedContinuation<Void, Never>?) = continuationLock.withLock {
-            playbackGeneration &+= 1
-            _isPlaying = true
-            let old = playbackContinuation
-            playbackContinuation = nil
-            return (playbackGeneration, old)
-        }
-        staleContinuation?.resume()
-
-        // 严禁在播放阶段重连 playerNode，保持 start() 时建立的 22050Hz 固定连接以保护 AEC。
-        playerNode.stop()
-
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let shouldSchedule: Bool = continuationLock.withLock {
-                guard self.playbackGeneration == capturedGeneration, self._isPlaying else {
+            let didStartPlayback: Bool = playerOperationLock.withLock {
+                guard self.lifecycleLock.withLock({ self.isStarted }),
+                      self.playerNode.engine != nil else {
+                    self.continuationLock.withLock {
+                        if self.playbackGeneration == capturedGeneration {
+                            self._isPlaying = false
+                        }
+                    }
                     return false
                 }
-                self.playbackContinuation = continuation
+                let shouldSchedule: Bool = self.continuationLock.withLock {
+                    guard self.playbackGeneration == capturedGeneration, self._isPlaying else {
+                        return false
+                    }
+                    self.playbackContinuation = continuation
+                    return true
+                }
+                guard shouldSchedule else {
+                    return false
+                }
+
+                self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    guard let self else { return }
+                    let contToResume: CheckedContinuation<Void, Never>? = self.continuationLock.withLock {
+                        guard self.playbackGeneration == capturedGeneration else {
+                            return nil
+                        }
+                        self._isPlaying = false
+                        let current = self.playbackContinuation
+                        self.playbackContinuation = nil
+                        return current
+                    }
+                    guard let contToResume else { return }
+                    print("\(self.logTag) ✅ Playback done")
+                    self.onPlaybackStopped?()
+                    contToResume.resume()
+                }
+                self.playerNode.play()
                 return true
             }
-            guard shouldSchedule else {
-                continuation.resume()
-                return
-            }
 
-            playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                guard let self else { return }
-                let contToResume: CheckedContinuation<Void, Never>? = self.continuationLock.withLock {
-                    guard self.playbackGeneration == capturedGeneration else {
-                        return nil
-                    }
-                    self._isPlaying = false
-                    let current = self.playbackContinuation
-                    self.playbackContinuation = nil
-                    return current
-                }
-                guard let contToResume else { return }
-                print("\(self.logTag) ✅ Playback done")
-                self.onPlaybackStopped?()
-                contToResume.resume()
+            if didStartPlayback {
+                onPlaybackStarted?()
+            } else {
+                continuation.resume()
             }
-            playerNode.play()
-            onPlaybackStarted?()
         }
     }
 
@@ -489,8 +584,13 @@ class LiveAudioIO: AudioInputStreaming {
             invalidatePlaybackAndResumeContinuation()
             return
         }
-        let contToResume = takePlaybackContinuationForStop()
-        playerNode.stop()
+        let contToResume: CheckedContinuation<Void, Never>? = playerOperationLock.withLock {
+            let cont = takePlaybackContinuationForStop()
+            if playerNode.engine != nil {
+                playerNode.stop()
+            }
+            return cont
+        }
         onPlaybackStopped?()
         contToResume?.resume()
     }

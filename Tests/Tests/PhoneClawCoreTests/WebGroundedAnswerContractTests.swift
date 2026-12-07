@@ -151,6 +151,52 @@ final class WebGroundedAnswerContractTests: XCTestCase {
         )
         XCTAssertFalse(jaResult.shouldRepair)
         XCTAssertTrue(jaResult.issues.isEmpty)
+
+        // 对抗回归（P0-5）：日语模式下若模型输出 100% 纯中文正文，
+        // 即使经 appendSourceCitation / ensureLeadingSummaryHeading 自动注入了 3 个平假名的 "まとめ" 标题，
+        // 校验器也必须先剥离标题再统计假名，100% 检出语言不一致并触发修复。
+        let pureChineseDraftInJapaneseMode = """
+        - 价格走势：今天国际现货黄金价格继续震荡上行，交投保持活跃。
+        - 机构观点：多家投行在最新研报中上调了年底目标价区间。
+        """
+        let autoFormattedWithMatomeHeading = WebAnswerValidator.appendSourceCitation(
+            to: pureChineseDraftInJapaneseMode,
+            toolResultDetail: toolDetail,
+            language: .ja
+        )
+        XCTAssertTrue(autoFormattedWithMatomeHeading.hasPrefix("まとめ\n"))
+        let mismatchResult = WebAnswerValidator.validateGroundedWebAnswer(
+            autoFormattedWithMatomeHeading,
+            toolName: "web-search",
+            toolResultDetail: toolDetail,
+            language: .ja
+        )
+        XCTAssertTrue(
+            mismatchResult.shouldRepair,
+            "自动补全的 'まとめ' 标题严禁充当假名配额放行纯中文正文"
+        )
+        XCTAssertTrue(
+            mismatchResult.issues.contains("回答の言語が現在の会話の言語と一致していません。"),
+            "应报告日语语言不匹配问题，实际 issues: \(mismatchResult.issues)"
+        )
+
+        // 同行冒号标题 "まとめ：..." 后跟纯中文正文同样必须被拦截
+        let inlineMatomeChineseAnswer = """
+        まとめ：今日黄金市场核心要点
+        - 价格走势：国际金价维持高位震荡格局。
+        - 机构研判：短期需关注美元指数与利率变化。
+
+        出典
+        1. [news.example.com](https://news.example.com/gold-2026)
+        """
+        let inlineMismatchResult = WebAnswerValidator.validateGroundedWebAnswer(
+            inlineMatomeChineseAnswer,
+            toolName: "web-search",
+            toolResultDetail: toolDetail,
+            language: .ja
+        )
+        XCTAssertTrue(inlineMismatchResult.shouldRepair)
+        XCTAssertTrue(inlineMismatchResult.issues.contains("回答の言語が現在の会話の言語と一致していません。"))
     }
 
     // MARK: - 3. 来源过滤、陈旧日期剔除与概念匹配

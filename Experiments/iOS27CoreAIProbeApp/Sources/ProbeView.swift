@@ -5,7 +5,7 @@ import UIKit
 import CoreAI
 #endif
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 import FoundationModels
 
 @available(iOS 27.0, *)
@@ -113,7 +113,7 @@ struct ProbeView: View {
         result.append("Device: \(UIDevice.current.name)")
         result.append("System: iOS \(UIDevice.current.systemVersion)")
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         result.append("FoundationModels: module present")
         if #available(iOS 27.0, *) {
             let model = SystemLanguageModel.default
@@ -149,7 +149,7 @@ struct ProbeView: View {
         result.append("Foundation test started: \(Self.timestamp())")
         lines = result
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, *) {
             do {
                 let model = SystemLanguageModel.default
@@ -187,7 +187,7 @@ struct ProbeView: View {
         result.append("Router test started: \(Self.timestamp())")
         lines = result
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, *) {
             do {
                 let session = LanguageModelSession(
@@ -243,7 +243,7 @@ struct ProbeView: View {
         result.append("Guided route started: \(Self.timestamp())")
         lines = result
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, *) {
             do {
                 let session = LanguageModelSession(
@@ -287,7 +287,7 @@ struct ProbeView: View {
         result.append("Route matrix mode: stateless sessions")
         lines = result
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, *) {
             do {
                 let cases = Self.routeCases
@@ -344,7 +344,7 @@ struct ProbeView: View {
         result.append("Guarded matrix mode: rules before model")
         lines = result
 
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
         if #available(iOS 27.0, *) {
             do {
                 let cases = Self.routeCases
@@ -597,6 +597,7 @@ struct ProbeView: View {
             self.reason = reason
         }
 
+        #if canImport(FoundationModels) && canImport(CoreAI)
         @available(iOS 27.0, *)
         init(_ route: GuidedSkillRoute) {
             self.action = route.action
@@ -604,5 +605,6 @@ struct ProbeView: View {
             self.toolName = route.toolName
             self.reason = route.reason
         }
+        #endif
     }
 }

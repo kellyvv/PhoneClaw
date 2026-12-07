@@ -877,6 +877,18 @@ extension AgentEngine {
                         log("[Agent] LLM raw: \(text.prefix(300))")
                         continuation.resume(returning: text)
                     case .failure(let error):
+                        if self.isUserCancellationError(error) {
+                            log("[Agent] headless LLM cancelled")
+                            self.finishTurn(context: turnContext, userCancelled: true)
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        if self.isMemoryPressureAbortError(error) {
+                            log("[Agent] headless LLM aborted on memory pressure: \(error.localizedDescription)")
+                            self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                            continuation.resume(returning: nil)
+                            return
+                        }
                         log("[Agent] LLM failed: \(error.localizedDescription)")
                         continuation.resume(returning: nil)
                     }
@@ -1126,6 +1138,13 @@ extension AgentEngine {
                 let reason: GenerationTransaction.TerminationReason =
                     (abortedReason == "memory_pressure") ? .memoryPressure : .error(abortedReason)
                 txn.markTerminated(reason: reason)
+                if reason == .memoryPressure {
+                    // 内存熔断半途打断生成后底层 KV 处于半成品状态，异步重置并重建干净会话。
+                    let activeInference = inference
+                    Task {
+                        await activeInference.resetKVSession()
+                    }
+                }
                 coordinator.completeGeneration()
             } else if let error {
                 txn.markTerminated(reason: .error(error))

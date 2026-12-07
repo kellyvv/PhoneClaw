@@ -1,3 +1,4 @@
+import PhoneClawCore
 import SwiftUI
 
 // MARK: - 显示模型（跨平台共享）

@@ -61,7 +61,8 @@ final class MiniCPMVBackend: InferenceService {
     var statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込み待ち...")
     private(set) var stats = InferenceStats()
     var isLiveSessionActive: Bool { isLiveMode }
-    var usesMetalGPU: Bool { isLoaded && preferGPU }
+    /// 反映当前已加载的 MTMD 上下文是否实际启用了本地 Metal GPU（而非仅修改但尚未重载的 `preferGPU`）。
+    var usesMetalGPU: Bool { isLoaded && loadedUsesGPU }
 
     // MARK: Sampling (per InferenceService)
     //
@@ -85,7 +86,46 @@ final class MiniCPMVBackend: InferenceService {
     @ObservationIgnored private var wrapper: MTMDWrapper?
 
     @ObservationIgnored private var loadedModelID: String?
+    @ObservationIgnored private var loadedUsesGPU: Bool = false
     @ObservationIgnored private var preferGPU: Bool = true
+    @ObservationIgnored private let loadLifecycleLock = NSLock()
+    @ObservationIgnored private var unloadRequestedDuringLoad = false
+    @ObservationIgnored private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
+
+    nonisolated private func markLoadStarted() {
+        loadLifecycleLock.lock()
+        unloadRequestedDuringLoad = false
+        loadLifecycleLock.unlock()
+    }
+
+    nonisolated private func isUnloadRequestedDuringLoad() -> Bool {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return unloadRequestedDuringLoad
+    }
+
+    nonisolated private func finishLoadAndTakeWaiters() -> [CheckedContinuation<Void, Never>] {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        unloadRequestedDuringLoad = false
+        let waiters = activeLoadWaiters
+        activeLoadWaiters.removeAll()
+        return waiters
+    }
+
+    private func waitIfLoadingDuringUnload() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            loadLifecycleLock.lock()
+            if isLoading {
+                unloadRequestedDuringLoad = true
+                activeLoadWaiters.append(continuation)
+                loadLifecycleLock.unlock()
+            } else {
+                loadLifecycleLock.unlock()
+                continuation.resume()
+            }
+        }
+    }
 
     /// KV reuse 状态: 当前 wrapper KV cache 里已 prefill 过的 (role, content) 序列。
     /// 下次 generate 比对 newSegments 与此列表的最长前缀, 只 prefill 增量部分,
@@ -199,6 +239,13 @@ final class MiniCPMVBackend: InferenceService {
             self.isLoading = true
             self.statusMessage = tr("加载 MiniCPM-V...", "Loading MiniCPM-V...", "MiniCPM-V を読み込み中...")
         }
+        markLoadStarted()
+        defer {
+            let waiters = finishLoadAndTakeWaiters()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
         // 如果之前有其它模型, 先清掉
         if let old = wrapper {
@@ -228,6 +275,7 @@ final class MiniCPMVBackend: InferenceService {
         // bundle.coremlPath 正常情况下应该是 nil。这里显式传空字符串作 defense-
         // in-depth: 即使 bundle 解析逻辑未来误把残留 mlmodelc 认出来, 也不进
         // vendor。残留文件由 LiteRTModelStore.cleanupObsoleteCoreMLV46 启动期清。
+        let targetUseGPU = preferGPU
         let params = MTMDParams(
             modelPath: bundle.modelPath.path,
             mmprojPath: bundle.mmprojPath.path,
@@ -236,36 +284,45 @@ final class MiniCPMVBackend: InferenceService {
             nCtx: nCtx,
             nThreads: 6,
             temperature: samplingTemperature,
-            useGPU: preferGPU,
-            mmprojUseGPU: preferGPU,
+            useGPU: targetUseGPU,
+            mmprojUseGPU: targetUseGPU,
             warmup: true,
             imageMaxSliceNums: 9
         )
 
         do {
             try await w.initialize(with: params)
+            if isUnloadRequestedDuringLoad() {
+                await w.cleanup()
+                await MainActor.run {
+                    if self.wrapper === w {
+                        self.wrapper = nil
+                    }
+                    self.isLoading = false
+                    self.isLoaded = false
+                    self.loadedUsesGPU = false
+                }
+                throw CancellationError()
+            }
         } catch {
             await MainActor.run {
                 self.isLoading = false
-                self.statusMessage = tr("加载失败: \(error.localizedDescription)",
-                                        "Load failed: \(error.localizedDescription)",
-                                        "読み込みに失敗しました: \(error.localizedDescription)")
+                self.loadedUsesGPU = false
+                if !(error is CancellationError) {
+                    self.statusMessage = tr("加载失败: \(error.localizedDescription)",
+                                            "Load failed: \(error.localizedDescription)",
+                                            "読み込みに失敗しました: \(error.localizedDescription)")
+                }
             }
             throw error
         }
 
-        // Vision cold-start 预热曾经存在 (用 448×448 白图触发 CoreML merger
-        // lazy load + ANE 第一次编译, ~13s)。CoreML 路径下线后没有冷启动陡峰,
-        // ggml/Metal 首帧 ~1-2s 自然完成, 不再需要 load 时同步预热。
         await MainActor.run {
             self.loadedModelID = modelID
+            self.loadedUsesGPU = targetUseGPU
             self.isLoaded = true
             self.isLoading = false
-            // backend 标签用于 [Perf] 行 + UI tooltip; "llama.cpp-metal" 对齐
-            // LiteRTBackend 的 "litert-gpu" / "litert-cpu" 命名约定 (后端_设备).
-            // CoreML/ANE 只在 vision encode 时介入, 纯文本路径全在 llama.cpp,
-            // 所以这里跟 vision 状态无关.
-            self.stats.backend = self.preferGPU ? "llama.cpp-metal" : "llama.cpp-cpu"
+            self.stats.backend = targetUseGPU ? "llama.cpp-metal" : "llama.cpp-cpu"
             self.statusMessage = tr("MiniCPM-V 已就绪",
                                     "MiniCPM-V ready",
                                     "MiniCPM-V 準備完了")
@@ -279,7 +336,13 @@ final class MiniCPMVBackend: InferenceService {
         isLiveMode = false
         isGenerating = false
         isLoaded = false
+        loadedUsesGPU = false
         loadedModelID = nil
+        if isLoading {
+            loadLifecycleLock.lock()
+            unloadRequestedDuringLoad = true
+            loadLifecycleLock.unlock()
+        }
         statusMessage = tr("已卸载", "Unloaded", "アンロード済み")
         prefilledSegments = []  // KV reuse 跟踪状态归零
         onModelUnloaded?()
@@ -295,6 +358,7 @@ final class MiniCPMVBackend: InferenceService {
     /// 根除切换模型时新旧后端双倍权重驻留引发的 Jetsam 强杀竞态。
     func unloadAsync() async {
         isLiveMode = false
+        await waitIfLoadingDuringUnload()
         let previousTail = takeAndReplaceLiveTxTail(with: nil)
 
         if let previousTail {
@@ -320,6 +384,7 @@ final class MiniCPMVBackend: InferenceService {
         await MainActor.run {
             self.isGenerating = false
             self.isLoaded = false
+            self.loadedUsesGPU = false
             self.loadedModelID = nil
             self.statusMessage = tr("已卸载", "Unloaded", "アンロード済み")
             self.prefilledSegments = []
@@ -332,6 +397,11 @@ final class MiniCPMVBackend: InferenceService {
 
     func cancel() {
         isGenerating = false
+        if isLoading {
+            loadLifecycleLock.lock()
+            unloadRequestedDuringLoad = true
+            loadLifecycleLock.unlock()
+        }
         Task { @MainActor [weak self] in
             self?.wrapper?.stopGeneration()
         }
@@ -363,12 +433,7 @@ final class MiniCPMVBackend: InferenceService {
             throw ModelBackendError.modelNotLoaded
         }
 
-        // 清空状态 — Live mode 从干净 KV 起步, 不复用 chat 路径残留
-        // MTMDWrapper 是 @MainActor, 跨 actor 调用必须 await MainActor.run
-        // (cleanKVCache 返回 Bool @discardableResult, 闭包里显式 _= 避免类型推断成 ()->Bool)
-        await MainActor.run {
-            _ = w.cleanKVCache()
-        }
+        _ = await w.cleanKVCacheInBackground()
         prefilledSegments = []
 
         // 系统提示一次性写进 KV, 后续每轮 generateLive 不再重复
@@ -376,27 +441,7 @@ final class MiniCPMVBackend: InferenceService {
             try await w.addTextInBackground(sp, role: "system")
         }
 
-        // Live mode 切片档位 = 4 (2×2 grid + overview ≈ 315 visual tokens/帧)。
-        //
-        // 历史: 这里曾经设过 1 (= 仅 overview, ~63 token), 对齐 OpenBMB demo
-        // 视频路径的"30 fps 流" 配置。但我们的 Live 不是 30 fps 视频流, 是
-        // **1-2 fps 的语音 + 偶尔贴帧**。slice=1 的代价 (低分辨率视觉编码)
-        // 远大于收益 (高帧率).
-        //
-        // 实测对比 (同一张 360×480 摄像头帧, 同一问题 "你现在能看到什么"):
-        //   MiniCPM-V 4.6 slice=1 (~63 token):   "你可以看到摄像头正在工作的画面"  ← 复述系统通知, 没看图
-        //   Gemma 4 E2B (~2394 patches, 38× 多): "你正在使用电脑，屏幕上显示着一些代码..."  ← 真正描述画面
-        //
-        // 调到 slice=4 让 MiniCPM-V 拿到 ~5× 更多视觉 token (~315 token,
-        // 仍只是 E2B 的 ~1/8, 但应该足以从"复述通知"升级到"具体描述")。
-        // 代价: 每帧 vision encode 从 ~400ms (slice=1) 涨到 ~2s (slice=4),
-        // Live turn E2E ~+1.5s, 但 reply 真有意义比快了 1.5s 但答非所问更重要。
-        //
-        // 未来如果上 30 fps 真视频流, 可以加一个 separate "Live video" 配置 / API
-        // 切回 slice=1。当前这一档对齐"语音 Live 助手 + 偶尔看摄像头"的真实用法。
-        await MainActor.run {
-            w.setImageMaxSliceNums(4)
-        }
+        await w.setImageMaxSliceNumsInBackground(4)
 
         isLiveMode = true
         PCLog.debug("[MiniCPMV] enterLiveMode: KV reset + slice=4, system prompt \(systemPrompt?.isEmpty == false ? "injected" : "skipped")")
@@ -425,10 +470,8 @@ final class MiniCPMVBackend: InferenceService {
                 }
                 if let w = self.wrapper {
                     await w.stopGenerationAndWait()
-                    // 还原 chat 路径默认 (9 slice = 大图/OCR 友好)
-                    w.setImageMaxSliceNums(9)
-                    // 清 KV 但保留模型权重 — 比 reset() 轻 (不卸 ctx)
-                    _ = w.cleanKVCache()
+                    await w.setImageMaxSliceNumsInBackground(9)
+                    _ = await w.cleanKVCacheInBackground()
                 }
                 self.prefilledSegments = []
                 PCLog.debug("[MiniCPMV] exitLiveMode: KV cleared, slice=9 restored")
@@ -552,8 +595,8 @@ final class MiniCPMVBackend: InferenceService {
                 if self.isLiveMode {
                     PCLog.debug("[MiniCPMV] ⚠️ generate(prompt:) called while isLiveMode=true — auto-exitLiveMode + KV reset")
                     self.isLiveMode = false
-                    w.setImageMaxSliceNums(9)
-                    w.cleanKVCache()
+                    await w.setImageMaxSliceNumsInBackground(9)
+                    _ = await w.cleanKVCacheInBackground()
                     self.prefilledSegments = []
                 }
 
@@ -619,7 +662,8 @@ final class MiniCPMVBackend: InferenceService {
                                     )
                                     Task { @MainActor [weak self] in
                                         if let self {
-                                            self.wrapper?.stopGeneration()
+                                            await self.wrapper?.stopGenerationAndWait()
+                                            _ = await self.wrapper?.cleanKVCacheInBackground()
                                             self.isGenerating = false
                                             self.stats.ttftMs = finalTtftMs
                                             self.stats.totalChunks = finalChunkCount
@@ -709,7 +753,7 @@ final class MiniCPMVBackend: InferenceService {
                     if needsReset {
                         // 前缀分叉 (system 变了 / skill 加载 / 历史截断 / 上轮 cancel).
                         // 清 KV cache (保留模型权重) + 从头 prefill。
-                        w.cleanKVCache()
+                        _ = await w.cleanKVCacheInBackground()
                         self.prefilledSegments = []
                     }
 
@@ -856,7 +900,8 @@ final class MiniCPMVBackend: InferenceService {
                                     )
                                     Task { @MainActor [weak self] in
                                         if let self {
-                                            self.wrapper?.stopGeneration()
+                                            await self.wrapper?.stopGenerationAndWait()
+                                            _ = await self.wrapper?.cleanKVCacheInBackground()
                                             self.isGenerating = false
                                             self.stats.ttftMs = finalTtftMs
                                             self.stats.totalChunks = finalChunkCount
@@ -931,7 +976,7 @@ final class MiniCPMVBackend: InferenceService {
 
                 do {
                     // 多模态: 一律 reset, 不复用 KV
-                    w.cleanKVCache()
+                    _ = await w.cleanKVCacheInBackground()
                     self.prefilledSegments = []
 
                     // 1. system (可空)
@@ -1191,7 +1236,6 @@ final class MiniCPMVBackend: InferenceService {
                             PCLog.debug("[MEM] ⚠️ MiniCPMV live headroom \(currentHeadroom) MB < floor \(headroomFloor) MB at chunk \(state.chunkCount), stopping")
                             state.completedSuccessfully = true
                             state.closeTextHandled = true
-                            continuation.finish()
                             state.c?.cancel()
                             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                             let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
@@ -1200,9 +1244,14 @@ final class MiniCPMVBackend: InferenceService {
                             let finalTtftMs = state.ttftMs ?? 0
                             let finalChunkCount = state.chunkCount
                             let tempFilesCopy = state.tempFiles
+                            let abortError = LiteRTMemoryGuardError.headroomExhausted(
+                                availableMB: currentHeadroom,
+                                floorMB: headroomFloor
+                            )
                             Task { @MainActor [weak self] in
                                 guard let self else {
                                     Self.cleanupTempFiles(tempFilesCopy)
+                                    continuation.finish(throwing: abortError)
                                     state.signalDone()
                                     return
                                 }
@@ -1221,6 +1270,7 @@ final class MiniCPMVBackend: InferenceService {
                                     headroomMB: currentHeadroom
                                 )
                                 Self.cleanupTempFiles(tempFilesCopy)
+                                continuation.finish(throwing: abortError)
                                 state.signalDone()
                             }
                             return

@@ -79,6 +79,14 @@ public final class GenerationTransaction: @unchecked Sendable {
         stateLock.withLock { $0.state }
     }
 
+    /// 若当前事务已进入 `.terminated(reason:)` 终态，返回对应的终止原因。
+    public var terminationReason: TerminationReason? {
+        if case .terminated(let reason) = state {
+            return reason
+        }
+        return nil
+    }
+
     /// Whether `begin()` was successfully called (stream was started).
     ///
     /// Used by `ModelRuntimeCoordinator.cancelCurrentGeneration()` to distinguish

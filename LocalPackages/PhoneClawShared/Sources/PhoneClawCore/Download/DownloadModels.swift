@@ -184,20 +184,77 @@ public enum DownloadPathSecurity: Sendable {
         return candidate
     }
 
-    /// 断言候选 URL 在标准化路径及已存在祖先符号链接解析路径上均严格位于基准目录内部。
+    /// 严格校验远端下载源 URL：仅允许携带非空主机的 `http` 或 `https` 协议，拒绝 `file://` 等本地或自定义协议。
+    public static func isValidHTTPSourceURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    /// 检查落盘文件头部前 4 字节是否命中 ELF 或 Mach-O（含 32/64 位与通用 Fat 二进制）原生可执行文件魔数。
+    public static func nativeExecutableMagicViolation(inFileAt fileURL: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4), header.count == 4 else {
+            return nil
+        }
+        let b0 = header[header.startIndex]
+        let b1 = header[header.startIndex + 1]
+        let b2 = header[header.startIndex + 2]
+        let b3 = header[header.startIndex + 3]
+
+        // ELF: 0x7F 'E' 'L' 'F'
+        if b0 == 0x7F && b1 == 0x45 && b2 == 0x4C && b3 == 0x46 {
+            return "ELF executable header detected"
+        }
+
+        let magic32 = (UInt32(b0) << 24) | (UInt32(b1) << 16) | (UInt32(b2) << 8) | UInt32(b3)
+        switch magic32 {
+        case 0xFEEDFACE, 0xCEFAEDFE, // Mach-O 32-bit
+             0xFEEDFACF, 0xCFFAEDFE, // Mach-O 64-bit
+             0xCAFEBABE, 0xBEBAFECA, // Mach-O Universal / Fat (32-bit offset)
+             0xCAFEBABF, 0xBFBAFECA: // Mach-O Universal / Fat (64-bit offset)
+            return String(format: "Mach-O binary header detected (0x%08X)", magic32)
+        default:
+            return nil
+        }
+    }
+
+    /// 断言候选 URL 在标准化路径、逐级子段符号链接检查（含悬空符号链接与目标自身）及真实祖先路径上均严格位于基准目录内部。
     public static func assertContained(_ candidateURL: URL, within baseDirectory: URL, label: String) throws {
-        let standardizedBase = baseDirectory.standardizedFileURL.path
+        let standardizedBaseURL = baseDirectory.standardizedFileURL
+        let standardizedBase = standardizedBaseURL.path
         let basePrefix = standardizedBase.hasSuffix("/") ? standardizedBase : standardizedBase + "/"
-        let standardizedCandidate = candidateURL.standardizedFileURL.path
+        let standardizedCandidateURL = candidateURL.standardizedFileURL
+        let standardizedCandidate = standardizedCandidateURL.path
         guard standardizedCandidate.hasPrefix(basePrefix) else {
             throw DownloadFailure.fileSystem("Path escapes workspace directory: \(label)")
         }
 
         let fm = FileManager.default
+        // 逐级检查基准目录之下的每一个相对子段（包含目标文件自身）：
+        // attributesOfItem 使用 lstat 语义，即使遇到指向外部不存在路径的悬空符号链接也能准确识别为 .typeSymbolicLink。
+        let relativeSuffix = String(standardizedCandidate.dropFirst(basePrefix.count))
+        var currentURL = standardizedBaseURL
+        for component in relativeSuffix.split(separator: "/", omittingEmptySubsequences: true) {
+            currentURL.appendPathComponent(String(component), isDirectory: false)
+            if let attrs = try? fm.attributesOfItem(atPath: currentURL.path),
+               let fileType = attrs[.type] as? FileAttributeType,
+               fileType == .typeSymbolicLink {
+                throw DownloadFailure.fileSystem("Symlink is not allowed inside download directory: \(label)")
+            }
+        }
+
         if fm.fileExists(atPath: standardizedBase) {
-            let realBase = baseDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+            let realBase = standardizedBaseURL.resolvingSymlinksInPath().standardizedFileURL.path
             let realBasePrefix = realBase.hasSuffix("/") ? realBase : realBase + "/"
-            var probe = candidateURL.deletingLastPathComponent()
+            var probe = standardizedCandidateURL
             while !fm.fileExists(atPath: probe.path) {
                 let parent = probe.deletingLastPathComponent()
                 if parent.path == probe.path { break }

@@ -109,7 +109,13 @@ class SkillRegistry {
 
     /// 更新启用状态并立即原子持久化至 UserDefaults
     func setEnabled(_ skillId: String, enabled: Bool) {
-        let canonicalID = disabledSkillStore.setEnabled(skillId, enabled: enabled)
+        let lookupID = canonicalSkillId(for: skillId)
+        let metadataDisabled = skills[lookupID]?.metadata.disabled ?? false
+        let canonicalID = disabledSkillStore.setEnabled(
+            skillId,
+            enabled: enabled,
+            metadataDisabled: metadataDisabled
+        )
         if var def = skills[canonicalID] {
             def.isEnabled = disabledSkillStore.isSkillEnabled(
                 skillID: canonicalID,

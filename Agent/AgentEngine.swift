@@ -587,7 +587,7 @@ class AgentEngine {
             let remote = RemoteInferenceService()
             remote.endpointResolver = { [lan] modelID in await lan.resolveRemoteModel(modelID) }
             let foundationModels: (any InferenceService)?
-            #if canImport(FoundationModels)
+            #if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
             if #available(iOS 27.0, macOS 27.0, *) {
                 foundationModels = FoundationModelsInferenceService()
             } else {
@@ -623,11 +623,22 @@ class AgentEngine {
         self.coordinator.backgroundExecutionExemption = {
             LiveLandBackgroundContinuation.shared.isGPUContinuationActive
         }
-        LiveLandBackgroundContinuation.shared.onExpiration = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.coordinator.isBackgroundGPUContinuationActive = false
-                self.coordinator.handleBackgroundExpiration()
+        let engineInference = self.inference
+        LiveLandBackgroundContinuation.shared.onExpiration = { [weak self, engineInference] in
+            // 第一时间同步向底层 C/C++ 推理引擎发出取消信号，确保严格早于 BGTask.setTaskCompleted。
+            engineInference.cancel()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.coordinator.isBackgroundGPUContinuationActive = false
+                    self.coordinator.handleBackgroundExpiration()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.coordinator.isBackgroundGPUContinuationActive = false
+                    self.coordinator.handleBackgroundExpiration()
+                }
             }
         }
 

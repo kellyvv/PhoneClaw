@@ -93,6 +93,14 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
         }
 
         guard !isCapturing else { return true }
+        guard !BackgroundVoiceActivityRegistry.shared.hasActiveVoiceSession else {
+            lastErrorMessage = tr(
+                "实时语音会话进行中，请先结束实时语音后再录音。",
+                "A live voice session is active. Please stop Live/LiveLand before recording.",
+                "ライブ音声セッションが実行中です。録音する前に終了してください。"
+            )
+            return false
+        }
 
         lastErrorMessage = nil
         decodedSnapshot = nil

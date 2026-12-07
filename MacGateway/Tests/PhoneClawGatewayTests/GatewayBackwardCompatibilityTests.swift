@@ -190,4 +190,193 @@ final class GatewayBackwardCompatibilityTests: XCTestCase {
             XCTAssertTrue(String(decoding: remainingData, as: UTF8.self).contains(legacyPlainToken))
         }
     }
+
+    // MARK: - 二次对抗复审回归（P0-4 & P1-7）：ProviderConfig 写钥匙串失败真保底、瞬态解锁同步回写防误删与未水合设备按令牌撤销
+
+    @MainActor
+    func testProviderConfigKeychainWriteFailurePreservesPlaintextInUserDefaults() throws {
+        let suiteName = "ai.phoneclaw.gateway.tests.provider-fallback.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            GatewayModel.resetSecretTrackerForTesting()
+        }
+        GatewayModel.resetSecretTrackerForTesting()
+
+        let id1 = UUID(uuidString: "AAAAAAAA-1111-2222-3333-444444444444")!
+        let id2 = UUID(uuidString: "BBBBBBBB-1111-2222-3333-444444444444")!
+        let legacyJSON = """
+        [
+          {
+            "uuid": "\(id1.uuidString)",
+            "name": "ollama",
+            "baseURL": "http://127.0.0.1:11434",
+            "kind": "ollama",
+            "apiKey": "sk-preserve-on-failure-111",
+            "modelsText": "qwen3:8b",
+            "enabled": true
+          },
+          {
+            "uuid": "\(id2.uuidString)",
+            "name": "codex",
+            "baseURL": "codex",
+            "kind": "codexCLI",
+            "apiKey": "sk-preserve-on-failure-222",
+            "modelsText": "",
+            "enabled": false
+          }
+        ]
+        """
+        defaults.set(Data(legacyJSON.utf8), forKey: "PhoneClaw.gateway.providers")
+
+        let mockKeychain = InMemoryCredentialStore()
+        mockKeychain.simulatedSaveSuccess = false
+
+        try KeychainCredentialStore.withTestingBackend(mockKeychain) {
+            // 1. loadConfigs 尝试迁移写入钥匙串失败时，重读 UserDefaults JSON 必须完好保留原明文
+            let loaded = GatewayModel.loadConfigs(defaults: defaults)
+            XCTAssertEqual(loaded.first(where: { $0.uuid == id1 })?.apiKey, "sk-preserve-on-failure-111")
+
+            // 2. saveConfigs 再次写入钥匙串失败时，受控保底编码必须在 UserDefaults JSON 中真保留明文（而非被 ProviderConfig.encode 硬编码抹除）
+            var edited = loaded
+            if let idx = edited.firstIndex(where: { $0.uuid == id1 }) {
+                edited[idx].apiKey = "sk-updated-while-keychain-broken-999"
+            }
+            GatewayModel.saveConfigs(edited, defaults: defaults)
+
+            let persistedData = try XCTUnwrap(defaults.data(forKey: "PhoneClaw.gateway.providers"))
+            let persistedRawText = String(decoding: persistedData, as: UTF8.self)
+            XCTAssertTrue(
+                persistedRawText.contains("sk-updated-while-keychain-broken-999"),
+                "钥匙串写入失败时，UserDefaults 持久化 JSON 必须保留新密钥明文作为真实保底"
+            )
+            XCTAssertTrue(
+                persistedRawText.contains("sk-preserve-on-failure-222"),
+                "未改动且尚未迁入钥匙串的第二个账号旧明文同样不得在重编码时蒸发"
+            )
+
+            // 3. 钥匙串恢复可写后再次 saveConfigs，所有密钥迁入钥匙串且 UserDefaults 明文被彻底擦除
+            mockKeychain.simulatedSaveSuccess = true
+            GatewayModel.saveConfigs(edited, defaults: defaults)
+            XCTAssertEqual(
+                mockKeychain.load(service: KeychainServiceNames.gatewayProviders, account: id1.uuidString),
+                "sk-updated-while-keychain-broken-999"
+            )
+            let scrubbedData = try XCTUnwrap(defaults.data(forKey: "PhoneClaw.gateway.providers"))
+            let scrubbedText = String(decoding: scrubbedData, as: UTF8.self)
+            XCTAssertFalse(scrubbedText.contains("sk-updated-while-keychain-broken-999"))
+            XCTAssertFalse(scrubbedText.contains("sk-preserve-on-failure-222"))
+        }
+    }
+
+    @MainActor
+    func testTransientRecoverySyncsInMemoryProviderConfigsAndNeverDeletesSecretOnSubsequentSave() throws {
+        let suiteName = "ai.phoneclaw.gateway.tests.transient-sync.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            GatewayModel.resetSecretTrackerForTesting()
+        }
+        GatewayModel.resetSecretTrackerForTesting()
+
+        let providerUUID = UUID(uuidString: "CCCCCCCC-1111-2222-3333-444444444444")!
+        let realAPIKey = "sk-real-keychain-secret-888"
+        let mockKeychain = InMemoryCredentialStore()
+
+        try KeychainCredentialStore.withTestingBackend(mockKeychain) {
+            // 1. 预置钥匙串中的真实 API Key 与 UserDefaults 中已脱敏的 ProviderConfig
+            XCTAssertTrue(
+                mockKeychain.save(
+                    realAPIKey,
+                    service: KeychainServiceNames.gatewayProviders,
+                    account: providerUUID.uuidString
+                )
+            )
+            let storedConfig = ProviderConfig(
+                uuid: providerUUID,
+                name: "ollama",
+                baseURL: "http://127.0.0.1:11434",
+                kind: .ollama,
+                apiKey: "",
+                modelsText: "qwen3:8b",
+                enabled: true
+            )
+            defaults.set(try JSONEncoder().encode([storedConfig]), forKey: "PhoneClaw.gateway.providers")
+
+            // 2. 模拟 Mac 锁屏状态下启动 GatewayModel：内存中 apiKey 为空，账号标记为瞬态不可达
+            mockKeychain.simulatedLoadError = errSecInteractionNotAllowed
+            let model = GatewayModel(defaults: defaults, autoStart: false)
+            let lockedConfig = try XCTUnwrap(model.providerConfigs.first(where: { $0.uuid == providerUUID }))
+            XCTAssertEqual(lockedConfig.apiKey, "")
+
+            // 3. 钥匙串解锁后调用真实生产方法 model.makeProvider(from:) 触发瞬态恢复
+            mockKeychain.simulatedLoadError = nil
+            _ = model.makeProvider(from: lockedConfig)
+
+            // 断言：内存中权威 providerConfigs 已被同步回写，随后调用 saveConfigs 绝不会误判为“用户主动清空”而删除真密钥
+            let syncedConfig = try XCTUnwrap(model.providerConfigs.first(where: { $0.uuid == providerUUID }))
+            XCTAssertEqual(syncedConfig.apiKey, realAPIKey)
+
+            GatewayModel.saveConfigs(model.providerConfigs, defaults: defaults)
+            XCTAssertEqual(
+                mockKeychain.load(service: KeychainServiceNames.gatewayProviders, account: providerUUID.uuidString),
+                realAPIKey,
+                "瞬态恢复后执行 saveConfigs 严禁误删钥匙串中的真实 API Key"
+            )
+        }
+    }
+
+    func testMacGatewayRevokeByTokenHydratesAndRemovesLockedStartupDeviceAfterUnlock() throws {
+        let suiteName = "ai.phoneclaw.gateway.tests.revoke-locked.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let macID = "mac-revoke-\(UUID().uuidString)"
+        let deviceID = "device-iphone-locked-01"
+        let secretToken = "tok-locked-revoke-654321"
+        let defaultsKey = "PhoneClaw.gateway.pairedDevices.\(macID)"
+
+        let mockKeychain = InMemoryCredentialStore()
+        try KeychainCredentialStore.withTestingBackend(mockKeychain) {
+            XCTAssertTrue(
+                mockKeychain.save(
+                    secretToken,
+                    service: KeychainServiceNames.gatewayPairedDevices,
+                    account: "\(macID)::\(deviceID)"
+                )
+            )
+            let persisted = [
+                PairedDevice(id: deviceID, name: "iPhone Locked", pairedAt: Date(timeIntervalSinceReferenceDate: 766800000))
+            ]
+            defaults.set(try JSONEncoder().encode(persisted), forKey: defaultsKey)
+
+            // 锁屏状态下构造 MacGateway（不启动端口监听），内存中设备 token 为空且处于待水合集合
+            mockKeychain.simulatedLoadError = errSecInteractionNotAllowed
+            let gateway = MacGateway(
+                port: 18089,
+                macID: macID,
+                name: "Test Mac",
+                providers: [EchoProvider(id: "echo")],
+                defaultProviderID: "echo",
+                defaults: defaults
+            )
+            XCTAssertEqual(gateway.pairedDevicesSnapshot().count, 1)
+            XCTAssertEqual(gateway.pairedDevicesSnapshot().first?.token, "")
+
+            // 解锁后设备尚未发来任何请求触发懒水合，此时直接按 token 撤销必须先锁外水合再精准移除
+            mockKeychain.simulatedLoadError = nil
+            gateway.revoke(token: secretToken)
+
+            XCTAssertTrue(gateway.pairedDevicesSnapshot().isEmpty, "解锁后按 token 撤销必须成功移除锁屏启动期间未水合的设备")
+            XCTAssertNil(
+                mockKeychain.load(
+                    service: KeychainServiceNames.gatewayPairedDevices,
+                    account: "\(macID)::\(deviceID)"
+                )
+            )
+        }
+    }
 }

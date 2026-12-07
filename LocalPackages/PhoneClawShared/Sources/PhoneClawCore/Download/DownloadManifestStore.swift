@@ -81,8 +81,14 @@ public actor DownloadManifestStore {
                     "schema v\(manifest.schemaVersion) > v\(DownloadManifest.currentSchemaVersion)"
                 )
             }
-            for file in manifest.files where !DownloadPathSecurity.isValidRelativePath(file.relativePath) {
-                throw DownloadFailure.manifestCorrupt("invalid relative path in manifest: \(file.relativePath)")
+            var seenRelativePaths = Set<String>()
+            for file in manifest.files {
+                guard DownloadPathSecurity.isValidRelativePath(file.relativePath) else {
+                    throw DownloadFailure.manifestCorrupt("invalid relative path in manifest: \(file.relativePath)")
+                }
+                guard seenRelativePaths.insert(file.relativePath).inserted else {
+                    throw DownloadFailure.manifestCorrupt("duplicate relative path in manifest: \(file.relativePath)")
+                }
             }
             return manifest
         } catch let failure as DownloadFailure {

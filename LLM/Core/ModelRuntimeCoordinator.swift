@@ -204,14 +204,22 @@ public final class ModelRuntimeCoordinator {
             throw CoordinatorError.backgroundGPUExecutionDisallowed
         }
 
-        guard sessionState == .idle || sessionState.isStable else {
+        switch sessionState {
+        case .idle, .failed:
+            break
+        default:
             log.error("load(\(modelID, privacy: .public)) rejected: sessionState=\(String(describing: self.sessionState), privacy: .public)")
             throw CoordinatorError.invalidStateTransition("Cannot load from \(sessionState)")
         }
 
-        // Transition: idle → loading
+        // Transition: idle | failed → loading（绑定单调递增代际，阻断并发 unload / 二次 load 交错覆盖）
+        let operationGeneration = recoveryCoordinator.bumpLifecycleGeneration()
         pendingLoadBackend = backend
-        defer { pendingLoadBackend = nil }
+        defer {
+            if recoveryCoordinator.currentLifecycleGeneration == operationGeneration {
+                pendingLoadBackend = nil
+            }
+        }
         transition(to: .loading(modelID: modelID, phase: .loadingWeights))
         PCLog.modelLoadStarted(modelID: modelID, backend: backend)
         log.info("load(\(modelID, privacy: .public), backend=\(backend, privacy: .public)) started")
@@ -220,8 +228,10 @@ public final class ModelRuntimeCoordinator {
             inference.setPreferredBackend(backend)
             try await inference.load(modelID: modelID)
 
-            // 如果在异步加载期间已被并发 unload() 清理，不再篡改当前状态并回收新实例。
-            guard case .loading = sessionState else {
+            // 如果在异步加载期间已被并发 unload() 或新一轮编排操作取代，立即回收新实例且不触碰当前状态。
+            guard recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
+                  case .loading(let loadingModelID, _) = sessionState,
+                  loadingModelID == modelID else {
                 await inference.unloadAsync()
                 throw CoordinatorError.invalidStateTransition("Load superseded while in \(sessionState)")
             }
@@ -232,7 +242,10 @@ public final class ModelRuntimeCoordinator {
                 log.warning("load(\(modelID, privacy: .public)) entered background without GPU exemption; unloading immediately")
                 await inference.unloadAsync()
                 let disallowedError = CoordinatorError.backgroundGPUExecutionDisallowed
-                transition(to: .failed(RuntimeError.from(disallowedError, backend: backend)))
+                if recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
+                   case .loading = sessionState {
+                    transition(to: .failed(RuntimeError.from(disallowedError, backend: backend)))
+                }
                 throw disallowedError
             }
 
@@ -240,8 +253,10 @@ public final class ModelRuntimeCoordinator {
             transition(to: .ready(modelID: modelID, backend: backend), lastKnownBackend: backend)
             log.info("load(\(modelID, privacy: .public)) → ready")
         } catch {
-            // 仅当当前仍处于 .loading 态时迁移至 .failed，避免覆盖并发 unload 的 .unloading / .idle 状态。
-            if case .loading = sessionState {
+            // 仅当操作代际未变且仍处于本轮 .loading 态时迁移至 .failed，绝不覆盖并发 unload 的 .unloading / .idle 状态。
+            if recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
+               case .loading(let loadingModelID, _) = sessionState,
+               loadingModelID == modelID {
                 let runtimeError = RuntimeError.from(error, backend: backend)
                 transition(to: .failed(runtimeError))
             }
@@ -286,7 +301,8 @@ public final class ModelRuntimeCoordinator {
             return
         }
 
-        // Transition: ready → switching
+        // Transition: ready → switching（绑定操作代际）
+        let operationGeneration = recoveryCoordinator.bumpLifecycleGeneration()
         transition(to: .switching(
             from: BackendSwitch(modelID: modelID, backend: currentBackend),
             to: BackendSwitch(modelID: modelID, backend: newBackend)
@@ -296,13 +312,19 @@ public final class ModelRuntimeCoordinator {
         // Synchronous teardown of old engine — must complete before new engine creation
         await inference.unloadAsync()
 
+        // 挂起等待旧引擎销毁期间若被并发 unload() 打断，必须立即中止切换，严禁从 .unloading/.idle 非法跳转或诈尸重载！
+        guard recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
+              case .switching = sessionState else {
+            throw CoordinatorError.invalidStateTransition("Backend switch superseded during unload while in \(sessionState)")
+        }
+
         if refreshAppBackgroundState(),
            targetUsesLocalMetalGPU(modelID: modelID, backend: newBackend),
            !shouldAllowBackgroundGPUExecution(requiresMetalGPU: true) {
             let disallowedError = CoordinatorError.backgroundGPUExecutionDisallowed
             let runtimeError = RuntimeError(
                 message: disallowedError.localizedDescription,
-                category: .engineCreationFailed,
+                category: .backendNotAvailable,
                 recoveryOptions: [.switchBackend(currentBackend), .retry]
             )
             transition(to: .failed(runtimeError))
@@ -311,14 +333,20 @@ public final class ModelRuntimeCoordinator {
 
         // Transition: switching → loading
         pendingLoadBackend = newBackend
-        defer { pendingLoadBackend = nil }
+        defer {
+            if recoveryCoordinator.currentLifecycleGeneration == operationGeneration {
+                pendingLoadBackend = nil
+            }
+        }
         transition(to: .loading(modelID: modelID, phase: .loadingWeights))
 
         do {
             inference.setPreferredBackend(newBackend)
             try await inference.load(modelID: modelID)
 
-            guard case .loading = sessionState else {
+            guard recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
+                  case .loading(let loadingModelID, _) = sessionState,
+                  loadingModelID == modelID else {
                 await inference.unloadAsync()
                 throw CoordinatorError.invalidStateTransition("Backend switch superseded while in \(sessionState)")
             }
@@ -333,11 +361,16 @@ public final class ModelRuntimeCoordinator {
             transition(to: .ready(modelID: modelID, backend: newBackend), lastKnownBackend: newBackend)
             log.info("switchBackend → ready on \(newBackend, privacy: .public)")
         } catch {
-            // Switch failed — offer recovery to original backend
-            if case .loading = sessionState {
+            // Switch failed — 仅在本代际仍处于 .loading 时迁移至 .failed
+            if recoveryCoordinator.currentLifecycleGeneration == operationGeneration,
+               case .loading(let loadingModelID, _) = sessionState,
+               loadingModelID == modelID {
+                let category: RuntimeError.ErrorCategory = (error as? CoordinatorError) == .backgroundGPUExecutionDisallowed
+                    ? .backendNotAvailable
+                    : .engineCreationFailed
                 let runtimeError = RuntimeError(
                     message: "\(newBackend.uppercased()) engine creation failed",
-                    category: .engineCreationFailed,
+                    category: category,
                     recoveryOptions: [.switchBackend(currentBackend), .retry]
                 )
                 transition(to: .failed(runtimeError))
@@ -510,6 +543,7 @@ public final class ModelRuntimeCoordinator {
         guard case .failed(let error) = sessionState else {
             throw CoordinatorError.invalidStateTransition("recover requires .failed state")
         }
+        _ = recoveryCoordinator.bumpLifecycleGeneration()
 
         switch option {
         case .retry:
@@ -741,6 +775,15 @@ public enum CoordinatorError: LocalizedError, Equatable, Sendable {
 public extension RuntimeError {
     /// Create a RuntimeError from a raw Error, inferring category and recovery options.
     static func from(_ error: Error, backend: String = "cpu") -> RuntimeError {
+        if let coordinatorError = error as? CoordinatorError,
+           coordinatorError == .backgroundGPUExecutionDisallowed {
+            return RuntimeError(
+                message: coordinatorError.localizedDescription,
+                category: .backendNotAvailable,
+                recoveryOptions: [.switchBackend("cpu"), .retry]
+            )
+        }
+
         let message = error.localizedDescription
 
         // Classify the error

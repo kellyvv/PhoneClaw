@@ -4,7 +4,7 @@
 
 面向手机和端侧设备的完全离线优先 AI Agent 框架。
 
-![Swift](https://img.shields.io/badge/Swift-5.10-orange?style=flat-square)
+![Swift](https://img.shields.io/badge/Swift-6.0-orange?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-17%2B-blue?style=flat-square)
 ![License](https://img.shields.io/badge/License-Apache%202.0-green?style=flat-square)
 
@@ -181,7 +181,7 @@ PhoneClaw 是面向手机、移动端和端侧设备设计的 Agent 框架，围
 
 **移动端内存优化**：内置模型切换、System Prompt 编辑、缓存清理和历史裁剪，针对手机端本地推理的内存限制做了优化。
 
-**中英文双语体验**：配置页可选择自动、中文或 English。切换语言会同步 UI、默认系统提示词、内置 Skill、工具结果和权限文案。
+**中英日多语言体验**：配置页可选择自动、中文、English 或日本語。切换语言会同步 UI、默认系统提示词、内置 Skill、工具结果和权限文案。
 
 ## 技术文章
 
@@ -238,7 +238,7 @@ PhoneClaw 是面向手机、移动端和端侧设备设计的 Agent 框架，围
 
 推荐安装方式：[TestFlight](https://testflight.apple.com/join/YuUSwq78)。安装后在「模型设置」下载模型，再按需开启 Skill 权限。
 
-源码构建环境要求：macOS + Xcode 16+，iOS 17+，真机 + Apple ID（所有依赖通过 Swift Package Manager 自动解析）
+源码构建环境要求：macOS + Xcode 26+（兼容标准 Xcode 26 SDK），iOS 17+，真机 + Apple ID（所有依赖通过 Swift Package Manager 自动解析）
 
 | 模型 | 适用场景 |
 |------|---------|

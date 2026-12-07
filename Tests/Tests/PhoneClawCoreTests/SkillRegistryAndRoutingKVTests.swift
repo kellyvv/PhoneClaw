@@ -51,6 +51,16 @@ final class SkillRegistryAndRoutingKVTests: XCTestCase {
 
         let thirdInstance = DisabledSkillDefaultsStore(userDefaults: defaults)
         XCTAssertTrue(thirdInstance.isSkillEnabled(skillID: "experimental-skill", metadataDisabled: true))
+
+        // 二次复审回归（P2-4）：默认启用的技能（metadataDisabled == false）被关闭后再重新开启时，
+        // 仅应从 disabledSkillIDs 移除，绝不能污染写入 enabledSkillIDs，确保后续版本若将该技能下架（metadataDisabled 变更为 true）仍能正常禁用。
+        var fourthInstance = thirdInstance
+        fourthInstance.setEnabled("notes", enabled: false, metadataDisabled: false)
+        XCTAssertFalse(fourthInstance.isSkillEnabled(skillID: "notes", metadataDisabled: false))
+        fourthInstance.setEnabled("notes", enabled: true, metadataDisabled: false)
+        XCTAssertTrue(fourthInstance.isSkillEnabled(skillID: "notes", metadataDisabled: false))
+        XCTAssertFalse(fourthInstance.enabledSkillIDs.contains("notes"))
+        XCTAssertFalse(fourthInstance.isSkillEnabled(skillID: "notes", metadataDisabled: true))
     }
 
     // MARK: - 第 3 层 FoundationModels 前置筛查解除死锁测试

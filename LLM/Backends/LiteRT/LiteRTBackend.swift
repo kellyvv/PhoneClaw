@@ -2,6 +2,9 @@ import Foundation
 import CoreImage
 import PhoneClawCore
 import PhoneClawEngine
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - LiteRT Backend
 //
@@ -30,7 +33,8 @@ final class LiteRTBackend: InferenceService {
     var statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
     private(set) var stats = InferenceStats()
     var isLiveSessionActive: Bool { liveModeActive }
-    var usesMetalGPU: Bool { isLoaded && (preferredBackend == "gpu" || currentEngineMode == .multimodal) }
+    /// 严格反映当前已驻留内存的底层引擎是否真正占用了本地 Metal GPU（而非仅修改但尚未重载的 `preferredBackend`）。
+    var usesMetalGPU: Bool { isLoaded && (loadedBackend == "gpu" || loadedVisionBackend == "gpu") }
 
     // MARK: - Sampling Config
 
@@ -79,8 +83,63 @@ final class LiteRTBackend: InferenceService {
 
     private var engine: LiteRTLMEngine?
     private var loadedModelID: String?
+    private var loadedBackend: String?
+    private var loadedVisionBackend: String?
     private var cancelled = false
     private var runtimePoisonedReason: String?
+    private let loadLifecycleLock = NSLock()
+    private var unloadRequestedDuringLoad = false
+    private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
+
+    nonisolated private func markLoadStarted() {
+        loadLifecycleLock.lock()
+        unloadRequestedDuringLoad = false
+        loadLifecycleLock.unlock()
+    }
+
+    nonisolated private func isUnloadRequestedDuringLoad() -> Bool {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return unloadRequestedDuringLoad
+    }
+
+    nonisolated private func finishLoadAndTakeWaiters() -> [CheckedContinuation<Void, Never>] {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        unloadRequestedDuringLoad = false
+        let waiters = activeLoadWaiters
+        activeLoadWaiters.removeAll()
+        return waiters
+    }
+
+    private func waitIfLoadingDuringUnload() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            loadLifecycleLock.lock()
+            if isLoading {
+                unloadRequestedDuringLoad = true
+                cancelled = true
+                activeLoadWaiters.append(continuation)
+                loadLifecycleLock.unlock()
+            } else {
+                loadLifecycleLock.unlock()
+                continuation.resume()
+            }
+        }
+    }
+
+    @MainActor
+    private func isBackgroundMetalGPUAllowedNow() -> Bool {
+        #if canImport(UIKit)
+        guard UIApplication.shared.applicationState == .background else {
+            return true
+        }
+        return LiveLandBackgroundContinuation.shared.isGPUContinuationActive
+            || liveModeActive
+            || BackgroundVoiceActivityRegistry.shared.hasActiveBackgroundGPUVoiceSession
+        #else
+        return true
+        #endif
+    }
 
     // MARK: - KV Cache Session State
     /// persistent session 是否已打开
@@ -207,6 +266,13 @@ final class LiteRTBackend: InferenceService {
         }
 
         isLoading = true
+        markLoadStarted()
+        defer {
+            let waiters = finishLoadAndTakeWaiters()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
         statusMessage = mode == .multimodal
             ? tr("正在加载多模态模型...", "Loading multimodal model...", "マルチモーダルモデルを読み込み中...")
             : tr("正在加载模型...", "Loading model...", "モデルを読み込み中...")
@@ -215,50 +281,31 @@ final class LiteRTBackend: InferenceService {
         let loadStart = CFAbsoluteTimeGetCurrent()
 
         do {
-            // Backend 配置按 mode 决定:
-            //   textOnly:    vision=nil  / audio=nil   → 不加载 encoder, 省 ~800 MB
-            //   multimodal:  vision="gpu"/ audio="cpu" → 加载 SigLIP + USM encoder
-            //                (匹配 Gallery Android 的 EngineConfig,
-            //                 Gemma 3n / Gemma 4 audio 都只能 CPU, vision 走 GPU)
-            //
-            // maxTokens KV cache 按模型分:
-            //   E2B: 4096 (权重 2.4 GB, 有内存余量装更大 KV)
-            //   E4B: 4096 (权重 3.4 GB, 加 4096 KV ~1 GB → 总 4.4 GB)
-            //
-            // 2026-04-25: E4B 从 2048 提到 4096. 之前 2048 是为了卡 Sideloadly
-            // 免费签名 jetsam 阈值 (~3-4 GB), 但代价是英文 SKILL 触发首轮
-            // hard-reject. Sideloadly 用户 E4B 本来内存就紧 (推荐用 E2B).
-            //
-            // GPU 也用 4096: Gemma 4 E2B .litertlm 的 compiled shape 按
-            // magic_number=32003 → target=4096 配置, GPU compiled model 路径
-            // 下 KV 维度必须匹配此值, 否则 CompiledModel::Create 直接失败。
+            let allowMetalGPU = await MainActor.run { self.isBackgroundMetalGPUAllowedNow() }
+            let targetBackend = preferredBackend
+            if targetBackend == "gpu" && !allowMetalGPU {
+                throw CoordinatorError.backgroundGPUExecutionDisallowed
+            }
+
             let maxKVTokens: Int = 4096
             let (visionBackend, audioBackend): (String?, String?) = {
                 switch mode {
                 case .textOnly:
                     return (nil, nil)
                 case .multimodal:
-                    return ("gpu", "cpu")
+                    // 若当前处于后台且无合法后台 GPU 豁免（如灵动岛失权降级为 CPU），
+                    // 视觉编码器严禁硬编码走 "gpu"，回退为 "cpu" 以避免后台 Metal 编译违规被系统强杀。
+                    let selectedVision = (targetBackend == "cpu" && !allowMetalGPU) ? "cpu" : "gpu"
+                    return (selectedVision, "cpu")
                 }
             }()
 
-            // enableBenchmark=false: 关掉 runtime benchmark 模式 (省少量 MB +
-            // 安静 log). 副作用: `engine.lastSessionBenchmarkSnapshot` 会是 nil,
-            // 所以下面 `lastKVPrefillTokens` 从 benchmark 取不到时会退到 0,
-            // 不影响 KV cache 本身的复用逻辑 (只是 [Engine] prefill=... log
-            // 在控制台里不再出现).
-            //
-            // MTP speculative decoding: 仅在 textOnly engine + 用户在
-            // ConfigurationsView 显式开启时启用。multimodal engine 路径继续保持
-            // false。当前 V1 sampler dylib 含一次性诊断 dump (sequence_size>1
-            // 时打印 verifier logits 候选 layout 测试结果到 stderr), 帮助
-            // 定位 V2 shader 该用什么 stride / 索引公式。
             let useSpeculativeDecoding = enableSpeculativeDecoding && mode == .textOnly
-            let backendLabel = "litert-\(preferredBackend)\(useSpeculativeDecoding ? "+mtp" : "")"
-            PCLog.debug("[LiteRT] Loading model=\(modelID) backend=\(preferredBackend) mode=\(mode) mtp=\(useSpeculativeDecoding ? "on" : "off")")
+            let backendLabel = "litert-\(targetBackend)\(useSpeculativeDecoding ? "+mtp" : "")"
+            PCLog.debug("[LiteRT] Loading model=\(modelID) backend=\(targetBackend) vision=\(visionBackend ?? "nil") mode=\(mode) mtp=\(useSpeculativeDecoding ? "on" : "off")")
             let newEngine = LiteRTLMEngine(
                 modelPath: modelPath,
-                backend: preferredBackend,    // "gpu" 或 "cpu", 从 ConfigurationsView 选择驱动
+                backend: targetBackend,
                 visionBackend: visionBackend,
                 audioBackend: audioBackend,
                 maxTokens: maxKVTokens,
@@ -267,8 +314,25 @@ final class LiteRTBackend: InferenceService {
             )
             try await newEngine.load()
 
+            if isUnloadRequestedDuringLoad() || cancelled {
+                newEngine.destroySynchronously()
+                isLoading = false
+                isLoaded = false
+                throw CancellationError()
+            }
+
+            if (targetBackend == "gpu" || visionBackend == "gpu"),
+               !(await MainActor.run { self.isBackgroundMetalGPUAllowedNow() }) {
+                newEngine.destroySynchronously()
+                isLoading = false
+                isLoaded = false
+                throw CoordinatorError.backgroundGPUExecutionDisallowed
+            }
+
             self.engine = newEngine
             self.loadedModelID = modelID
+            self.loadedBackend = targetBackend
+            self.loadedVisionBackend = visionBackend
             self.currentEngineMode = mode
             self.isLoaded = true
             self.isLoading = false
@@ -278,12 +342,22 @@ final class LiteRTBackend: InferenceService {
                 temperature: self.samplingTemperature,
                 maxTokens: Int(self.maxOutputTokens)
             )
+            if isUnloadRequestedDuringLoad() || cancelled {
+                newEngine.destroySynchronously()
+                self.engine = nil
+                self.loadedModelID = nil
+                self.loadedBackend = nil
+                self.loadedVisionBackend = nil
+                self.isLoaded = false
+                self.kvSessionActive = false
+                throw CancellationError()
+            }
             self.kvSessionActive = true
-        self.lastModelOutput = ""
-        self.lastKVPrefillTokens = 0
-        self.pendingTextSessionRestore = false
-        self.sessionGroupManagedMultimodal = false
-        PCLog.debug("[LiteRT] Persistent session opened for KV cache reuse (mode=\(mode))")
+            self.lastModelOutput = ""
+            self.lastKVPrefillTokens = 0
+            self.pendingTextSessionRestore = false
+            self.sessionGroupManagedMultimodal = false
+            PCLog.debug("[LiteRT] Persistent session opened for KV cache reuse (mode=\(mode))")
 
             let elapsed = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
             self.stats.loadTimeMs = elapsed
@@ -300,6 +374,10 @@ final class LiteRTBackend: InferenceService {
         } catch {
             isLoading = false
             isLoaded = false
+            if error is CancellationError || (error as? CoordinatorError) == .backgroundGPUExecutionDisallowed {
+                statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
+                throw error
+            }
 
             let descriptor = ModelDescriptor.allModels.first { $0.id == modelID }
             let displayName = descriptor?.displayName ?? modelID
@@ -363,6 +441,7 @@ final class LiteRTBackend: InferenceService {
     /// 但暴露 async 签名让 Coordinator 拿到明确的 "await unload 完成" 信号。
     /// 见 Docs/RUNTIME_ARCHITECTURE_PLAN.md §3.2 InferenceService 协议演进。
     func unloadAsync() async {
+        await waitIfLoadingDuringUnload()
         unload()
     }
 
@@ -393,6 +472,12 @@ final class LiteRTBackend: InferenceService {
         // niled before the Task ran, making the unload a no-op. The actual
         // cleanup only happened in deinit (async, on a DIFFERENT serial queue
         // than the new engine), creating a race condition.
+        if isLoading {
+            loadLifecycleLock.lock()
+            unloadRequestedDuringLoad = true
+            cancelled = true
+            loadLifecycleLock.unlock()
+        }
         engine?.destroySynchronously()
         engine = nil
 
@@ -403,6 +488,8 @@ final class LiteRTBackend: InferenceService {
         sessionGroupManagedMultimodal = false
         currentEngineMode = .textOnly  // reset 到默认, 下次 load 会重新设置
         loadedModelID = nil
+        loadedBackend = nil
+        loadedVisionBackend = nil
         isLoaded = false
         isGenerating = false
         statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
@@ -592,16 +679,18 @@ final class LiteRTBackend: InferenceService {
 
     func cancel() {
         cancelled = true
+        if isLoading {
+            loadLifecycleLock.lock()
+            unloadRequestedDuringLoad = true
+            loadLifecycleLock.unlock()
+        }
         guard runtimePoisonedReason == nil else { return }
         guard isGenerating else { return }
 
-        if liveModeActive {
-            engine?.cancelConversation()
-        } else if kvSessionActive {
-            engine?.cancelSessionGeneration()
-        } else {
-            engine?.cancelConversation()
-        }
+        // 同时向文本会话（含持久化与一次性）及多模态对话（含持久化与一次性）发送取消信号，
+        // 内部各自在锁内判空后微秒级返回，彻底覆盖全部 4 条流式路径。
+        engine?.cancelSessionGeneration()
+        engine?.cancelConversation()
     }
 
     /// 恢复 persistent text session (multimodal 结束后调用).
@@ -709,8 +798,13 @@ final class LiteRTBackend: InferenceService {
                     streamError = error
                 }
 
-                if let memoryAbortError, streamError == nil || streamError is CancellationError {
-                    streamError = memoryAbortError
+                streamError = LiteRTMemoryGuardError.resolveStreamTerminalError(
+                    streamError: streamError,
+                    memoryAbortError: memoryAbortError
+                )
+                if memoryAbortError != nil, self.kvSessionActive {
+                    engine.closeSession()
+                    self.invalidateKVSession()
                 }
 
                 // 先翻转 isGenerating=false, 再 finish() 通知消费方.
@@ -914,9 +1008,10 @@ final class LiteRTBackend: InferenceService {
                     mmError = error
                 }
 
-                if let memoryAbortError, mmError == nil || mmError is CancellationError {
-                    mmError = memoryAbortError
-                }
+                mmError = LiteRTMemoryGuardError.resolveStreamTerminalError(
+                    streamError: mmError,
+                    memoryAbortError: memoryAbortError
+                )
 
                 // 翻转 isGenerating BEFORE finish() — 跟 text 路径对齐, 避免 onComplete 误判为仍在生成.
                 await MainActor.run { [weak self] in
@@ -1011,9 +1106,10 @@ final class LiteRTBackend: InferenceService {
                     liveError = error
                 }
 
-                if let memoryAbortError, liveError == nil || liveError is CancellationError {
-                    liveError = memoryAbortError
-                }
+                liveError = LiteRTMemoryGuardError.resolveStreamTerminalError(
+                    streamError: liveError,
+                    memoryAbortError: memoryAbortError
+                )
 
                 // 翻转 isGenerating BEFORE finish() — 跟 text 路径对齐, 避免 red button lag.
                 let finalLiveFirstTokenTime = firstTokenTime
@@ -1113,6 +1209,8 @@ final class LiteRTBackend: InferenceService {
         sessionGroupManagedMultimodal = false
         currentEngineMode = .textOnly
         loadedModelID = nil
+        loadedBackend = nil
+        loadedVisionBackend = nil
         isLoaded = false
         isLoading = false
         isGenerating = false
@@ -1150,23 +1248,7 @@ final class LiteRTBackend: InferenceService {
     }
 }
 
-// MARK: - LiteRT Memory Guard Error
-
-public enum LiteRTMemoryGuardError: LocalizedError, Equatable, Sendable {
-    case headroomExhausted(availableMB: Int, floorMB: Int)
-
-    public var errorDescription: String? {
-        switch self {
-        case .headroomExhausted(let availableMB, let floorMB):
-            return tr(
-                "设备可用内存余量不足（剩余 \(availableMB) MB，安全底线 \(floorMB) MB），已安全中止生成。",
-                "Insufficient memory headroom (\(availableMB) MB available, floor \(floorMB) MB); generation aborted safely.",
-                "利用可能なメモリ余裕が不足しています（残り \(availableMB) MB、安全下限 \(floorMB) MB）。生成を安全に中断しました。"
-            )
-        }
-    }
-}
-
+// `LiteRTMemoryGuardError` 已下沉至 `PhoneClawCore` 供跨平台后端与对抗单测统一复用。
 // `ModelBackendError` 已迁移到 LLM/Core/InferenceService.swift,
 // 作为 backend-neutral 错误类型给 AgentEngine 分类。
 // 任何 InferenceService 实现都可以抛它, CLI / MLX 后端同样可用。

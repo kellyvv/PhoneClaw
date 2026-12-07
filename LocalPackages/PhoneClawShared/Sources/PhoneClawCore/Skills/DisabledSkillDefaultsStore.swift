@@ -3,8 +3,8 @@ import Foundation
 /// 跨平台禁用技能集合持久化存储（纯 Foundation，不引入任何 UI 框架）。
 /// 作为 `SkillRegistry` 启用态的持久化基石，统一承担键名管理、别名归一化、排序写回与启用态计算。
 public struct DisabledSkillDefaultsStore {
-    public static let defaultDisabledSkillIDsKey = "PhoneClaw.disabledSkillIDs"
-    public static let defaultEnabledSkillIDsKey = "PhoneClaw.enabledSkillIDs"
+    public static let defaultDisabledSkillIDsKey = PhoneClawDefaultsKeys.disabledSkillIDs
+    public static let defaultEnabledSkillIDsKey = PhoneClawDefaultsKeys.enabledSkillIDs
 
     public static let defaultSkillAliases: [String: String] = [
         "contacts_delete": "contacts",
@@ -83,15 +83,30 @@ public struct DisabledSkillDefaultsStore {
     }
 
     @discardableResult
-    public mutating func setEnabled(_ skillID: String, enabled: Bool) -> String {
+    public mutating func setEnabled(
+        _ skillID: String,
+        enabled: Bool,
+        metadataDisabled: Bool? = nil
+    ) -> String {
         let canonicalID = canonicalSkillID(for: skillID)
         guard !canonicalID.isEmpty else { return canonicalID }
         if enabled {
             disabledSkillIDs.remove(canonicalID)
-            enabledSkillIDs.insert(canonicalID)
+            if metadataDisabled == false {
+                // 默认启用技能切回启用时仅撤销禁用覆盖，不写入强制启用集合，
+                // 确保未来 SKILL.md 调整为默认禁用时仍能对未显式开启实验开关的用户生效。
+                enabledSkillIDs.remove(canonicalID)
+            } else {
+                enabledSkillIDs.insert(canonicalID)
+            }
         } else {
             enabledSkillIDs.remove(canonicalID)
-            disabledSkillIDs.insert(canonicalID)
+            if metadataDisabled == true {
+                // 默认禁用技能切回禁用时恢复跟随元数据默认禁用即可。
+                disabledSkillIDs.remove(canonicalID)
+            } else {
+                disabledSkillIDs.insert(canonicalID)
+            }
         }
         userDefaults.set(disabledSkillIDs.sorted(), forKey: defaultsKey)
         userDefaults.set(enabledSkillIDs.sorted(), forKey: enabledDefaultsKey)

@@ -173,6 +173,17 @@ public actor ResumableAssetDownloader {
                 )
                 currentManifest = result.manifest
 
+                if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: partialURL) {
+                    try? fileManager.removeItem(at: partialURL)
+                    if let resumeDataURL = try? await manifestStore.resumeDataURL(for: asset.id, relativePath: file.relativePath) {
+                        try? fileManager.removeItem(at: resumeDataURL)
+                    }
+                    throw DownloadFailure.invalidResponse(
+                        "DownloadAsset[\(asset.id)] rejected native executable content in '\(file.relativePath)': \(magicViolation)"
+                    )
+                }
+
+                try DownloadPathSecurity.assertContained(finalURL, within: asset.destinationDirectory, label: file.relativePath)
                 try? fileManager.removeItem(at: finalURL)
                 try fileManager.moveItem(at: partialURL, to: finalURL)
 
@@ -397,6 +408,9 @@ public actor ResumableAssetDownloader {
         let httpResponse = result.response
         guard let temporaryFileURL = result.fileURL else {
             throw DownloadFailure.invalidResponse("Missing downloaded file")
+        }
+        defer {
+            try? fileManager.removeItem(at: temporaryFileURL)
         }
 
         guard (200..<300).contains(httpResponse.statusCode) else {
@@ -650,6 +664,13 @@ public actor ResumableAssetDownloader {
             return nil
         }
 
+        if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: partialURL) {
+            try? fileManager.removeItem(at: partialURL)
+            throw DownloadFailure.invalidResponse(
+                "DownloadAsset[\(asset.id)] rejected rehydrated native executable content in '\(file.relativePath)': \(magicViolation)"
+            )
+        }
+        try DownloadPathSecurity.assertContained(finalURL, within: asset.destinationDirectory, label: file.relativePath)
         try? fileManager.removeItem(at: finalURL)
         try fileManager.moveItem(at: partialURL, to: finalURL)
         let updated = updatedManifest(
@@ -799,16 +820,26 @@ public actor ResumableAssetDownloader {
     }
 
     private func validateAssetSecurity(_ asset: DownloadAsset) throws {
+        var seenPaths = Set<String>()
         for file in asset.files {
             guard DownloadPathSecurity.isValidRelativePath(file.relativePath) else {
                 throw DownloadFailure.fileSystem("Invalid relative download path: \(file.relativePath)")
+            }
+            guard seenPaths.insert(file.relativePath).inserted else {
+                throw DownloadFailure.invalidResponse("Duplicate relative download path in asset[\(asset.id)]: \(file.relativePath)")
             }
             if let localViolation = DownloadPathSecurity.nativeBinaryViolationReason(forPath: file.relativePath) {
                 throw DownloadFailure.invalidResponse(
                     "DownloadAsset[\(asset.id)] rejected native binary or unsafe path '\(file.relativePath)': \(localViolation)"
                 )
             }
+            guard !file.sources.isEmpty else {
+                throw DownloadFailure.invalidResponse("DownloadAsset[\(asset.id)] file '\(file.relativePath)' has no sources")
+            }
             for source in file.sources {
+                guard DownloadPathSecurity.isValidHTTPSourceURL(source.url) else {
+                    throw DownloadFailure.invalidURL(source.url.absoluteString)
+                }
                 let remotePath = source.url.path
                 if !remotePath.isEmpty, remotePath != "/",
                    let remoteViolation = DownloadPathSecurity.nativeBinaryViolationReason(
@@ -839,7 +870,10 @@ public actor ResumableAssetDownloader {
     }
 
     private func remainingExpectedBytes(for asset: DownloadAsset, manifest: DownloadManifest?) async throws -> Int64 {
-        let manifestEntries = Dictionary(uniqueKeysWithValues: (manifest?.files ?? []).map { ($0.relativePath, $0) })
+        let manifestEntries = Dictionary(
+            (manifest?.files ?? []).map { ($0.relativePath, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         var required: Int64 = 0
         for file in asset.files {
             guard let expected = file.expectedSize, expected > 0 else { continue }
@@ -899,7 +933,10 @@ public actor ResumableAssetDownloader {
         asset: DownloadAsset,
         replacing replacement: DownloadManifestFile
     ) -> DownloadManifest {
-        let existing = Dictionary(uniqueKeysWithValues: manifest.files.map { ($0.relativePath, $0) })
+        let existing = Dictionary(
+            manifest.files.map { ($0.relativePath, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let files = asset.files.map { file -> DownloadManifestFile in
             if file.relativePath == replacement.relativePath {
                 return replacement
@@ -1011,19 +1048,23 @@ private final class ProgressPersistenceThrottler: @unchecked Sendable {
     }
 
     func stop() async {
-        let runningWorker = takeRunningWorkerAndStop()
+        let (runningWorker, finalManifestToFlush) = takeRunningWorkerAndStop()
         await runningWorker?.value
+        if let finalManifestToFlush {
+            try? await manifestStore.writeManifest(finalManifestToFlush, for: assetID)
+        }
     }
 
-    private func takeRunningWorkerAndStop() -> Task<Void, Never>? {
+    private func takeRunningWorkerAndStop() -> (Task<Void, Never>?, DownloadManifest?) {
         lock.lock()
         defer { lock.unlock() }
         isStopped = true
+        let unpersistedManifest = pendingManifest
         pendingManifest = nil
         pendingSnapshot = nil
         let task = workerTask
         task?.cancel()
-        return task
+        return (task, unpersistedManifest)
     }
 
     private enum DrainBatch {

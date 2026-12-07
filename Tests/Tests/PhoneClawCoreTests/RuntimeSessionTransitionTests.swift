@@ -441,6 +441,75 @@ final class RuntimeSessionTransitionTests: XCTestCase {
         XCTAssertEqual(backend.unloadAsyncCallCount, 2)
         XCTAssertEqual(coordinator.sessionState, .idle)
     }
+
+    func testMemoryGuardAbortErrorIsNeverSwallowedByUnderlyingCancellationError() {
+        let memoryError = LiteRTMemoryGuardError.headroomExhausted(availableMB: 180, floorMB: 300)
+        // 模拟底层 C 推理引擎被 cancel 后抛出的非 CancellationError（如 LiteRTLMError.inferenceFailure）
+        let engineCancelledError = NSError(
+            domain: "PhoneClawEngine.LiteRTLMError",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "LiteRT-LM inference failed: CANCELLED"]
+        )
+
+        let resolvedFromEngineError = LiteRTMemoryGuardError.resolveStreamTerminalError(
+            streamError: engineCancelledError,
+            memoryAbortError: memoryError
+        )
+        XCTAssertEqual(
+            resolvedFromEngineError as? LiteRTMemoryGuardError,
+            memoryError,
+            "触发内存护栏熔断后，底层 C 取消抛出的引擎错误严禁吞掉 LiteRTMemoryGuardError"
+        )
+
+        let resolvedFromNil = LiteRTMemoryGuardError.resolveStreamTerminalError(
+            streamError: nil,
+            memoryAbortError: memoryError
+        )
+        XCTAssertEqual(resolvedFromNil as? LiteRTMemoryGuardError, memoryError)
+
+        let resolvedWithoutMemoryAbort = LiteRTMemoryGuardError.resolveStreamTerminalError(
+            streamError: engineCancelledError,
+            memoryAbortError: nil
+        )
+        XCTAssertEqual((resolvedWithoutMemoryAbort as NSError?)?.code, 2)
+    }
+
+    @MainActor
+    func testConcurrentUnloadDuringGeneratingCancellationConvergesWithoutDoubleUnloadTransition() async {
+        let backend = MockControllableGenerationBackend()
+        let coordinator = GenerationRecoveryCoordinator(backend: backend, terminationTimeout: 1.0)
+        var recordedTransitions: [(RuntimeSessionState, RuntimeSessionState)] = []
+        coordinator.onStateWillTransition = { from, to in
+            recordedTransitions.append((from, to))
+            XCTAssertNil(
+                RuntimeSessionTransition.validate(from: from, to: to),
+                "并发 unload 期间状态转移必须 100% 合法: \(from) -> \(to)"
+            )
+        }
+
+        coordinator.transitionSessionState(to: .loading(modelID: "gemma-4-e2b", phase: .loadingWeights), lastKnownBackend: "gpu")
+        coordinator.setReady(modelID: "gemma-4-e2b", backend: "gpu")
+        backend.isGenerating = true
+        let txn = coordinator.beginGeneration(modelID: "gemma-4-e2b")
+        txn.begin()
+
+        // 并发启动两次 unload()：两者都会在等待当前活跃生成事务终止处挂起，随后第二个汇入第一个正在执行的 .unloading 等待卸载完成
+        let unloadTask1 = Task { @MainActor in await coordinator.unload() }
+        let unloadTask2 = Task { @MainActor in await coordinator.unload() }
+        await Task.yield()
+
+        // 唤醒底层生成事务取消完成
+        backend.isGenerating = false
+        txn.markTerminated(reason: .userCancelled)
+        let outcome1 = await unloadTask1.value
+        let outcome2 = await unloadTask2.value
+
+        XCTAssertEqual(outcome1, .unloaded)
+        XCTAssertEqual(outcome2, .unloaded)
+        XCTAssertEqual(coordinator.sessionState, .idle)
+        XCTAssertEqual(backend.unloadAsyncCallCount, 1, "并发 unload 在收敛后仅应执行一次底层卸载")
+        XCTAssertFalse(recordedTransitions.isEmpty)
+    }
 }
 
 @MainActor
@@ -465,5 +534,6 @@ private final class MockControllableGenerationBackend: GenerationBackendControll
 
     func unloadAsync() async {
         unloadAsyncCallCount += 1
+        await Task.yield()
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - 工具副作用门控模型
 
@@ -266,68 +267,15 @@ enum ToolSideEffectGate {
     }
 
     private static func looksLikeBulkDestructiveIntent(_ userQuestion: String) -> Bool {
-        let normalized = userQuestion
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
-
-        let cjkAndJapaneseBulkMarkers = [
-            // 简体与繁体中文批量破坏意图词
-            "全部", "所有", "全都", "全删", "全刪",
-            "都删", "都刪", "都删除", "都刪除", "都移除",
-            "两个都", "兩個都", "一起删", "一起刪", "一起删除", "一起刪除",
-            "批量", "清空",
-            // 日语批量破坏意图词
-            "すべて", "全て", "全員", "全件", "一括", "両方", "まとめて"
-        ]
-        if cjkAndJapaneseBulkMarkers.contains(where: { normalized.contains($0) }) {
-            return true
-        }
-
-        // 英文严格词边界匹配，杜绝误伤 "Delete Sally"、"delete call reminder"、"bother"
-        let englishBulkPattern = #"\b(all|both|every|everyone|everything)\b"#
-        guard let regex = try? NSRegularExpression(
-            pattern: englishBulkPattern,
-            options: [.caseInsensitive]
-        ) else {
-            return false
-        }
-        let range = NSRange(normalized.startIndex..., in: normalized)
-        return regex.firstMatch(in: normalized, options: [], range: range) != nil
+        DestructiveIntentGuard.looksLikeBulkDestructiveIntent(userQuestion)
     }
 
     private static func destructiveTargetNeedsDisambiguation(_ arguments: [String: Any]) -> Bool {
-        let uniqueKeys = ["identifier", "id", "phone", "email", "url", "path"]
-        if uniqueKeys.contains(where: { key in
-            guard let raw = arguments[key] else { return false }
-            return !"\(raw)".trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }) {
-            return false
-        }
-
-        let ambiguousKeys = ["name", "query", "title", "text"]
-        return ambiguousKeys.contains { key in
-            guard let raw = arguments[key] else { return false }
-            return !"\(raw)".trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        DestructiveIntentGuard.destructiveTargetNeedsDisambiguation(arguments)
     }
 
     private static func truthyArgument(_ value: Any?) -> Bool {
-        if let bool = value as? Bool {
-            return bool
-        }
-        if let string = value as? String {
-            switch string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "1", "true", "yes", "on", "all":
-                return true
-            default:
-                return false
-            }
-        }
-        if let number = value as? NSNumber {
-            return number.boolValue
-        }
-        return false
+        DestructiveIntentGuard.truthyArgument(value)
     }
 }
 

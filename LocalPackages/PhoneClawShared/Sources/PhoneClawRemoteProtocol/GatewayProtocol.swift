@@ -7,6 +7,9 @@ public enum GatewayHTTPParseError: Error, Equatable, Sendable {
     case malformedRequestLine
     case invalidHeaderEncoding
     case invalidContentLength(String)
+    case unsupportedTransferEncoding
+    case duplicateHeader(String)
+    case emptySecurityHeader(String)
 
     public var httpStatusCode: Int {
         400
@@ -20,6 +23,12 @@ public enum GatewayHTTPParseError: Error, Equatable, Sendable {
             return "Bad Request: invalid header encoding"
         case .invalidContentLength:
             return "Bad Request: invalid Content-Length"
+        case .unsupportedTransferEncoding:
+            return "Bad Request: Transfer-Encoding is not supported"
+        case .duplicateHeader(let headerName):
+            return "Bad Request: duplicate \(headerName) header"
+        case .emptySecurityHeader(let headerName):
+            return "Bad Request: empty \(headerName) header"
         }
     }
 }
@@ -64,6 +73,7 @@ public struct GatewayHTTPRequest: Sendable, Equatable {
 
         var headers: [String: String] = [:]
         var parsedContentLength: Int?
+        let singletonSecurityHeaders: Set<String> = ["origin", "referer", "authorization", "host"]
         for line in lines.dropFirst() where !line.isEmpty {
             guard let colon = line.firstIndex(of: ":") else {
                 return .failure(.malformedRequestLine)
@@ -72,8 +82,17 @@ public struct GatewayHTTPRequest: Sendable, Equatable {
             guard !k.isEmpty else {
                 return .failure(.malformedRequestLine)
             }
+            if k == "transfer-encoding" {
+                return .failure(.unsupportedTransferEncoding)
+            }
+            if singletonSecurityHeaders.contains(k), headers[k] != nil {
+                return .failure(.duplicateHeader(k))
+            }
             let rawValue = String(line[line.index(after: colon)...])
             let v = rawValue.trimmingCharacters(in: .whitespaces)
+            if (k == "origin" || k == "referer"), v.isEmpty {
+                return .failure(.emptySecurityHeader(k))
+            }
             if k == "content-length" {
                 guard let strictLength = parseStrictContentLength(rawValue) else {
                     return .failure(.invalidContentLength(v))
@@ -367,9 +386,11 @@ public struct GatewayChatCompletionChunk: Codable, Equatable, Sendable {
     public struct Choice: Codable, Equatable, Sendable {
         public typealias Delta = GatewayChatDelta
 
+        public let index: Int?
         public let delta: GatewayChatDelta?
 
-        public init(delta: GatewayChatDelta? = nil) {
+        public init(delta: GatewayChatDelta? = nil, index: Int? = nil) {
+            self.index = index
             self.delta = delta
         }
     }
@@ -380,6 +401,18 @@ public struct GatewayChatCompletionChunk: Codable, Equatable, Sendable {
     public init(choices: [Choice]? = nil, usage: GatewayChatUsage? = nil) {
         self.choices = choices
         self.usage = usage
+    }
+
+    public enum CodingKeys: String, CodingKey {
+        case choices
+        case usage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.choices = try container.decodeIfPresent([Choice].self, forKey: .choices)
+        // 容错解码 usage：即使非标上游网关返回了非对象或异常类型的 usage，也绝不连带丢弃同帧 choices 正文。
+        self.usage = (try? container.decodeIfPresent(GatewayChatUsage.self, forKey: .usage)) ?? nil
     }
 }
 
@@ -402,11 +435,27 @@ public struct GatewayChatUsage: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let prompt = try container.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
-        let completion = try container.decodeIfPresent(Int.self, forKey: .completionTokens) ?? 0
-        let total = try container.decodeIfPresent(Int.self, forKey: .totalTokens) ?? (prompt + completion)
+        let prompt = Self.decodeLenientTokenCount(from: container, forKey: .promptTokens) ?? 0
+        let completion = Self.decodeLenientTokenCount(from: container, forKey: .completionTokens) ?? 0
+        let total = Self.decodeLenientTokenCount(from: container, forKey: .totalTokens) ?? (prompt + completion)
         self.promptTokens = prompt
         self.completionTokens = completion
         self.totalTokens = total
+    }
+
+    private static func decodeLenientTokenCount(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> Int? {
+        if let intValue = try? container.decodeIfPresent(Int.self, forKey: key) {
+            return max(0, intValue)
+        }
+        if let doubleValue = try? container.decodeIfPresent(Double.self, forKey: key),
+           doubleValue.isFinite,
+           doubleValue >= 0,
+           doubleValue <= Double(Int.max) {
+            return Int(doubleValue.rounded())
+        }
+        return nil
     }
 }

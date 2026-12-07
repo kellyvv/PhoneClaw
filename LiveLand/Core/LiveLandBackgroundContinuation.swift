@@ -14,6 +14,8 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     private var registrationAccepted = false
     private var sessionActive = false
     private var activeTask: AnyObject?
+    private var activeTaskGrantsGPU = false
+    private var pendingRequestGrantsGPU = false
     private var activeRequestIdentifier: String?
     private var activeTitle = "PhoneClaw LiveLand"
     private var activeSubtitle = "Listening"
@@ -21,7 +23,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
 
     private init() {}
 
-    /// 系统到期回收后台续期任务时触发的回调（在 `expire(task:)` 完成状态复位后通知宿主协调器）。
+    /// 系统到期回收后台续期任务时触发的回调（在向系统调用 `setTaskCompleted` 之前先同步触发取消）。
     var onExpiration: (@Sendable () -> Void)? {
         get {
             lock.lock()
@@ -44,12 +46,13 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
         return false
     }
 
-    /// 当前是否持有合法且活跃的后台 GPU 续期任务或已提交的后台 GPU 请求。
+    /// 当前是否持有已被系统实际唤醒授予（`handle(task:)` 已到达）且包含 `.gpu` 资源的后台续期任务。
+    /// 注意：仅 `submit` 请求尚未收到 `handle(task:)` 时严禁提前返真。
     var isGPUContinuationActive: Bool {
         guard supportsBackgroundGPU else { return false }
         lock.lock()
         defer { lock.unlock() }
-        return sessionActive && (activeTask != nil || activeRequestIdentifier != nil)
+        return sessionActive && activeTask != nil && activeTaskGrantsGPU
     }
 
     func register() {
@@ -119,7 +122,8 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
         )
         request.strategy = .fail
 
-        if BGTaskScheduler.supportedResources.contains(.gpu) {
+        let requestsGPU = BGTaskScheduler.supportedResources.contains(.gpu)
+        if requestsGPU {
             request.requiredResources = .gpu
             print("[LiveLandBackground] requesting background GPU")
         } else {
@@ -129,6 +133,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
         do {
             lock.lock()
             activeRequestIdentifier = requestIdentifier
+            pendingRequestGrantsGPU = requestsGPU
             lock.unlock()
             try BGTaskScheduler.shared.submit(request)
             print("[LiveLandBackground] submitted id=\(requestIdentifier)")
@@ -136,6 +141,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
             lock.lock()
             if activeRequestIdentifier == requestIdentifier {
                 activeRequestIdentifier = nil
+                pendingRequestGrantsGPU = false
             }
             if activeTask == nil, activeRequestIdentifier == nil {
                 sessionActive = false
@@ -162,6 +168,8 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
         sessionActive = false
         let task = activeTask
         activeTask = nil
+        activeTaskGrantsGPU = false
+        pendingRequestGrantsGPU = false
         activeRequestIdentifier = nil
         let title = activeTitle
         lock.unlock()
@@ -193,6 +201,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
 
         lock.lock()
         activeTask = continuedTask
+        activeTaskGrantsGPU = pendingRequestGrantsGPU && supportsBackgroundGPU
         let keepRunning = sessionActive
         let requestIdentifier = activeRequestIdentifier ?? task.identifier
         let subtitle = activeSubtitle
@@ -213,26 +222,52 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
 
     @available(iOS 26.0, *)
     private func expire(task: BGContinuedProcessingTask) {
-        complete(task: task, success: false, reason: "expired_by_system")
         lock.lock()
-        let callback = _onExpiration
-        lock.unlock()
-        callback?()
-    }
-
-    @available(iOS 26.0, *)
-    private func complete(task: BGContinuedProcessingTask, success: Bool, reason: String) {
-        lock.lock()
-        sessionActive = false
         let isActiveTask = activeTask === task
         let title = activeTitle
+        let callback = isActiveTask ? _onExpiration : nil
         if isActiveTask {
+            sessionActive = false
             activeTask = nil
+            activeTaskGrantsGPU = false
+            pendingRequestGrantsGPU = false
             activeRequestIdentifier = nil
         }
         lock.unlock()
 
         guard isActiveTask else {
+            // 陈旧任务的迟到过期回调：仅完结该旧任务自身，严禁误关新会话或错杀当前活跃推理。
+            task.setTaskCompleted(success: false)
+            print("[LiveLandBackground] expire ignored stale task")
+            return
+        }
+
+        // 严格顺序：必须先同步触发宿主取消底层 Metal GPU 命令流，最后再向系统交回 setTaskCompleted 信号！
+        callback?()
+
+        task.progress.totalUnitCount = 100
+        task.progress.completedUnitCount = max(task.progress.completedUnitCount, 1)
+        task.updateTitle(title, subtitle: "Stopped")
+        task.setTaskCompleted(success: false)
+        print("[LiveLandBackground] completed success=false reason=expired_by_system")
+    }
+
+    @available(iOS 26.0, *)
+    private func complete(task: BGContinuedProcessingTask, success: Bool, reason: String) {
+        lock.lock()
+        let isActiveTask = activeTask === task
+        let title = activeTitle
+        if isActiveTask {
+            sessionActive = false
+            activeTask = nil
+            activeTaskGrantsGPU = false
+            pendingRequestGrantsGPU = false
+            activeRequestIdentifier = nil
+        }
+        lock.unlock()
+
+        guard isActiveTask else {
+            task.setTaskCompleted(success: false)
             print("[LiveLandBackground] complete ignored stale reason=\(reason)")
             return
         }

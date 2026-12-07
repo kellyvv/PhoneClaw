@@ -877,6 +877,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
 
     private var chatSession: OpaquePointer?
     private var chatSessionConfig: OpaquePointer?
+    private var activeOneShotSession: OpaquePointer?
 
     /// Open a persistent session for multi-turn generation with KV cache reuse.
     ///
@@ -940,16 +941,22 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         }
     }
 
-    /// Cancel the active generation in the persistent text session.
+    /// Cancel the active generation in the persistent or one-shot text session.
     public func cancelSessionGeneration() {
         chatSessionLock.lock()
-        guard let session = chatSession else {
-            chatSessionLock.unlock()
-            return
+        let persistent = chatSession
+        let oneShot = activeOneShotSession
+        if let s = persistent {
+            litert_lm_session_cancel_process(s)
         }
-        litert_lm_session_cancel_process(session)
+        if let s = oneShot, s != persistent {
+            litert_lm_session_cancel_process(s)
+        }
+        let didSignal = persistent != nil || oneShot != nil
         chatSessionLock.unlock()
-        Self.log.info("Persistent text session cancel signal sent")
+        if didSignal {
+            Self.log.info("Text session cancel signal sent")
+        }
     }
 
     // MARK: - Persistent Conversation (Multimodal KV Cache Reuse)
@@ -961,6 +968,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     private var multimodalConversation: OpaquePointer?
     private var multimodalConvConfig: OpaquePointer?
     private var multimodalSessionConfig: OpaquePointer?
+    private var activeOneShotConversation: OpaquePointer?
     private var nextConversationStreamID: UInt64 = 0
     private var activeConversationStreamID: UInt64?
     private var activeConversationCancelUptimeNs: UInt64?
@@ -1085,11 +1093,13 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         }
     }
 
-    /// Cancel the active generation in the persistent multimodal conversation.
+    /// Cancel the active generation in the persistent or one-shot multimodal conversation.
     public func cancelConversation() {
         let nowNs = Self.monotonicNowNs()
         conversationLock.lock()
-        guard let conversation = multimodalConversation else {
+        let persistent = multimodalConversation
+        let oneShot = activeOneShotConversation
+        guard persistent != nil || oneShot != nil else {
             conversationLock.unlock()
             return
         }
@@ -1097,11 +1107,18 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         if streamID != nil {
             activeConversationCancelUptimeNs = nowNs
         }
-        litert_lm_conversation_cancel_process(conversation)
+        if let c = persistent {
+            litert_lm_conversation_cancel_process(c)
+        }
+        if let c = oneShot, c != persistent {
+            litert_lm_conversation_cancel_process(c)
+        }
         conversationLock.unlock()
         if let streamID {
             let tsMs = nowNs / 1_000_000
             Self.log.info("Conversation stream \(streamID, privacy: .public) cancel signal sent at t=\(tsMs, privacy: .public)ms")
+        } else if oneShot != nil {
+            Self.log.info("One-shot multimodal conversation cancel signal sent")
         }
     }
 
@@ -1471,7 +1488,15 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                     let (session, sessionConfig) = try self.createSession(
                         engine: eng, temperature: temperature, maxTokens: maxTokens
                     )
+                    self.chatSessionLock.lock()
+                    self.activeOneShotSession = session
+                    self.chatSessionLock.unlock()
                     defer {
+                        self.chatSessionLock.lock()
+                        if self.activeOneShotSession == session {
+                            self.activeOneShotSession = nil
+                        }
+                        self.chatSessionLock.unlock()
                         litert_lm_session_delete(session)
                         litert_lm_session_config_delete(sessionConfig)
                     }
@@ -1519,6 +1544,9 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                     let (session, sessionConfig) = try self.createSession(
                         engine: eng, temperature: temperature, maxTokens: maxTokens
                     )
+                    self.chatSessionLock.lock()
+                    self.activeOneShotSession = session
+                    self.chatSessionLock.unlock()
 
                     let streamDone = DispatchSemaphore(value: 0)
                     let state = StreamCallbackState(continuation: continuation, doneSemaphore: streamDone)
@@ -1570,6 +1598,11 @@ public final class LiteRTLMEngine: @unchecked Sendable {
 
                     if result != 0 {
                         Unmanaged<StreamCallbackState>.fromOpaque(statePtr).release()
+                        self.chatSessionLock.lock()
+                        if self.activeOneShotSession == session {
+                            self.activeOneShotSession = nil
+                        }
+                        self.chatSessionLock.unlock()
                         litert_lm_session_delete(session)
                         litert_lm_session_config_delete(sessionConfig)
                         continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to start stream"))
@@ -1577,6 +1610,11 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                     }
 
                     streamDone.wait()
+                    self.chatSessionLock.lock()
+                    if self.activeOneShotSession == session {
+                        self.activeOneShotSession = nil
+                    }
+                    self.chatSessionLock.unlock()
                     self.logSessionBenchmark(session)
                     litert_lm_session_delete(session)
                     litert_lm_session_config_delete(sessionConfig)
@@ -1713,7 +1751,15 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                         litert_lm_session_config_delete(sessionConfig)
                         throw LiteRTLMError.inferenceFailure("Failed to create conversation")
                     }
+                    self.conversationLock.lock()
+                    self.activeOneShotConversation = conversation
+                    self.conversationLock.unlock()
                     defer {
+                        self.conversationLock.lock()
+                        if self.activeOneShotConversation == conversation {
+                            self.activeOneShotConversation = nil
+                        }
+                        self.conversationLock.unlock()
                         litert_lm_conversation_delete(conversation)
                         litert_lm_conversation_config_delete(convConfig)
                         litert_lm_session_config_delete(sessionConfig)
@@ -1784,6 +1830,9 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                         continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to create conversation"))
                         return
                     }
+                    self.conversationLock.lock()
+                    self.activeOneShotConversation = conversation
+                    self.conversationLock.unlock()
 
                     let streamDone = DispatchSemaphore(value: 0)
                     let state = StreamCallbackState(continuation: continuation, doneSemaphore: streamDone)
@@ -1834,6 +1883,11 @@ public final class LiteRTLMEngine: @unchecked Sendable {
 
                     if result != 0 {
                         Unmanaged<StreamCallbackState>.fromOpaque(statePtr).release()
+                        self.conversationLock.lock()
+                        if self.activeOneShotConversation == conversation {
+                            self.activeOneShotConversation = nil
+                        }
+                        self.conversationLock.unlock()
                         litert_lm_conversation_delete(conversation)
                         litert_lm_conversation_config_delete(convConfig)
                         litert_lm_session_config_delete(sessionConfig)
@@ -1843,6 +1897,11 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                     }
 
                     streamDone.wait()
+                    self.conversationLock.lock()
+                    if self.activeOneShotConversation == conversation {
+                        self.activeOneShotConversation = nil
+                    }
+                    self.conversationLock.unlock()
                     litert_lm_conversation_delete(conversation)
                     litert_lm_conversation_config_delete(convConfig)
                     litert_lm_session_config_delete(sessionConfig)

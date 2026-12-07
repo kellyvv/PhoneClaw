@@ -197,6 +197,12 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
 
 /// 用户可配置的提供方配置。`name` 是路由标识符，保留全量编解码键保障历史配置兼容性。
 struct ProviderConfig: Codable, Identifiable, Equatable {
+    /// 仅在钥匙串迁移/保存失败需要保底保留旧明文字段时，由 `GatewayModel` 注入的受保护账号 UUID 集合。
+    /// 普通 `JSONEncoder().encode` 不携带此键，默认严格省略 `.apiKey` 字段。
+    static let preservedPlaintextAccountsUserInfoKey = CodingUserInfoKey(
+        rawValue: "ai.phoneclaw.gateway.preservedPlaintextAccounts"
+    )!
+
     var uuid = UUID()
     var name: String
     var baseURL: String
@@ -245,6 +251,13 @@ struct ProviderConfig: Codable, Identifiable, Equatable {
         try c.encode(name, forKey: .name)
         try c.encode(baseURL, forKey: .baseURL)
         try c.encode(kind, forKey: .kind)
+        if let preservedIDs = encoder.userInfo[Self.preservedPlaintextAccountsUserInfoKey] as? Set<UUID>,
+           preservedIDs.contains(uuid) {
+            let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanKey.isEmpty {
+                try c.encode(cleanKey, forKey: .apiKey)
+            }
+        }
         try c.encode(modelsText, forKey: .modelsText)
         try c.encode(enabled, forKey: .enabled)
     }

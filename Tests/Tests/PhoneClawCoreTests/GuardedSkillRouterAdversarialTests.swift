@@ -316,4 +316,99 @@ final class GuardedSkillRouterAdversarialTests: XCTestCase {
         // 对照：物理概念 "electric current" 等纯知识解释仍应安全跳过探针保护 KV
         XCTAssertTrue(GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("Explain electric current"))
     }
+
+    // MARK: - 二次对抗复审回归（P1-10）：中英粘连批量破坏词边界与高优先路由词条校准
+
+    func testSecondReviewAdversarialRoutingAndBulkDestructiveBoundaries() {
+        // 1. 批量破坏意图识别：拦截中英粘连与下划线粘连，绝不误伤含子串的普通英文词
+        let bulkPrompts = [
+            "把all联系人干掉",
+            "把both提醒删掉",
+            "把every日程清掉",
+            "delete_all reminders",
+            "清空联系人",
+            "連絡先をすべて削除して"
+        ]
+        for prompt in bulkPrompts {
+            XCTAssertTrue(
+                DestructiveIntentGuard.looksLikeBulkDestructiveIntent(prompt),
+                "批量破坏请求「\(prompt)」必须被识别为批量高危意图"
+            )
+        }
+
+        let singleTargetPrompts = [
+            "Delete Sally from contacts",
+            "delete call reminder",
+            "remove bother note",
+            "删掉张三的电话"
+        ]
+        for prompt in singleTargetPrompts {
+            XCTAssertFalse(
+                DestructiveIntentGuard.looksLikeBulkDestructiveIntent(prompt),
+                "单目标请求「\(prompt)」严禁被英文子串误判为批量意图"
+            )
+        }
+
+        let allSkills: Set<String> = [
+            "notes", "voice-memos", "web-search", "web-browse",
+            "translate", "health", "calendar", "reminders", "clipboard", "contacts"
+        ]
+
+        // 2. 设备个人容器与实时行情问句绝不能被第 2 层误判为 answerDirectly，也不能被第 4 层百科短路跳过
+        let mustNotBypassOrDirectAnswer = [
+            "备忘录内容是什么",
+            "录音内容是什么",
+            "目前油价是什么",
+            "目前金价是什么",
+            "解释一下 github.com 首页写了什么"
+        ]
+        for prompt in mustNotBypassOrDirectAnswer {
+            XCTAssertFalse(
+                GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(prompt),
+                "「\(prompt)」严禁被第 4 层误判为纯百科问句跳过"
+            )
+            let decision = GuardedSkillRouter.route(for: prompt, enabledSkillIDs: allSkills)
+            XCTAssertNotEqual(
+                decision?.action,
+                .answerDirectly,
+                "「\(prompt)」严禁被第 2 层误判为直接回答"
+            )
+        }
+        // 裸域名问句不得在第 2 层被误判为 answerDirectly（返回 nil 交由第 3/4 层路由至网页浏览技能），且第 3/4 层必须放行
+        XCTAssertNil(
+            GuardedSkillRouter.route(for: "解释一下 github.com 首页写了什么", enabledSkillIDs: allSkills)
+        )
+        XCTAssertTrue(
+            GuardedSkillRouter.shouldAttemptFoundationSkillRoute(
+                for: "解释一下 github.com 首页写了什么",
+                hasEnabledCandidates: true,
+                isSystemModelAvailable: true
+            )
+        )
+
+        // 3. 繁中日常反问、泛指生物科普与历史历法专有名词对比应保护 KV 缓存或直接回答，严禁误拉工具探针
+        XCTAssertNotEqual(
+            GuardedSkillRouter.route(for: "這件事該怎麼說呢？", enabledSkillIDs: allSkills)?.skillID,
+            "translate",
+            "繁中日常口语反问严禁误拉翻译技能"
+        )
+        XCTAssertTrue(
+            GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation("为什么人需要睡眠？"),
+            "泛指生物学科普问句应跳过第 4 层意图探针保护 KV 缓存"
+        )
+        XCTAssertTrue(
+            GuardedSkillRouter.shouldBypassModelIntentProbeForActiveConversation(
+                "What is the difference between Julian calendar and Gregorian calendar?"
+            ),
+            "儒略历与公历历史概念对比严禁误触发个人日历探针"
+        )
+        XCTAssertEqual(
+            GuardedSkillRouter.route(
+                for: "What is the difference between Julian calendar and Gregorian calendar?",
+                enabledSkillIDs: allSkills
+            )?.action,
+            .answerDirectly,
+            "儒略历与公历历史概念对比在第 2 层亦不得误路由至个人日历技能"
+        )
+    }
 }

@@ -256,7 +256,8 @@ public enum WebAnswerValidator {
         if bodyLines.first.map(isSummarySectionHeading) != true {
             issues.append(language.pick("缺少独立的“总结”段。", "Missing separate Summary section.", "独立した「まとめ」セクションがありません。"))
         }
-        if body.trimmingCharacters(in: .whitespacesAndNewlines).count < 12 {
+        let bodyWithoutHeading = strippingLeadingSummaryHeading(body)
+        if bodyWithoutHeading.trimmingCharacters(in: .whitespacesAndNewlines).count < 10 {
             issues.append(language.pick("总结正文为空或过短。", "Summary body is empty or too short.", "要約本文が空か、短すぎます。"))
         }
         if webAnswerLooksUnstructured(body) {
@@ -322,11 +323,42 @@ public enum WebAnswerValidator {
         return onlyLine.count > 120 || sentenceCount >= 3
     }
 
+    /// 剥离回答正文首行自动注入或模型自带的“总结 / Summary / まとめ”标题（含同行冒号前缀），
+    /// 防止标题自身的字符（如日文平假名 `"まとめ"`）污染正文字数或目标语言一致性校验。
+    public static func strippingLeadingSummaryHeading(_ body: String) -> String {
+        var lines = body.components(separatedBy: "\n")
+        while let first = lines.first,
+              first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.removeFirst()
+        }
+        guard let first = lines.first else {
+            return ""
+        }
+        let trimmedFirst = first.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSummarySectionHeading(trimmedFirst) else {
+            return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let strippedHeading = trimmedFirst.trimmingCharacters(in: CharacterSet(charactersIn: "#*_ "))
+        if let colonIndex = strippedHeading.firstIndex(where: { $0 == ":" || $0 == "：" }) {
+            let inlineRemainder = strippedHeading[strippedHeading.index(after: colonIndex)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            lines.removeFirst()
+            if !inlineRemainder.isEmpty {
+                lines.insert(inlineRemainder, at: 0)
+            }
+        } else {
+            lines.removeFirst()
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static func groundedAnswerLanguageMismatch(
         _ body: String,
         language: PromptLanguage
     ) -> Bool {
-        let cleaned = body
+        let strippedBody = strippingLeadingSummaryHeading(body)
+        let cleaned = strippedBody
             .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"`[^`]+`"#, with: " ", options: .regularExpression)
         let cjkCount = cleaned.unicodeScalars.filter { scalar in
@@ -342,7 +374,13 @@ public enum WebAnswerValidator {
         }
 
         if language.isJapanese {
-            return kanaCount < 2 || (kanaCount + cjkCount) < 6
+            if kanaCount < 2 || (kanaCount + cjkCount) < 6 {
+                return true
+            }
+            if cjkCount >= 20 && kanaCount * 10 < cjkCount {
+                return true
+            }
+            return false
         }
 
         let latinWords = regexMatchCount(pattern: #"\b[A-Za-z][A-Za-z'-]{2,}\b"#, in: cleaned)

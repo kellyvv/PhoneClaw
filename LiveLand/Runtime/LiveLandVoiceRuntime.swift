@@ -69,6 +69,10 @@ final class LiveLandVoiceRuntime {
         backgroundContinuation.end(success: true)
         agentEngine.coordinator.isBackgroundGPUContinuationActive = false
         await liveActivity.startSession(headline: "LiveLand", entryPoint: "liveLand")
+        guard isRunning, phase == .starting else {
+            await liveActivity.endSession(headline: "LiveLand", entryPoint: "liveLand")
+            return
+        }
         hasLiveActivitySession = true
         observeLiveActivityDismissal()
         await liveActivity.update(
@@ -76,10 +80,15 @@ final class LiveLandVoiceRuntime {
             headline: "LiveLand",
             detail: "正在启动麦克风监听"
         )
+        guard isRunning, phase == .starting else { return }
 
         let io = LiveAudioIO(configuration: .inputOnlyMeasurement)
         do {
             try await io.startForLiveLand()
+            guard isRunning, phase == .starting else {
+                io.stop()
+                return
+            }
             skillPromptHaptics.prepare()
         } catch {
             let message = "麦克风启动失败：\(error.localizedDescription)"
@@ -91,7 +100,17 @@ final class LiveLandVoiceRuntime {
 
         wireCallbacks()
         await vad.initialize()
+        guard isRunning, phase == .starting else {
+            io.stop()
+            if audioIO === io { audioIO = nil }
+            return
+        }
         await asr.initialize()
+        guard isRunning, phase == .starting else {
+            io.stop()
+            if audioIO === io { audioIO = nil }
+            return
+        }
 
         guard vad.isAvailable, asr.isAvailable else {
             let message = "LiveLand 语音模型未就绪，请先在设置里下载 LIVE 语音模型。"
@@ -102,6 +121,12 @@ final class LiveLandVoiceRuntime {
 
         phase = .listening
         await vad.startListening(audioIO: io)
+        guard isRunning else {
+            vad.stopListening()
+            io.stop()
+            if audioIO === io { audioIO = nil }
+            return
+        }
         print("[LiveLand] microphone listening ready (VAD active, ASR initialized)")
         await showStartupConfirmationThenListen()
     }
@@ -631,32 +656,46 @@ final class LiveLandVoiceRuntime {
     }
 
     private func ensureRuntimeReadyForLiveLandAgent(agentEngine: AgentEngine) async -> Bool {
-        if let backgroundPreparationTask {
-            let prepared = await backgroundPreparationTask.value
-            // 若在后台期间系统已收回 BGContinuedProcessingTask(.gpu) 续期，不能沿用旧的 true 缓存跳过 CPU 降级
+        if let existingTask = backgroundPreparationTask {
+            let prepared = await existingTask.value
+            // 若在后台期间系统未授予或已收回 BGContinuedProcessingTask(.gpu) 续期，
+            // 不能沿用旧的 true 缓存跳过 CPU 降级，必须重新挂载到 backgroundPreparationTask 执行。
             if !isAppInBackground || backgroundContinuation.isGPUContinuationActive {
                 return prepared
             }
             self.backgroundPreparationTask = nil
         }
-        return await prepareRuntimeForBackgroundLiveLand(agentEngine: agentEngine)
+        startBackgroundRuntimePreparation(agentEngine: agentEngine)
+        guard let activeTask = backgroundPreparationTask else { return false }
+        return await activeTask.value
     }
 
     private func prepareRuntimeForBackgroundLiveLand(agentEngine: AgentEngine) async -> Bool {
+        guard isRunning else { return false }
+        guard isAppInBackground else { return true }
+        agentEngine.coordinator.isBackgroundGPUContinuationActive = backgroundContinuation.isGPUContinuationActive
         guard !backgroundContinuation.isGPUContinuationActive else { return true }
-        guard case .ready(_, let backend) = agentEngine.coordinator.sessionState else { return true }
+        guard case .ready(_, let backend) = agentEngine.coordinator.sessionState else {
+            print("[LiveLand] background GPU unavailable and coordinator is not .ready (\(agentEngine.coordinator.sessionState))")
+            return false
+        }
         guard backend == "gpu" else {
             print("[LiveLand] background GPU unavailable; LiveLand runtime already backend=\(backend)")
             return true
         }
 
-        preLiveLandBackend = backend
+        if preLiveLandBackend == nil {
+            preLiveLandBackend = backend
+        }
         print("[LiveLand] background GPU unavailable; switching LiveLand runtime gpu -> cpu to keep microphone -> agent running in background")
         do {
             try await agentEngine.coordinator.switchBackend(to: "cpu")
             return true
         } catch {
-            preLiveLandBackend = nil
+            if case .ready(_, let remainingBackend) = agentEngine.coordinator.sessionState,
+               remainingBackend == backend {
+                preLiveLandBackend = nil
+            }
             print("[LiveLand] CPU backend switch for background LiveLand failed: \(error.localizedDescription)")
             return false
         }
@@ -664,16 +703,22 @@ final class LiveLandVoiceRuntime {
 
     private func restoreRuntimeAfterLiveLand(agentEngine: AgentEngine?) async {
         guard let backend = preLiveLandBackend else { return }
-        defer { preLiveLandBackend = nil }
-        guard let agentEngine,
-              case .ready(_, let currentBackend) = agentEngine.coordinator.sessionState,
-              currentBackend != backend else {
+        guard let agentEngine else {
+            preLiveLandBackend = nil
+            return
+        }
+        guard case .ready(_, let currentBackend) = agentEngine.coordinator.sessionState else {
+            return
+        }
+        guard currentBackend != backend else {
+            preLiveLandBackend = nil
             return
         }
 
         print("[LiveLand] restoring runtime backend \(currentBackend) -> \(backend)")
         do {
             try await agentEngine.coordinator.switchBackend(to: backend)
+            preLiveLandBackend = nil
         } catch {
             print("[LiveLand] restore backend failed: \(error.localizedDescription)")
         }

@@ -426,28 +426,364 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
         }
     }
 
-    func testCorePersistenceKeysAndAppBootstrapOrderRemainIntact() throws {
+    func testCorePersistenceKeysAndAppBootstrapOrderRemainIntact() {
+        // 1. 核验全仓 13 个核心 UserDefaults 持久化键名与钥匙串服务名零漂移
         XCTAssertEqual(KeychainServiceNames.remoteBindings, "ai.phoneclaw.remote.bindings")
         XCTAssertEqual(KeychainServiceNames.gatewayPairedDevices, "ai.phoneclaw.gateway.pairedDevices")
         XCTAssertEqual(KeychainServiceNames.gatewayProviders, "ai.phoneclaw.gateway.providers")
-        XCTAssertEqual(BindingStore.defaultsKey, "PhoneClaw.remote.bindings")
-        XCTAssertEqual(DisabledSkillDefaultsStore.defaultDisabledSkillIDsKey, "PhoneClaw.disabledSkillIDs")
+        XCTAssertEqual(BindingStore.defaultsKey, PhoneClawDefaultsKeys.remoteBindings)
+        XCTAssertEqual(DisabledSkillDefaultsStore.defaultDisabledSkillIDsKey, PhoneClawDefaultsKeys.disabledSkillIDs)
+        XCTAssertEqual(DisabledSkillDefaultsStore.defaultEnabledSkillIDsKey, PhoneClawDefaultsKeys.enabledSkillIDs)
 
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let appSource = try String(
-            contentsOf: repoRoot.appendingPathComponent("App/PhoneClawApp.swift"),
-            encoding: .utf8
+        XCTAssertEqual(PhoneClawDefaultsKeys.selectedModelID, "PhoneClaw.selectedModelID")
+        XCTAssertEqual(PhoneClawDefaultsKeys.enableThinking, "PhoneClaw.enableThinking")
+        XCTAssertEqual(PhoneClawDefaultsKeys.preferredBackend, "PhoneClaw.preferredBackend")
+        XCTAssertEqual(PhoneClawDefaultsKeys.preferredBackendDefaultGPUMigration, "PhoneClaw.preferredBackendDefaultGPU.v1")
+        XCTAssertEqual(PhoneClawDefaultsKeys.enableSpeculativeDecoding, "PhoneClaw.enableSpeculativeDecoding")
+        XCTAssertEqual(PhoneClawDefaultsKeys.currentSessionID, "PhoneClaw.currentSessionID")
+        XCTAssertEqual(PhoneClawDefaultsKeys.appLanguage, "PhoneClaw.appLanguage")
+        XCTAssertEqual(PhoneClawDefaultsKeys.disabledSkillIDs, "PhoneClaw.disabledSkillIDs")
+        XCTAssertEqual(PhoneClawDefaultsKeys.enabledSkillIDs, "PhoneClaw.enabledSkillIDs")
+        XCTAssertEqual(PhoneClawDefaultsKeys.coreMLV46Cleanup, "PhoneClaw.coreMLV46Cleanup.v1")
+        XCTAssertEqual(PhoneClawDefaultsKeys.remoteBindings, "PhoneClaw.remote.bindings")
+        XCTAssertEqual(PhoneClawDefaultsKeys.gatewayMacID, "PhoneClaw.gateway.macID")
+        XCTAssertEqual(PhoneClawDefaultsKeys.gatewayProviders, "PhoneClaw.gateway.providers")
+
+        // 2. 通过真实 AppStartupOrchestrator 行为执行验证运行时引导顺序，彻底淘汰读源码比对子串下标
+        var executionTrace: [String] = []
+        let phases = AppStartupOrchestrator.run(
+            bootstrapRuntime: { executionTrace.append("bootstrap") },
+            registerBackgroundContinuation: { executionTrace.append("register_liveland") },
+            installDownloadLogger: { executionTrace.append("install_logger") }
         )
-        let bootstrapRange = try XCTUnwrap(appSource.range(of: "LiteRTBootstrap.bootstrap()"))
-        let liveLandRange = try XCTUnwrap(appSource.range(of: "LiveLandBackgroundContinuation.shared.register()"))
-        XCTAssertLessThan(
-            bootstrapRange.lowerBound,
-            liveLandRange.lowerBound,
-            "PhoneClawApp.init() 必须保持 LiteRTBootstrap.bootstrap() 早于 LiveLandBackgroundContinuation 注册"
+        XCTAssertEqual(
+            phases,
+            [.bootstrapRuntime, .registerBackgroundContinuation, .installDownloadLogger]
+        )
+        XCTAssertEqual(executionTrace, ["bootstrap", "register_liveland", "install_logger"])
+    }
+
+    func testChatSessionDiskStoreLegacySnapshotAndAttachmentRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoneclaw-sessions-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "ai.phoneclaw.tests.sessions.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. 验证既有会话存档 JSON 快照（含图片、语音附件、skillResult 与 ISO8601 时间）无损解码
+        let legacySessionID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let legacyMsg1ID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+        let legacyMsg2ID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+        let legacyImgID = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
+        let legacyAudID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
+
+        let legacySessionJSON = """
+        {
+          "id": "\(legacySessionID.uuidString)",
+          "title": "帮我看看这张发票",
+          "preview": "总金额为 128 元",
+          "updatedAt": "2026-04-20T10:05:00Z",
+          "messages": [
+            {
+              "id": "\(legacyMsg1ID.uuidString)",
+              "role": "user",
+              "content": "帮我看看这张发票",
+              "images": [{"id": "\(legacyImgID.uuidString)", "data": "aGVsbG8="}],
+              "audios": [{"id": "\(legacyAudID.uuidString)", "wavData": "d2F2", "duration": 1.5, "sampleRate": 16000, "waveform": [0.1, 0.6]}],
+              "timestamp": "2026-04-20T10:00:00Z"
+            },
+            {
+              "id": "\(legacyMsg2ID.uuidString)",
+              "role": "skillResult",
+              "content": "总金额为 128 元",
+              "images": [],
+              "audios": [],
+              "timestamp": "2026-04-20T10:05:00Z",
+              "skillName": "ocr",
+              "skillResultKind": "toolExecution"
+            }
+          ]
+        }
+        """
+        let legacyIndexJSON = """
+        [
+          {
+            "id": "\(legacySessionID.uuidString)",
+            "title": "帮我看看这张发票",
+            "preview": "总金额为 128 元",
+            "updatedAt": "2026-04-20T10:05:00Z"
+          }
+        ]
+        """
+        try Data(legacySessionJSON.utf8).write(to: tempDir.appendingPathComponent("\(legacySessionID.uuidString).json"))
+        try Data(legacyIndexJSON.utf8).write(to: tempDir.appendingPathComponent(ChatSessionDiskStore.sessionsIndexFileName))
+        defaults.set(legacySessionID.uuidString, forKey: PhoneClawDefaultsKeys.currentSessionID)
+
+        let store = ChatSessionDiskStore(sessionsDirectory: tempDir, defaults: defaults)
+        let loadedMessages = store.loadPersistedSessions()
+        XCTAssertEqual(store.currentSessionID, legacySessionID)
+        XCTAssertEqual(loadedMessages.count, 2)
+        XCTAssertEqual(loadedMessages[0].images.first?.data, Data("hello".utf8))
+        XCTAssertEqual(loadedMessages[0].audios.first?.wavData, Data("wav".utf8))
+        XCTAssertEqual(loadedMessages[1].role, .skillResult)
+        XCTAssertEqual(loadedMessages[1].skillName, "ocr")
+        XCTAssertEqual(loadedMessages[1].skillResultKind, .toolExecution)
+
+        // 2. 新建第二条会话（含流式光标 ▍），保存后验证光标自动剥离、索引按时间降序排列、切换与删除回退正常
+        let newerSessionID = store.newSession()
+        let newerTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let newerMessages = [
+            ChatMessage(role: .user, content: "今天天气怎么样", timestamp: newerTime),
+            ChatMessage(role: .assistant, content: "今天晴朗温暖▍", timestamp: newerTime.addingTimeInterval(2))
+        ]
+        let summary = try XCTUnwrap(try store.saveSession(id: newerSessionID, messages: newerMessages, language: .zhHans))
+        XCTAssertEqual(summary.title, "今天天气怎么样")
+        XCTAssertEqual(summary.preview, "今天晴朗温暖")
+        XCTAssertEqual(store.sessionSummaries.map(\.id), [newerSessionID, legacySessionID])
+
+        let reloadedNewer = try XCTUnwrap(store.loadSessionRecord(id: newerSessionID))
+        XCTAssertEqual(reloadedNewer.messages.last?.content, "今天晴朗温暖")
+
+        // 切换回旧会话后再切回新会话，删除当前活跃新会话后应自动回退至旧会话
+        XCTAssertEqual(store.switchToSession(id: legacySessionID)?.count, 2)
+        XCTAssertEqual(store.switchToSession(id: newerSessionID)?.count, 2)
+        let fallbackMessages = try XCTUnwrap(store.deleteSession(id: newerSessionID))
+        XCTAssertEqual(store.currentSessionID, legacySessionID)
+        XCTAssertEqual(fallbackMessages.count, 2)
+        XCTAssertEqual(defaults.string(forKey: PhoneClawDefaultsKeys.currentSessionID), legacySessionID.uuidString)
+    }
+
+    func testBindingStoreProtectsSecretsAcrossLockScreenTOCTOUAndFailedWrites() throws {
+        let suiteName = "ai.phoneclaw.tests.binding-toctou.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = InMemoryCredentialStore()
+        let store = BindingStore(defaults: defaults, credentialStore: keychain)
+        let macID = "mac-studio-01"
+        let realToken = "tok-real-secret-777"
+
+        // 1. 正常保存绑定，令牌进入钥匙串，UserDefaults 不含明文
+        store.save(MacBinding(macID: macID, name: "Mac Studio", secret: realToken, boundAt: Date(), endpoint: "http://192.168.1.10:18080"))
+        XCTAssertEqual(keychain.load(service: KeychainServiceNames.remoteBindings, account: macID), realToken)
+
+        // 2. 模拟锁屏读取返回瞬态错误 -> bindings[0].secret 为空；紧接着钥匙串解锁（TOCTOU 窗口）并调用 save 回写该空 secret
+        keychain.simulatedLoadError = errSecInteractionNotAllowed
+        let lockedList = store.all()
+        XCTAssertEqual(lockedList.count, 1)
+        XCTAssertEqual(lockedList[0].secret, "")
+
+        // 钥匙串在 save 前一毫秒解锁！旧实现此时 loadResult 返回 .value，会误把空 secret 当成清空指令直接 delete 真密钥
+        keychain.simulatedLoadError = nil
+        var updatedEndpointCopy = lockedList[0]
+        updatedEndpointCopy.endpoint = "http://192.168.1.88:18080"
+        store.save(updatedEndpointCopy)
+
+        XCTAssertEqual(
+            keychain.load(service: KeychainServiceNames.remoteBindings, account: macID),
+            realToken,
+            "锁屏读取为空后在解锁瞬间回写非密钥元数据，严禁触发 TOCTOU 误删真实配对令牌"
+        )
+        XCTAssertEqual(store.all().first?.secret, realToken)
+        XCTAssertEqual(store.all().first?.endpoint, "http://192.168.1.88:18080")
+
+        // 3. 重新握手写入 (pending-handshake) 占位符时，严禁删除既有正式令牌
+        store.save(MacBinding(macID: macID, name: "Mac Studio", secret: BindingStore.pendingHandshakeSentinel, boundAt: Date()))
+        XCTAssertEqual(keychain.load(service: KeychainServiceNames.remoteBindings, account: macID), realToken)
+
+        // 4. 新配对设备首次写钥匙串失败时，UserDefaults 必须保底暂存令牌防止新配对令牌凭空蒸发
+        keychain.simulatedSaveSuccess = false
+        let newMacID = "mac-mini-new"
+        let newToken = "tok-brand-new-999"
+        store.save(MacBinding(macID: newMacID, name: "Mac mini", secret: newToken, boundAt: Date()))
+        XCTAssertEqual(store.all().first(where: { $0.macID == newMacID })?.secret, newToken)
+    }
+
+    func testGatewayHTTPParserRejectsSmugglingDuplicateAndEmptySecurityHeadersAndToleratesMalformedUsage() throws {
+        // Transfer-Encoding 走私拦截
+        let chunkedHTTP = Data("POST /pair HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".utf8)
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(chunkedHTTP), .failure(.unsupportedTransferEncoding))
+
+        // 重复安全敏感头拦截（Origin / Authorization / Host / Referer）
+        let dupOriginHTTP = Data("POST /pair HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.com\r\nOrigin: http://localhost:3000\r\nContent-Length: 2\r\n\r\n{}".utf8)
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(dupOriginHTTP), .failure(.duplicateHeader("origin")))
+
+        let dupAuthHTTP = Data("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bad\r\nAuthorization: Bearer good\r\n\r\n".utf8)
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(dupAuthHTTP), .failure(.duplicateHeader("authorization")))
+
+        // 空 Origin / 空 Referer 预裁剪绕过拦截
+        let blankOriginHTTP = Data("POST /pair HTTP/1.1\r\nHost: localhost\r\nOrigin:    \r\nContent-Length: 2\r\n\r\n{}".utf8)
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(blankOriginHTTP), .failure(.emptySecurityHeader("origin")))
+
+        let emptyRefererHTTP = Data("POST /pair HTTP/1.1\r\nHost: localhost\r\nReferer:\r\nContent-Length: 2\r\n\r\n{}".utf8)
+        XCTAssertEqual(GatewayHTTPRequest.parseResult(emptyRefererHTTP), .failure(.emptySecurityHeader("referer")))
+
+        // SSE 增量帧含多候选 index 与异常 usage 字段时，必须保留同帧 choices 正文不丢字
+        let malformedUsageSSE = Data("""
+        {
+          "choices": [
+            {"index": 0, "delta": {"content": "主候选最后一句"}, "finish_reason": "stop"},
+            {"index": 1, "delta": {"content": "次候选不应混入"}, "finish_reason": "stop"}
+          ],
+          "usage": {"prompt_tokens": "invalid-string", "completion_tokens": 12}
+        }
+        """.utf8)
+        let chunkWithBadUsage = try JSONDecoder().decode(GatewayChatCompletionChunk.self, from: malformedUsageSSE)
+        let badUsageChoices = try XCTUnwrap(chunkWithBadUsage.choices)
+        XCTAssertEqual(badUsageChoices.count, 2)
+        XCTAssertEqual(badUsageChoices[0].index, 0)
+        XCTAssertEqual(badUsageChoices[0].delta?.content, "主候选最后一句")
+        XCTAssertEqual(chunkWithBadUsage.usage?.promptTokens, 0, "单个损坏 token 字段安全回退为 0 而不抛错炸毁同帧 choices 正文")
+        XCTAssertEqual(chunkWithBadUsage.usage?.completionTokens, 12)
+
+        // 当整个 usage 字段为非对象畸形值时安全降级为 nil，同帧 choices 正文依然完好保留
+        let nonObjectUsageSSE = Data("""
+        {
+          "choices": [{"index": 0, "delta": {"content": "非对象 usage 亦不丢字"}}],
+          "usage": "unexpected-string-payload"
+        }
+        """.utf8)
+        let chunkWithNonObjectUsage = try JSONDecoder().decode(GatewayChatCompletionChunk.self, from: nonObjectUsageSSE)
+        XCTAssertEqual(chunkWithNonObjectUsage.choices?.first?.delta?.content, "非对象 usage 亦不丢字")
+        XCTAssertNil(chunkWithNonObjectUsage.usage)
+
+        let floatUsageSSE = Data("""
+        {
+          "choices": [{"index": 0, "delta": {"content": "完成"}}],
+          "usage": {"prompt_tokens": 18.0, "completion_tokens": 7.0, "total_tokens": 25.0}
+        }
+        """.utf8)
+        let chunkWithFloatUsage = try JSONDecoder().decode(GatewayChatCompletionChunk.self, from: floatUsageSSE)
+        XCTAssertEqual(chunkWithFloatUsage.usage?.promptTokens, 18)
+        XCTAssertEqual(chunkWithFloatUsage.usage?.completionTokens, 7)
+        XCTAssertEqual(chunkWithFloatUsage.usage?.totalTokens, 25)
+    }
+
+    func testDownloadSecurityBlocksSymlinkLeafDanglingSymlinkMagicBytesDuplicateManifestAndCancelledColdGhost() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoneclaw-dl-sec-\(UUID().uuidString)", isDirectory: true)
+        let outsideRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoneclaw-dl-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideRoot, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            try? FileManager.default.removeItem(at: outsideRoot)
+        }
+
+        // 1. 目标文件自身是符号链接时必须被 assertContained 拦截
+        let outsideFile = outsideRoot.appendingPathComponent("secret.txt")
+        try Data("TOPSECRET".utf8).write(to: outsideFile)
+        let leafSymlink = tempRoot.appendingPathComponent("weights.bin")
+        try FileManager.default.createSymbolicLink(at: leafSymlink, withDestinationURL: outsideFile)
+        XCTAssertThrowsError(try DownloadPathSecurity.assertContained(leafSymlink, within: tempRoot, label: "leaf-symlink"))
+
+        // 2. 指向尚不存在外部目录的悬空符号链接（fileExists 返回 false）同样必须被 lstat 拦截
+        let danglingTarget = outsideRoot.appendingPathComponent("nonexistent-dir/escape.bin")
+        let danglingSymlinkDir = tempRoot.appendingPathComponent("dangling-sub")
+        try FileManager.default.createSymbolicLink(
+            at: danglingSymlinkDir,
+            withDestinationURL: outsideRoot.appendingPathComponent("nonexistent-dir")
+        )
+        XCTAssertThrowsError(
+            try DownloadPathSecurity.assertContained(
+                danglingSymlinkDir.appendingPathComponent("escape.bin"),
+                within: tempRoot,
+                label: "dangling-symlink"
+            )
+        )
+        _ = danglingTarget
+
+        // 3. 伪装成 .onnx / .bin 扩展名的 Mach-O 与 ELF 原生可执行文件魔数拦截
+        let fakeMachO = tempRoot.appendingPathComponent("disguised.onnx")
+        try Data([0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01]).write(to: fakeMachO)
+        XCTAssertNotNil(DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: fakeMachO))
+
+        let fakeELF = tempRoot.appendingPathComponent("disguised.bin")
+        try Data([0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00]).write(to: fakeELF)
+        XCTAssertNotNil(DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: fakeELF))
+
+        let safeWeights = tempRoot.appendingPathComponent("real-weights.bin")
+        try Data("SAFE_TENSOR_PAYLOAD".utf8).write(to: safeWeights)
+        XCTAssertNil(DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: safeWeights))
+
+        // 4. 下载源 URL 协议白名单（拒绝 file:// 与无 host URL）
+        XCTAssertTrue(DownloadPathSecurity.isValidHTTPSourceURL(URL(string: "https://huggingface.co/m/w.bin")!))
+        XCTAssertFalse(DownloadPathSecurity.isValidHTTPSourceURL(URL(fileURLWithPath: "/etc/passwd")))
+        XCTAssertFalse(DownloadPathSecurity.isValidHTTPSourceURL(URL(string: "ftp://example.com/w.bin")!))
+
+        // 5. 损坏清单包含重复 relativePath 时，DownloadManifestStore 抛 manifestCorrupt 而非 fatalError 崩溃
+        let storeRoot = tempRoot.appendingPathComponent("store-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeRoot, withIntermediateDirectories: true)
+        let store = DownloadManifestStore(rootDirectory: storeRoot)
+        let manifestURL = try await store.manifestURL(for: "dup-asset")
+        try FileManager.default.createDirectory(at: manifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let dupManifestJSON = """
+        {
+          "assetID": "dup-asset",
+          "createdAt": "2026-04-20T08:30:00Z",
+          "updatedAt": "2026-04-20T08:35:00Z",
+          "schemaVersion": 1,
+          "files": [
+            {"relativePath": "model.bin", "state": "pending", "downloadedBytes": 0},
+            {"relativePath": "model.bin", "state": "complete", "downloadedBytes": 100}
+          ]
+        }
+        """
+        try Data(dupManifestJSON.utf8).write(to: manifestURL)
+        do {
+            _ = try await store.readManifest(for: "dup-asset")
+            XCTFail("含重复 relativePath 的损坏清单必须抛出 manifestCorrupt")
+        } catch let error as DownloadFailure {
+            if case .manifestCorrupt = error {
+                // 预期捕获成功，绝不触发 Dictionary(uniqueKeysWithValues:) fatalError
+            } else {
+                XCTFail("错误类型不符: \(error)")
+            }
+        }
+
+        // 6. BackgroundDownloadSession 主动取消任务后，紧随到达的 didCompleteWithError 不得误入冷恢复写回幽灵 resumeData
+        let cancelDir = tempRoot.appendingPathComponent("cancel-ghost", isDirectory: true)
+        try FileManager.default.createDirectory(at: cancelDir, withIntermediateDirectories: true)
+        let ghostResumeURL = cancelDir.appendingPathComponent("ghost.resume")
+        let ghostPartialURL = cancelDir.appendingPathComponent("ghost.part")
+        let ghostManifestURL = cancelDir.appendingPathComponent("manifest.json")
+
+        let bgSession = BackgroundDownloadSession(configuration: .ephemeral)
+        defer { bgSession.invalidateAndCancel() }
+
+        let dummySession = URLSession(configuration: .ephemeral)
+        defer { dummySession.invalidateAndCancel() }
+        let dummyTask = dummySession.downloadTask(with: URL(string: "https://example.com/model.bin")!)
+        let ctx = BackgroundDownloadTaskContext(
+            assetID: "gemma4-e2b",
+            relativePath: "model.bin",
+            sourceLabel: "primary",
+            sourceURL: URL(string: "https://example.com/model.bin")!,
+            partialFilePath: ghostPartialURL.path,
+            resumeDataFilePath: ghostResumeURL.path,
+            manifestFilePath: ghostManifestURL.path,
+            rangeOffset: 0,
+            usesResumeData: false
+        )
+        dummyTask.taskDescription = ctx.taskDescription
+
+        // 先执行 cancel 记录已取消任务 ID，再模拟系统延迟回调携带 resumeData 的 NSURLErrorCancelled
+        bgSession.cancel(taskIdentifier: dummyTask.taskIdentifier)
+        let cancelledError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCancelled,
+            userInfo: [NSURLSessionDownloadTaskResumeData: Data("GHOST_RESUME_PAYLOAD".utf8)]
+        )
+        bgSession.urlSession(dummySession, task: dummyTask, didCompleteWithError: cancelledError)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: ghostResumeURL.path),
+            "已主动取消的下载任务在收到延迟 didCompleteWithError 时严禁误入冷恢复复活幽灵文件"
         )
     }
 }

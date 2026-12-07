@@ -73,6 +73,8 @@ public class MTMDWrapper: ObservableObject {
     /// 生成任务及递增轮次编号
     private var generationTask: Task<Void, Never>?
     private var generationTaskID: UInt64 = 0
+    /// 上下文初始化与重置代际编号，防止异步初始化完成回主线程时覆盖并发 `reset()` 的状态。
+    private var contextGeneration: UInt64 = 0
 
     /// 跨 token piece 缓冲尾部 partial UTF-8 字节, 避免一个汉字被切到多个
     /// token piece 时 `String(cString:)` 把 invalid 序列替换成 U+FFFD (��)。
@@ -124,11 +126,13 @@ public class MTMDWrapper: ObservableObject {
             throw MTMDError.alreadyInitialized
         }
 
+        contextGeneration &+= 1
+        let initGeneration = contextGeneration
         updateInitializationState(.initializing)
         let box = contextBox
 
-        // 统一在串行 contextQueue 上初始化 C 上下文
-        return try await withCheckedThrowingContinuation { continuation in
+        // 在串行 contextQueue 上初始化 C 上下文，不直接写指针而是回主线程核对代际后统一落状态
+        let createdCtx: OpaquePointer? = await withCheckedContinuation { continuation in
             contextQueue.async {
                 if let oldCtx = box.pointer {
                     cmtmd_free(oldCtx)
@@ -154,27 +158,39 @@ public class MTMDWrapper: ObservableObject {
                         }
                     }
                 }
-
-                if ctx == nil {
-                    Task { @MainActor in
-                        self.initializationState = .notInitialized
-                        continuation.resume(throwing: MTMDError.initializationFailed("无法创建 MTMD 上下文"))
-                    }
-                    return
+                if let ctx {
+                    box.pointer = ctx
+                    box.setGenerationCancelled(false)
                 }
-
-                box.pointer = ctx
-                box.setGenerationCancelled(false)
-
-                // 回到主线程更新状态
-                Task { @MainActor in
-                    self.params = params
-                    self.initializationState = .initialized
-                    print("MTMDWrapper: 初始化成功")
-                    continuation.resume()
-                }
+                continuation.resume(returning: ctx)
             }
         }
+
+        // 若初始化挂起期间被并发 reset() 打断，立即异步释放刚创建的上下文并抛取消错误
+        guard contextGeneration == initGeneration else {
+            if createdCtx != nil {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    contextQueue.async {
+                        if let stale = box.pointer {
+                            cmtmd_free(stale)
+                            box.pointer = nil
+                        }
+                        continuation.resume()
+                    }
+                }
+            }
+            initializationState = .notInitialized
+            throw CancellationError()
+        }
+
+        guard createdCtx != nil else {
+            initializationState = .notInitialized
+            throw MTMDError.initializationFailed("无法创建 MTMD 上下文")
+        }
+
+        self.params = params
+        self.initializationState = .initialized
+        print("MTMDWrapper: 初始化成功")
     }
 
     /// addImageInBackground / addFrameInBackground 默认超时（秒）。
@@ -351,35 +367,74 @@ public class MTMDWrapper: ObservableObject {
         }
     }
 
-    /// 清空 KV cache 但保留模型上下文 — 比 reset() 轻得多 (不卸载权重)。
+    /// 清空 KV cache 但保留模型上下文 — 投递至 FIFO 串行 `contextQueue` 执行，严禁在主线程 `sync` 阻塞触发看门狗。
     @discardableResult
     public func cleanKVCache() -> Bool {
         guard initializationState == .initialized else { return false }
         fullOutput = ""
         hasContent = false
         let box = contextBox
-        return contextQueue.sync {
-            guard let ctx = box.pointer else { return false }
-            return cmtmd_clean_kv_cache(ctx)
+        contextQueue.async {
+            guard let ctx = box.pointer else { return }
+            _ = cmtmd_clean_kv_cache(ctx)
+        }
+        return true
+    }
+
+    /// 异步清空 KV cache 并等待底层串行队列执行完毕（不阻塞主线程）。
+    @discardableResult
+    public func cleanKVCacheInBackground() async -> Bool {
+        guard initializationState == .initialized else { return false }
+        fullOutput = ""
+        hasContent = false
+        let box = contextBox
+        return await withCheckedContinuation { continuation in
+            contextQueue.async {
+                guard let ctx = box.pointer else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                continuation.resume(returning: cmtmd_clean_kv_cache(ctx))
+            }
         }
     }
 
-    /// 运行时调整单张图最大切片数（无需 reload mmproj）。
+    /// 运行时调整单张图最大切片数（非阻塞投递至 FIFO 串行队列，后续图像预填充严格保序生效）。
     public func setImageMaxSliceNums(_ n: Int) {
         guard initializationState == .initialized else {
             print("MTMDWrapper: setImageMaxSliceNums 调用时上下文未就绪，nop")
             return
         }
         let box = contextBox
-        contextQueue.sync {
+        contextQueue.async {
             guard let ctx = box.pointer else { return }
             cmtmd_set_image_max_slice_nums(ctx, Int32(n))
+        }
+        print("MTMDWrapper: image_max_slice_nums 已排入队列切换为 \(n)")
+    }
+
+    /// 异步调整单张图最大切片数并等待底层串行队列设置完成（不阻塞主线程）。
+    public func setImageMaxSliceNumsInBackground(_ n: Int) async {
+        guard initializationState == .initialized else {
+            print("MTMDWrapper: setImageMaxSliceNumsInBackground 调用时上下文未就绪，nop")
+            return
+        }
+        let box = contextBox
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            contextQueue.async {
+                if let ctx = box.pointer {
+                    cmtmd_set_image_max_slice_nums(ctx, Int32(n))
+                }
+                continuation.resume()
+            }
         }
         print("MTMDWrapper: image_max_slice_nums 已切换为 \(n)")
     }
 
-    /// 重置上下文：先请求停止并等待生成循环完整退出，再在串行 `contextQueue` 上释放 `ctx`。
+    /// 重置上下文：先递增代际阻断在途初始化，请求停止并等待生成循环完整退出，再在串行 `contextQueue` 上释放 `ctx`。
     public func reset() async {
+        contextGeneration &+= 1
+        initializationState = .notInitialized
         stopGeneration()
         if let activeTask = generationTask {
             await activeTask.value

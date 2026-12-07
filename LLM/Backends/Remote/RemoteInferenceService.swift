@@ -518,6 +518,15 @@ struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor {
                 continue
             }
 
+            let primaryChoice = chunk.choices?.first(where: { ($0.index ?? 0) == 0 }) ?? chunk.choices?.first
+            let content = primaryChoice?.delta?.content ?? ""
+            if !content.isEmpty {
+                await channel.send(.response(action: .appendText(
+                    content,
+                    tokenCount: PromptTokenEstimator.estimate(content)
+                )))
+            }
+
             if let usage = chunk.usage {
                 await channel.send(.response(action: .updateUsage(
                     input: .init(
@@ -530,15 +539,6 @@ struct ChatCompletionsLanguageModelExecutor: LanguageModelExecutor {
                     )
                 )))
             }
-
-            let content = chunk.choices?.compactMap { $0.delta?.content }.joined() ?? ""
-            guard !content.isEmpty else {
-                continue
-            }
-            await channel.send(.response(action: .appendText(
-                content,
-                tokenCount: PromptTokenEstimator.estimate(content)
-            )))
         }
     }
 

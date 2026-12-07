@@ -175,18 +175,8 @@ public enum GuardedSkillRouter {
         guard !normalized.isEmpty else { return false }
 
         // 1. URL / 外链 / 邮箱 / 域名线索（边界与 ASCII 字母数字隔离，兼容中文紧邻如 "打开github.com"）
-        if normalized.contains("http://")
-            || normalized.contains("https://")
-            || normalized.contains("www.")
-            || normalized.contains("://")
+        if containsURLOrDomainReference(normalized)
             || normalized.contains("@") {
-            return true
-        }
-        let urlPatterns = [
-            #"(?i)(?<![a-z0-9])[a-z0-9-]+\.(com|cn|org|net|io|dev|ai|edu|gov|me|app)(?![a-z0-9])"#,
-            #"(?:~\/|\/[a-z0-9._-]+)"#
-        ]
-        if matchesAnyRegex(normalized, patterns: urlPatterns) {
             return true
         }
 
@@ -361,17 +351,78 @@ public enum GuardedSkillRouter {
         return false
     }
 
+    private static func containsURLOrDomainReference(_ normalized: String) -> Bool {
+        if normalized.contains("http://")
+            || normalized.contains("https://")
+            || normalized.contains("www.")
+            || normalized.contains("://") {
+            return true
+        }
+        let urlPatterns = [
+            #"(?i)(?<![a-z0-9])[a-z0-9-]+\.(com|cn|org|net|io|dev|ai|edu|gov|me|app|jp|co)(?![a-z0-9])"#,
+            #"(?:~\/|\/[a-z0-9._-]+)"#
+        ]
+        return matchesAnyRegex(normalized, patterns: urlPatterns)
+    }
+
+    private static func strippingHistoricalCalendarCompounds(_ normalized: String) -> String {
+        let calendarCompounds = [
+            "julian calendar",
+            "gregorian calendar",
+            "lunar calendar",
+            "solar calendar",
+            "mayan calendar",
+            "chinese calendar",
+            "islamic calendar",
+            "hebrew calendar",
+            "academic calendar",
+            "liturgical calendar"
+        ]
+        var result = normalized
+        for compound in calendarCompounds {
+            result = result.replacingOccurrences(of: compound, with: " ")
+        }
+        return result
+    }
+
+    private static func isGenericScientificHealthConceptQuery(_ normalized: String) -> Bool {
+        let personalOrTemporalInstanceSignals = [
+            "我", "咱们", "my", "mine", "me",
+            "今天", "昨晚", "昨天", "明天", "本周", "本週", "这周", "這週", "上周", "上週", "本月",
+            "最近", "最新", "现在", "現在", "当前", "當前", "目前", "实时", "即時",
+            "数据", "數據", "记录", "記錄", "情况", "情況", "报告", "報告", "统计", "統計",
+            "多少", "几小时", "幾小時", "多久",
+            "today", "yesterday", "last night", "tonight", "this week", "last week", "this month",
+            "recent", "recently", "latest", "current", "currently",
+            "data", "log", "record", "records", "stats", "summary", "check", "show", "how many", "how much",
+            "今日", "昨日", "昨夜", "今週", "先週", "最近", "データ", "記録"
+        ]
+        if containsAny(normalized, personalOrTemporalInstanceSignals) {
+            return false
+        }
+        let genericSciencePatterns = [
+            #"^(?:为什么|為什麼)(?:人|人类|人類|动物|動物|婴儿|嬰兒|大人|小孩|我们|哺乳动物)?.*(?:需要|要|会|會)"#,
+            #"(?:人|人类|人類)(?:为什么|為什麼)(?:需要|要|会|會)"#,
+            #"^(?:why do|why does)\s+(?:people|humans|animals|babies|mammals|adults|children)\s+"#,
+            #"^why is\s+(?:sleep|exercise|heart rate|blood pressure)\s+important"#
+        ]
+        return matchesAnyRegex(normalized, patterns: genericSciencePatterns)
+    }
+
     /// 高优先级设备实体词、个人健康状态词、日程提醒联系人词及时间/实时动态信号词（中/英/日三语）。
     /// 必须在纯百科概念解释短路与第 2 层 directAnswerRequest 之前优先识别并放行。
     private static func containsPriorityDevicePersonalOrRealtimeCue(_ normalized: String) -> Bool {
-        if isBareConceptNounDefinition(normalized) {
+        if isBareConceptNounDefinition(normalized) || isGenericScientificHealthConceptQuery(normalized) {
             return false
         }
-        if containsAny(normalized, [
-            // 剪贴板（简/繁/英/日）
+        let scrubbed = strippingHistoricalCalendarCompounds(normalized)
+        if containsAny(scrubbed, [
+            // 剪贴板、备忘录、录音、相册与本地容器（简/繁/英/日）
             "剪贴板", "粘贴板", "剪切板", "剪貼板", "剪貼簿", "貼上板",
-            "clipboard", "pasteboard",
-            "クリップボード",
+            "备忘录", "備忘錄", "笔记", "筆記", "便签", "便條", "日记", "日記",
+            "录音", "錄音", "相册", "相簿", "照片", "文件", "檔案",
+            "clipboard", "pasteboard", "voice memo", "voice memos", "recording", "recordings", "my notes", "my note", "my photos", "my files",
+            "クリップボード", "メモ", "ノート", "録音", "写真", "アルバム", "ファイル",
             // 个人健康状态词（简/繁/英/日）
             "步数", "步數", "心率", "睡眠", "卡路里", "血压", "血壓", "血氧", "体重", "體重", "健康数据", "健康數據",
             "steps", "step count", "heart rate", "sleep", "calories", "blood pressure", "blood oxygen", "body weight", "workout", "workouts",
@@ -389,13 +440,15 @@ public enum GuardedSkillRouter {
             // 时间、实时性与新闻行情动态信号词（简/繁/英/日）
             "本周", "本週", "这周", "這週", "上周", "上週", "下周", "下週",
             "本月", "上个月", "下个月", "上個月", "下個月",
-            "今天", "昨天", "明天", "后天", "後天", "前天", "今晚", "今早", "明早",
-            "最近", "最新", "实时", "即時", "当前", "當前", "现在", "現在", "近期", "刚刚", "刚才", "剛才",
+            "今天", "昨天", "明天", "后天", "後天", "前天", "今晚", "今早", "明早", "今日",
+            "最近", "最新", "实时", "即時", "当前", "當前", "现在", "現在", "目前", "眼下", "近期", "刚刚", "刚才", "剛才",
             "天气", "天氣", "新闻", "新聞", "热搜", "熱搜", "股价", "股價", "汇率", "匯率",
+            "油价", "油價", "金价", "金價", "币价", "幣價", "房价", "房價", "票价", "票價", "物价", "物價", "比分",
+            "首页", "首頁", "网页", "網頁", "网站", "網站",
             "this week", "last week", "next week", "this month", "last month", "next month",
             "today", "yesterday", "tomorrow", "tonight",
             "latest", "recent", "recently", "currently", "right now", "breaking", "up-to-date",
-            "weather", "news", "exchange rate", "exchange rates", "stock price", "stock prices", "current time", "current date", "release notes",
+            "weather", "news", "exchange rate", "exchange rates", "stock price", "stock prices", "oil price", "gold price", "current time", "current date", "release notes",
             "今週", "先週", "来週", "今月", "先月", "来月",
             "今日", "昨日", "明日", "明後日", "一昨日", "今夜", "今朝",
             "最近", "最新", "現在", "リアルタイム", "速報",
@@ -419,31 +472,42 @@ public enum GuardedSkillRouter {
     }
 
     private static func isPureEncyclopedicDefinitionOrExplanationQuery(_ normalized: String) -> Bool {
-        if containsPriorityDevicePersonalOrRealtimeCue(normalized) {
+        if containsURLOrDomainReference(normalized) || containsPriorityDevicePersonalOrRealtimeCue(normalized) {
             return false
         }
+        let isConceptComparisonPrefix = normalized.hasPrefix("what is the difference between ")
+            || normalized.hasPrefix("what's the difference between ")
+            || normalized.hasPrefix("what are the differences between ")
+
+        let definiteArticlePrefixes = ["what is the", "what's the", "what are the"]
+        if !isConceptComparisonPrefix && containsAny(normalized, definiteArticlePrefixes) {
+            return false
+        }
+
         let privateOrDirectiveExclusions = [
             "我的", "我这", "我上", "我今", "我明", "我昨", "我刚", "我剛",
             "帮我", "替我", "给我", "叫我", "喊我", "幫我", "替我", "給我",
             "顺便", "顺带", "順便", "順帶",
             // 容器内容与设备状态排障表达
-            "里的", "中的", "里面的", "上的", "裡的", "裡面的",
+            "里的", "中的", "里面的", "上的", "裡的", "裡面的", "内容", "內容",
             "没响", "沒響", "没反应", "沒反應", "打不开", "打不開", "连不上", "連不上",
             "用不了", "失败", "失敗", "报错", "報錯",
             "今天", "明天", "昨天", "后天", "後天", "本周", "本週", "这周", "這週", "上周", "下周",
-            "现在", "現在", "当前", "當前", "最新", "最近", "实时", "即時",
-            "天气", "天氣", "新闻", "新聞", "热搜", "熱搜", "股价", "股價", "汇率", "匯率",
+            "现在", "現在", "当前", "當前", "目前", "最新", "最近", "实时", "即時",
+            "天气", "天氣", "新闻", "新聞", "热搜", "熱搜", "股价", "股價", "汇率", "匯率", "油价", "油價", "金价", "金價",
+            "网页", "網頁", "网站", "網站", "首页", "首頁",
             "今日", "明日", "昨日", "今週", "先週", "来週", "最新", "最近", "現在", "天気", "ニュース", "為替", "株価", "現在時刻",
             "打开", "打開", "开启", "開啟", "关闭", "關閉", "删除", "刪除", "删掉", "刪掉",
             "移除", "清空", "新建", "创建", "建立", "新增", "添加", "修改", "更改", "改成",
             "发送", "發送", "传送", "傳送", "保存", "儲存", "记到", "記到", "存到", "复制", "複製",
             "粘贴", "貼上", "播放", "拨打", "撥打", "设置", "設定", "安排", "预约", "預約",
-            "调暗", "調暗", "调亮", "調亮", "翻译", "翻譯", "怎么说", "怎麼說",
+            "调暗", "調暗", "调亮", "調亮", "翻译", "翻譯",
+            "英文怎么说", "英语怎么说", "日语怎么说", "英文怎麼說", "英語怎麼說", "日語怎麼說",
             "my", "mine", "me", "today", "tomorrow", "yesterday", "this week", "last week", "next week",
             "latest", "recent", "recently", "currently", "weather", "news",
-            "exchange rate", "exchange rates", "stock price", "stock prices", "current time", "current date", "timezone", "time zone",
+            "exchange rate", "exchange rates", "stock price", "stock prices", "oil price", "gold price", "current time", "current date", "timezone", "time zone",
             "what is in", "what's in", "what is on", "what's on", "what are in", "what are on",
-            "what is the", "what's the", "what are the", "in the", "on the",
+            "in the", "on the",
             "not working", "didn't", "won't",
             "open", "close", "delete", "remove", "send", "create", "save", "turn on", "turn off",
             "dim", "brighten", "translate", "translating", "how do you say", "how to say"
@@ -451,16 +515,19 @@ public enum GuardedSkillRouter {
         if containsAny(normalized, privateOrDirectiveExclusions) {
             return false
         }
+        if isGenericScientificHealthConceptQuery(normalized) {
+            return true
+        }
         let scrubbedSelf = normalized.replacingOccurrences(of: "自我", with: " ")
         if scrubbedSelf.contains("我") {
             return false
         }
 
-        let stripped = strippingTrailingPunctuation(normalized)
+        let stripped = strippingTrailingPunctuation(strippingHistoricalCalendarCompounds(normalized))
         let prefixMarkers = [
             "什么是", "什麼是", "什么叫", "什麼叫", "啥是",
             "为什么会", "為什麼會",
-            "what is a ", "what is an ", "why is ", "why do ", "why does ", "why are ",
+            "what is a ", "what is an ", "what is the difference between ", "why is ", "why do ", "why does ", "why are ",
             "explain ", "define "
         ]
         if prefixMarkers.contains(where: { stripped.hasPrefix($0) }) {
@@ -649,19 +716,26 @@ public enum GuardedSkillRouter {
             return false
         }
 
-        if text.contains("http://") || text.contains("https://") || text.contains("www.") {
+        if containsURLOrDomainReference(text) {
             return false
         }
 
-        return !containsAny(text, [
+        let scrubbedCalendar = strippingHistoricalCalendarCompounds(text)
+        if isGenericScientificHealthConceptQuery(scrubbedCalendar) {
+            return true
+        }
+
+        return !containsAny(scrubbedCalendar, [
             "安排", "创建", "添加", "新建", "预约", "约会", "日程", "提醒", "待办",
             "联系人", "通讯录", "电话", "手机", "号码", "邮箱", "邮件",
             "健康", "步数", "心率", "睡眠", "卡路里", "血压", "血氧", "体重",
-            "剪贴板", "粘贴板", "剪切板", "备忘录", "笔记",
-            "天气", "新闻", "热搜", "股价", "汇率", "实时", "最新", "最近", "今天", "昨天", "明天", "本周",
+            "剪贴板", "粘贴板", "剪切板", "备忘录", "笔记", "便签", "录音", "相册", "照片", "文件",
+            "天氣", "新聞", "熱搜", "股價", "匯率", "備忘錄", "筆記", "錄音",
+            "天气", "新闻", "热搜", "股价", "汇率", "油价", "金价", "实时", "最新", "最近", "目前", "今天", "昨天", "明天", "本周",
+            "网页", "网站", "首页",
             "我的", "帮我", "替我", "查看", "查询", "查一下", "搜索", "打开", "删除", "保存", "复制", "粘贴",
             "schedule", "book", "remind", "contact", "contacts", "phone", "email",
-            "health", "steps", "heart rate", "sleep", "clipboard", "pasteboard",
+            "health", "steps", "heart rate", "sleep", "clipboard", "pasteboard", "recording", "recordings", "voice memo",
             "weather", "news", "latest", "recent", "today", "this week",
             "my", "mine", "what is in", "what's in", "what is on", "what's on",
             "search", "lookup", "check", "open", "delete", "save", "copy", "paste"
@@ -704,19 +778,20 @@ public enum GuardedSkillRouter {
     }
 
     private static func calendarRouteReason(for text: String) -> String? {
-        let hasTime = hasDateOrTimeSignal(text)
-        let hasScheduleVerb = containsAny(text, [
+        let scrubbed = strippingHistoricalCalendarCompounds(text)
+        let hasTime = hasDateOrTimeSignal(scrubbed)
+        let hasScheduleVerb = containsAny(scrubbed, [
             "安排", "创建", "添加", "新建", "定个", "定一下", "约一下", "预约",
             "schedule", "book", "set up"
         ])
-        let hasCalendarQuery = containsAny(text, [
+        let hasCalendarQuery = containsAny(scrubbed, [
             "日程", "行程", "空闲", "忙不忙", "有没有空", "calendar"
         ])
-        let hasMeetingNoun = containsAny(text, [
+        let hasMeetingNoun = containsAny(scrubbed, [
             "会议", "开会", "约会", "碰面", "碰头", "会面", "评审会", "同步会",
             "例会", "周会", "晨会", "meeting"
         ])
-        let hasPeopleMeetingHint = containsAny(text, ["见", "聊", "面谈", "碰一下"])
+        let hasPeopleMeetingHint = containsAny(scrubbed, ["见", "聊", "面谈", "碰一下"])
 
         if hasCalendarQuery {
             return "calendar_query"
@@ -739,12 +814,14 @@ public enum GuardedSkillRouter {
     private static func translateRequest(_ text: String) -> Bool {
         containsAny(text, [
             "翻译", "译成", "翻成", "译为", "中译英", "英译中",
-            "翻譯", "譯成", "翻成", "譯為", "翻訳",
+            "翻譯", "譯成", "翻成", "譯為", "中譯英", "英譯中", "翻訳",
             "translate", "translation",
             "用英语", "用英文", "用日语", "用日文", "用韩语", "用韩文",
             "用法语", "用德语", "用西语", "用中文",
+            "用英語", "用英文", "用日語", "用日文", "用韓語", "用韓文",
+            "用法語", "用德語", "用西語", "用中文",
             "英文怎么说", "英语怎么说", "日语怎么说", "日文怎么说", "韩语怎么说", "法语怎么说", "德语怎么说", "中文怎么说",
-            "英文怎麼說", "英語怎麼說", "日語怎麼說", "日文怎麼說", "怎麼說",
+            "英文怎麼說", "英語怎麼說", "日語怎麼說", "日文怎麼說", "韓語怎麼說", "法語怎麼說", "德語怎麼說", "中文怎麼說",
             "how do you say", "how to say"
         ])
     }

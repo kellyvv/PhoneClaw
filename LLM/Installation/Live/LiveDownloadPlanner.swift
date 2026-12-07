@@ -187,8 +187,17 @@ enum LiveDownloadPlanner {
         } catch {
             PCLog.debug("[LiveDL] \(host) recursive tree API unavailable for \(repo): \(error.localizedDescription)")
         }
-        return try await fetchTreeByWalkingDirectories(host: host, repo: repo, path: "")
+        var visitedDirectories = Set<String>()
+        return try await fetchTreeByWalkingDirectories(
+            host: host,
+            repo: repo,
+            path: "",
+            depth: 0,
+            visitedDirectories: &visitedDirectories
+        )
     }
+
+    private static let maxDirectoryWalkDepth = 8
 
     private static func fetchTreeRecursiveQuery(host: String, repo: String) async throws -> [RepositoryFile] {
         guard let url = URL(string: "https://\(host)/api/models/\(repo)/tree/main?recursive=true") else {
@@ -202,7 +211,25 @@ enum LiveDownloadPlanner {
         }
     }
 
-    private static func fetchTreeByWalkingDirectories(host: String, repo: String, path: String) async throws -> [RepositoryFile] {
+    private static func fetchTreeByWalkingDirectories(
+        host: String,
+        repo: String,
+        path: String,
+        depth: Int,
+        visitedDirectories: inout Set<String>
+    ) async throws -> [RepositoryFile] {
+        guard depth <= maxDirectoryWalkDepth else {
+            throw DownloadFailure.invalidResponse("Repository directory nesting exceeded maximum depth (\(maxDirectoryWalkDepth)) at '\(path)'")
+        }
+        if !path.isEmpty {
+            guard DownloadPathSecurity.isValidRelativePath(path) else {
+                throw DownloadFailure.invalidResponse("Repository directory walk rejected unsafe path '\(path)'")
+            }
+            guard visitedDirectories.insert(path).inserted else {
+                return []
+            }
+        }
+
         let urlPath = path.isEmpty
             ? "https://\(host)/api/models/\(repo)/tree/main"
             : "https://\(host)/api/models/\(repo)/tree/main/\(encodedPath(path))"
@@ -214,10 +241,19 @@ enum LiveDownloadPlanner {
         let items = try await fetchTreeItems(url: url)
         var files: [RepositoryFile] = []
         for item in items {
+            guard DownloadPathSecurity.isValidRelativePath(item.path) else {
+                throw DownloadFailure.invalidResponse("Repository tree item contained unsafe path '\(item.path)'")
+            }
             if item.type == "file" {
                 files.append(RepositoryFile(path: item.path, size: item.size))
             } else if item.type == "directory" {
-                let subFiles = try await fetchTreeByWalkingDirectories(host: host, repo: repo, path: item.path)
+                let subFiles = try await fetchTreeByWalkingDirectories(
+                    host: host,
+                    repo: repo,
+                    path: item.path,
+                    depth: depth + 1,
+                    visitedDirectories: &visitedDirectories
+                )
                 files.append(contentsOf: subFiles)
             }
         }

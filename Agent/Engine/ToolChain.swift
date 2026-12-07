@@ -892,6 +892,26 @@ extension AgentEngine {
                 ? await streamLLM(prompt: selectedFollowUpPrompt, images: images, turnContext: turnContext)
                 : await streamLLM(prompt: selectedFollowUpPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext)
             guard let nextText = nextTextResult else {
+                let activeTxn = coordinator.currentTransaction
+                if activeTxn?.state == .cancelling || activeTxn?.terminationReason == .userCancelled {
+                    if messages.indices.contains(followUpIndex) {
+                        settleCancelledMessage(at: followUpIndex)
+                    }
+                    return
+                }
+                if activeTxn?.terminationReason == .memoryPressure {
+                    if messages.indices.contains(followUpIndex) {
+                        _ = settleMemoryAbortedMessage(
+                            at: followUpIndex,
+                            streamedBuffer: "",
+                            fallbackErrorDescription: LiteRTMemoryGuardError.headroomExhausted(
+                                availableMB: MemoryStats.headroomMB,
+                                floorMB: 0
+                            ).localizedDescription
+                        )
+                    }
+                    return
+                }
                 let existingPartial = messages.indices.contains(followUpIndex)
                     ? messages[followUpIndex].content
                         .replacingOccurrences(of: "▍", with: "")

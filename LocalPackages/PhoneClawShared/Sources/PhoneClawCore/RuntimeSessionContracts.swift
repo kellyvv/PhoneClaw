@@ -264,6 +264,8 @@ public final class GenerationRecoveryCoordinator {
     private let backend: any GenerationBackendControlling
     private let terminationTimeout: TimeInterval
     private var lastKnownBackend: String = "cpu"
+    private var lifecycleGeneration: UInt64 = 0
+    private var inFlightUnloadWaiters: [CheckedContinuation<GenerationUnloadResult, Never>] = []
 
     public init(
         backend: any GenerationBackendControlling,
@@ -271,6 +273,16 @@ public final class GenerationRecoveryCoordinator {
     ) {
         self.backend = backend
         self.terminationTimeout = terminationTimeout
+    }
+
+    @discardableResult
+    public func bumpLifecycleGeneration() -> UInt64 {
+        lifecycleGeneration &+= 1
+        return lifecycleGeneration
+    }
+
+    public var currentLifecycleGeneration: UInt64 {
+        lifecycleGeneration
     }
 
     public func setReady(modelID: String, backend backendName: String = "cpu") {
@@ -490,20 +502,34 @@ public final class GenerationRecoveryCoordinator {
             currentTransaction = nil
             return .noActiveRuntime
         case .unloading:
-            return .deferred(.deferred)
+            return await waitForInFlightUnload()
         case .generating:
             let cancelResult = await cancelCurrentGeneration()
             guard cancelResult.canStartNewRuntime else {
                 return .deferred(cancelResult)
             }
-            if sessionState == .idle {
+            switch sessionState {
+            case .idle:
                 currentTransaction = nil
                 return .noActiveRuntime
+            case .unloading:
+                return await waitForInFlightUnload()
+            default:
+                break
             }
         case .loading, .switching:
             backend.cancel()
         default:
             break
+        }
+
+        let unloadGen = bumpLifecycleGeneration()
+        defer {
+            let waiters = inFlightUnloadWaiters
+            inFlightUnloadWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume(returning: .unloaded)
+            }
         }
 
         let unloadingModelID: String? = {
@@ -524,11 +550,25 @@ public final class GenerationRecoveryCoordinator {
             setSessionState(.unloading(modelID: modelID))
         }
         await backend.unloadAsync()
+        guard lifecycleGeneration == unloadGen else {
+            return .unloaded
+        }
         currentTransaction = nil
-        if sessionState != .idle {
+        if case .unloading = sessionState {
+            setSessionState(.idle)
+        } else if sessionState != .idle {
             setSessionState(.idle)
         }
         return .unloaded
+    }
+
+    private func waitForInFlightUnload() async -> GenerationUnloadResult {
+        guard case .unloading = sessionState else {
+            return sessionState == .idle ? .unloaded : .noActiveRuntime
+        }
+        return await withCheckedContinuation { continuation in
+            inFlightUnloadWaiters.append(continuation)
+        }
     }
 
     private func setSessionState(_ newState: RuntimeSessionState) {
@@ -588,5 +628,47 @@ public enum ChatSessionContentSanitizer {
     public static func strippingStreamingCursor(from content: String) -> String {
         guard content.hasSuffix(streamingCursor) else { return content }
         return String(content.dropLast())
+    }
+}
+
+// MARK: - 跨平台端侧内存水位熔断错误与流式错误仲裁器
+
+public enum LiteRTMemoryGuardError: LocalizedError, Equatable, Sendable {
+    case headroomExhausted(availableMB: Int, floorMB: Int)
+
+    public var errorDescription: String? {
+        formattedDescription(for: Self.preferredSystemPromptLanguage())
+    }
+
+    public func formattedDescription(for language: PromptLanguage) -> String {
+        switch self {
+        case .headroomExhausted(let availableMB, let floorMB):
+            return language.pick(
+                "设备可用内存余量不足（剩余 \(availableMB) MB，安全底线 \(floorMB) MB），已安全中止生成。",
+                "Insufficient memory headroom (\(availableMB) MB available, floor \(floorMB) MB); generation aborted safely.",
+                "利用可能なメモリ余裕が不足しています（残り \(availableMB) MB、安全下限 \(floorMB) MB）。生成を安全に中断しました。"
+            )
+        }
+    }
+
+    /// 仲裁流式推理最终抛出的错误：
+    /// 一旦触发了内存熔断并由后端主动向 C/C++ 层发送取消信号，底层引擎随后抛出的
+    /// `LiteRTLMError.inferenceFailure("CANCELLED: ...")` 或 `CancellationError` 均为熔断派生产物，
+    /// 必须无条件保留权威根因 `memoryAbortError`，严禁被底层取消异常吞掉。
+    public static func resolveStreamTerminalError(
+        streamError: Error?,
+        memoryAbortError: LiteRTMemoryGuardError?
+    ) -> Error? {
+        if let memoryAbortError {
+            return memoryAbortError
+        }
+        return streamError
+    }
+
+    private static func preferredSystemPromptLanguage() -> PromptLanguage {
+        let first = Locale.preferredLanguages.first?.lowercased() ?? "en"
+        if first.hasPrefix("zh") { return .zhHans }
+        if first.hasPrefix("ja") { return .ja }
+        return .en
     }
 }

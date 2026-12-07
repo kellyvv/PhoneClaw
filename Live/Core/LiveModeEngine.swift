@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreImage
+import PhoneClawCore
 
 enum LiveIncompleteTurnType: Equatable {
     case short
@@ -1071,6 +1072,11 @@ class LiveModeEngine {
             }
         } catch is CancellationError {
             print("[Live] ⏱ LLM timeout (15s)")
+        } catch let memoryError as LiteRTMemoryGuardError {
+            print("[Live] ⚠️ LLM aborted by memory guard: \(memoryError.localizedDescription)")
+            if rawBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                statusMessage = memoryError.localizedDescription
+            }
         } catch {
             print("[Live] ❌ LLM error: \(error)")
         }

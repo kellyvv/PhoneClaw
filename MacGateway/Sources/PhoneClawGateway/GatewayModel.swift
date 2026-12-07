@@ -29,7 +29,7 @@ final class GatewayModel {
     private(set) var providerTestResults: [UUID: String] = [:]
 
     /// 可配置提供方列表（持久化）。
-    var providerConfigs: [ProviderConfig] = GatewayModel.loadConfigs()
+    var providerConfigs: [ProviderConfig]
 
     @ObservationIgnored private var gateway: MacGateway?
 
@@ -39,7 +39,7 @@ final class GatewayModel {
             .map { makeProvider(from: $0) }
     }
 
-    private func makeProvider(from config: ProviderConfig) -> any GatewayProvider {
+    func makeProvider(from config: ProviderConfig) -> any GatewayProvider {
         let name = config.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseURL = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         switch config.kind {
@@ -68,6 +68,13 @@ final class GatewayModel {
         if apiKey.isEmpty,
            let recovered = Self.recoverTransientAPIKeyIfAvailable(forAccount: config.uuid.uuidString) {
             apiKey = recovered
+            // 同步回写至内存权威配置数组后再翻转追踪器状态，杜绝后续 saveConfigs 看到空 apiKey 误删真实密钥。
+            if let index = providerConfigs.firstIndex(where: { $0.uuid == config.uuid }) {
+                if providerConfigs[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    providerConfigs[index].apiKey = recovered
+                }
+                Self.confirmTransientAPIKeyHydrated(forAccount: config.uuid.uuidString)
+            }
         }
         return OpenAICompatibleProvider(
             id: name,
@@ -80,7 +87,12 @@ final class GatewayModel {
         )
     }
 
-    init() { start() }
+    init(defaults: UserDefaults = .standard, autoStart: Bool = true) {
+        self.providerConfigs = GatewayModel.loadConfigs(defaults: defaults)
+        if autoStart {
+            start()
+        }
+    }
 
     // MARK: - 启停控制
 
@@ -437,7 +449,18 @@ final class GatewayModel {
         secretTracker.lock.unlock()
     }
 
-    private static func recoverTransientAPIKeyIfAvailable(forAccount account: String) -> String? {
+    static func resetSecretTrackerForTesting() {
+        secretTracker.lock.lock()
+        secretTracker.transientlyUnavailableAccounts.removeAll()
+        secretTracker.knownNonEmptyAccounts.removeAll()
+        secretTracker.explicitlyClearedAccounts.removeAll()
+        secretTracker.unmigratedPlaintextByAccount.removeAll()
+        secretTracker.lock.unlock()
+    }
+
+    /// 探测锁屏恢复后钥匙串中的 API Key；注意此处仅读取返回，不提前翻转追踪器状态，
+    /// 必须由持有权威内存配置数组的调用方在完成回写后调用 `confirmTransientAPIKeyHydrated` 确认。
+    static func recoverTransientAPIKeyIfAvailable(forAccount account: String) -> String? {
         secretTracker.lock.lock()
         let isTransient = secretTracker.transientlyUnavailableAccounts.contains(account)
         secretTracker.lock.unlock()
@@ -449,14 +472,29 @@ final class GatewayModel {
         ) {
             let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
-                secretTracker.lock.lock()
-                secretTracker.transientlyUnavailableAccounts.remove(account)
-                secretTracker.knownNonEmptyAccounts.insert(account)
-                secretTracker.lock.unlock()
                 return clean
             }
         }
         return nil
+    }
+
+    static func confirmTransientAPIKeyHydrated(forAccount account: String) {
+        secretTracker.lock.lock()
+        secretTracker.transientlyUnavailableAccounts.remove(account)
+        secretTracker.knownNonEmptyAccounts.insert(account)
+        secretTracker.explicitlyClearedAccounts.remove(account)
+        secretTracker.lock.unlock()
+    }
+
+    private static func encodeConfigsForPersistence(
+        _ configs: [ProviderConfig],
+        preservingPlaintextIDs: Set<UUID>
+    ) -> Data? {
+        let encoder = JSONEncoder()
+        if !preservingPlaintextIDs.isEmpty {
+            encoder.userInfo[ProviderConfig.preservedPlaintextAccountsUserInfoKey] = preservingPlaintextIDs
+        }
+        return try? encoder.encode(configs)
     }
 
     static func loadConfigs(defaults: UserDefaults = .standard) -> [ProviderConfig] {
@@ -465,6 +503,7 @@ final class GatewayModel {
            !list.isEmpty {
             var shouldScrubPersistedPlaintext = false
             var scrubbedCopy = list
+            var preservedPlaintextIDs = Set<UUID>()
 
             for index in list.indices {
                 let account = list[index].uuid.uuidString
@@ -507,6 +546,8 @@ final class GatewayModel {
                         } else {
                             // 迁移保存失败时保留旧明文字段，严禁清空。
                             list[index].apiKey = storedPlaintext
+                            scrubbedCopy[index].apiKey = storedPlaintext
+                            preservedPlaintextIDs.insert(list[index].uuid)
                             secretTracker.lock.lock()
                             secretTracker.knownNonEmptyAccounts.insert(account)
                             secretTracker.unmigratedPlaintextByAccount[account] = storedPlaintext
@@ -542,6 +583,8 @@ final class GatewayModel {
                         } else {
                             // 写入钥匙串失败时严禁清空 UserDefaults 中的旧明文字段。
                             list[index].apiKey = storedPlaintext
+                            scrubbedCopy[index].apiKey = storedPlaintext
+                            preservedPlaintextIDs.insert(list[index].uuid)
                             secretTracker.lock.lock()
                             secretTracker.knownNonEmptyAccounts.insert(account)
                             secretTracker.unmigratedPlaintextByAccount[account] = storedPlaintext
@@ -557,7 +600,7 @@ final class GatewayModel {
             }
 
             if shouldScrubPersistedPlaintext,
-               let scrubbedData = try? JSONEncoder().encode(scrubbedCopy) {
+               let scrubbedData = encodeConfigsForPersistence(scrubbedCopy, preservingPlaintextIDs: preservedPlaintextIDs) {
                 defaults.set(scrubbedData, forKey: configsKey)
             }
             return normalizedRuntimeConfigs(from: list)
@@ -582,6 +625,7 @@ final class GatewayModel {
         }()
 
         var persisted = normalizedRuntimeConfigs(from: list)
+        var preservedPlaintextIDs = Set<UUID>()
         for index in persisted.indices {
             let key = persisted[index].apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             let account = persisted[index].uuid.uuidString
@@ -590,9 +634,13 @@ final class GatewayModel {
                 let wasTransient = secretTracker.transientlyUnavailableAccounts.contains(account)
                 let wasKnownNonEmpty = secretTracker.knownNonEmptyAccounts.contains(account)
                 let wasExplicitlyCleared = secretTracker.explicitlyClearedAccounts.contains(account)
+                let unmigratedPlaintext = secretTracker.unmigratedPlaintextByAccount[account] ?? existingStoredPlaintext[account]
                 secretTracker.lock.unlock()
 
-                if !wasTransient && (wasKnownNonEmpty || wasExplicitlyCleared) {
+                if wasTransient && !wasExplicitlyCleared {
+                    // 锁屏瞬态未水合配置回写时严禁删除钥匙串真实密钥。
+                    persisted[index].apiKey = ""
+                } else if !wasTransient && (wasKnownNonEmpty || wasExplicitlyCleared) {
                     // 仅当确认用户曾持有密钥并主动清空（或显式重置），且当前非钥匙串瞬态错误时，才执行删除。
                     let currentStatus = KeychainCredentialStore.loadResult(
                         service: KeychainServiceNames.gatewayProviders,
@@ -600,6 +648,12 @@ final class GatewayModel {
                     )
                     if case .transientError = currentStatus {
                         // 当前钥匙串瞬态不可达，跳过删除以保护既有密钥。
+                        if let unmigratedPlaintext, !wasExplicitlyCleared {
+                            persisted[index].apiKey = unmigratedPlaintext
+                            preservedPlaintextIDs.insert(persisted[index].uuid)
+                        } else {
+                            persisted[index].apiKey = ""
+                        }
                     } else if KeychainCredentialStore.delete(
                         service: KeychainServiceNames.gatewayProviders,
                         account: account
@@ -609,9 +663,16 @@ final class GatewayModel {
                         secretTracker.explicitlyClearedAccounts.remove(account)
                         secretTracker.unmigratedPlaintextByAccount.removeValue(forKey: account)
                         secretTracker.lock.unlock()
+                        persisted[index].apiKey = ""
+                    } else if let unmigratedPlaintext, !wasExplicitlyCleared {
+                        persisted[index].apiKey = unmigratedPlaintext
+                        preservedPlaintextIDs.insert(persisted[index].uuid)
+                    } else {
+                        persisted[index].apiKey = ""
                     }
+                } else {
+                    persisted[index].apiKey = ""
                 }
-                persisted[index].apiKey = ""
             } else {
                 let saved = KeychainCredentialStore.save(
                     key,
@@ -627,16 +688,26 @@ final class GatewayModel {
                     secretTracker.lock.unlock()
                     persisted[index].apiKey = ""
                 } else {
-                    // 钥匙串写入失败时，若原持久化数据存在尚未完成迁移的旧明文，必须原样保留防止丢失。
+                    // 钥匙串写入失败时，必须通过受控保底编码保留当前非空密钥（或历史未迁移明文），防止密钥静默蒸发。
+                    let fallbackPlaintext = !key.isEmpty
+                        ? key
+                        : (secretTracker.unmigratedPlaintextByAccount[account] ?? existingStoredPlaintext[account])
                     secretTracker.lock.lock()
-                    let fallbackPlaintext = secretTracker.unmigratedPlaintextByAccount[account]
-                        ?? existingStoredPlaintext[account]
+                    if let fallbackPlaintext, !fallbackPlaintext.isEmpty {
+                        secretTracker.unmigratedPlaintextByAccount[account] = fallbackPlaintext
+                        secretTracker.knownNonEmptyAccounts.insert(account)
+                    }
                     secretTracker.lock.unlock()
-                    persisted[index].apiKey = fallbackPlaintext ?? ""
+                    if let fallbackPlaintext, !fallbackPlaintext.isEmpty {
+                        persisted[index].apiKey = fallbackPlaintext
+                        preservedPlaintextIDs.insert(persisted[index].uuid)
+                    } else {
+                        persisted[index].apiKey = ""
+                    }
                 }
             }
         }
-        if let data = try? JSONEncoder().encode(persisted) {
+        if let data = encodeConfigsForPersistence(persisted, preservingPlaintextIDs: preservedPlaintextIDs) {
             defaults.set(data, forKey: configsKey)
         }
     }

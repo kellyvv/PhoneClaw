@@ -1,37 +1,29 @@
 import CoreImage
 import Foundation
+import PhoneClawCore
 #if canImport(UIKit)
 import UIKit
 #endif
 
-struct ChatImageAttachment: Identifiable, Codable {
-    let id: UUID
-    let data: Data
+typealias ChatImageAttachment = PhoneClawCore.ChatImageAttachment
+typealias ChatAudioAttachment = PhoneClawCore.ChatAudioAttachment
+
+extension ChatImageAttachment {
     private static let storageMaxDimension: CGFloat = 1_024
     private static let compressionQuality: CGFloat = 0.78
 
-    init(id: UUID = UUID(), data: Data) {
-        self.id = id
-        self.data = data
-    }
-
     // 签名用 PlatformImage (iOS = UIImage, macOS CLI = CIImage).
-    // 保证 AgentEngine.processInput 里 images.compactMap(ChatImageAttachment.init(image:))
-    // 在两个平台都能编译; macOS 下实际走 CLI 占位分支 (不测图像场景).
     init?(image: PlatformImage) {
         #if canImport(UIKit)
         let prepared = Self.preparedImage(image, maxDimension: Self.storageMaxDimension)
         if let jpeg = prepared.jpegData(compressionQuality: Self.compressionQuality) {
-            self.id = UUID()
-            self.data = jpeg
+            self.init(id: UUID(), data: jpeg)
         } else if let png = prepared.pngData() {
-            self.id = UUID()
-            self.data = png
+            self.init(id: UUID(), data: png)
         } else {
             return nil
         }
         #else
-        // macOS CLI: harness 不测图像输入, 不应走到这里
         return nil
         #endif
     }
@@ -81,52 +73,36 @@ struct ChatImageAttachment: Identifiable, Codable {
         }
         return CIImage(image: uiImage)
         #else
-        // macOS CLI: CIImage(data:) 已失败, 没有 UIKit fallback
         return nil
         #endif
     }
 }
 
-struct ChatAudioAttachment: Identifiable, Codable {
-    let id: UUID
-    let wavData: Data
-    let duration: TimeInterval
-    let sampleRate: Double
-    let waveform: [Float]
-
-    init(
-        id: UUID = UUID(),
-        wavData: Data,
-        duration: TimeInterval,
-        sampleRate: Double,
-        waveform: [Float]
-    ) {
-        self.id = id
-        self.wavData = wavData
-        self.duration = duration
-        self.sampleRate = sampleRate
-        self.waveform = waveform
-    }
-
+extension ChatAudioAttachment {
     init?(snapshot: AudioCaptureSnapshot) {
         guard snapshot.sampleRate > 0,
               (!snapshot.pcm.isEmpty || snapshot.rawFileData != nil) else { return nil }
-        self.id = UUID()
+        let wavBytes: Data
+        let waveformValues: [Float]
         if let rawData = snapshot.rawFileData {
-            // rawFileData 模式：录音文件的原始 WAV 字节
-            self.wavData = rawData
-            self.waveform = Array(repeating: Float(0.5), count: 36)  // 占位波形
+            wavBytes = rawData
+            waveformValues = Array(repeating: Float(0.5), count: 36)
         } else {
-            self.wavData = WAVEncoder.encodePCM16(
+            wavBytes = WAVEncoder.encodePCM16(
                 samples: snapshot.pcm,
                 sampleRate: max(Int(snapshot.sampleRate.rounded()), 1),
                 channelCount: 1,
                 roundSamples: true
             )
-            self.waveform = Self.makeWaveform(from: snapshot.pcm)
+            waveformValues = Self.makeWaveform(from: snapshot.pcm)
         }
-        self.duration = snapshot.duration
-        self.sampleRate = snapshot.sampleRate
+        self.init(
+            id: UUID(),
+            wavData: wavBytes,
+            duration: snapshot.duration,
+            sampleRate: snapshot.sampleRate,
+            waveform: waveformValues
+        )
     }
 
     var formattedDuration: String {
