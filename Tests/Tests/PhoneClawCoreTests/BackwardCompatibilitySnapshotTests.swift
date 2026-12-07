@@ -1035,4 +1035,98 @@ final class BackwardCompatibilitySnapshotTests: XCTestCase {
             "解锁瞬间多路并发回写锁屏期空 secret 快照时，严禁因内部 all() 抹除瞬态标记而误删钥匙串真实凭证"
         )
     }
+
+    func testBindingStoreEmptySecretSaveAfterUnlockAllPreservesKeychainAndUnmigratedPlaintext() throws {
+        let suiteName = "ai.phoneclaw.tests.binding-cross-all.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = InMemoryCredentialStore()
+        let store = BindingStore(defaults: defaults, credentialStore: keychain)
+        let macID = "mac-studio-cross-all"
+        let realToken = "tok-real-across-unlock-window"
+
+        // 1. 写入正式绑定
+        store.save(MacBinding(
+            macID: macID,
+            name: "Mac Studio",
+            secret: realToken,
+            boundAt: Date(timeIntervalSince1970: 1_780_000_000),
+            endpoint: "http://192.168.1.10:18080"
+        ))
+
+        // 2. 模拟锁屏期读出空 secret 快照，并挂起等待局域网解析
+        keychain.simulatedLoadError = errSecInteractionNotAllowed
+        let staleLockedSnapshot = try XCTUnwrap(store.all().first(where: { $0.macID == macID }))
+        XCTAssertEqual(staleLockedSnapshot.secret, "")
+
+        // 3. 屏幕解锁后，另一路径先执行了多次 all()/binding(macID:) 读取（复现旧实现清除瞬态标记的击穿窗口）
+        keychain.simulatedLoadError = nil
+        XCTAssertEqual(store.all().first(where: { $0.macID == macID })?.secret, realToken)
+        XCTAssertEqual(store.binding(macID: macID)?.secret, realToken)
+
+        // 4. 挂起的旧空 secret 快照恢复并回写新端点与设备名，严禁借空 secret 误删钥匙串真令牌
+        var healed = staleLockedSnapshot
+        healed.name = "Mac Studio 客厅"
+        healed.endpoint = "http://192.168.1.99:18080"
+        store.save(healed)
+
+        XCTAssertEqual(
+            keychain.load(service: KeychainServiceNames.remoteBindings, account: macID),
+            realToken,
+            "跨 all() 解锁窗口后的空 secret 回写只能更新非秘密元数据，严禁删除钥匙串既有正式凭证"
+        )
+        let afterSave = try XCTUnwrap(store.binding(macID: macID))
+        XCTAssertEqual(afterSave.secret, realToken)
+        XCTAssertEqual(afterSave.name, "Mac Studio 客厅")
+        XCTAssertEqual(afterSave.endpoint, "http://192.168.1.99:18080")
+
+        // 5. 若某设备因钥匙串写入失败仍暂存未迁移明文，空 secret 元数据回写同样不得擦除该保底明文
+        let fallbackMacID = "mac-unmigrated-fallback"
+        keychain.simulatedSaveSuccess = false
+        store.save(MacBinding(
+            macID: fallbackMacID,
+            name: "Mac Mini",
+            secret: "tok-fallback-plaintext",
+            boundAt: Date(timeIntervalSince1970: 1_780_000_100),
+            endpoint: "http://192.168.1.20:18080"
+        ))
+        store.save(MacBinding(
+            macID: fallbackMacID,
+            name: "Mac Mini 新地址",
+            secret: "",
+            boundAt: Date(timeIntervalSince1970: 1_780_000_100),
+            endpoint: "http://192.168.1.21:18080"
+        ))
+        let unmigratedAfterEmptySave = try XCTUnwrap(store.binding(macID: fallbackMacID))
+        XCTAssertEqual(unmigratedAfterEmptySave.secret, "tok-fallback-plaintext")
+        XCTAssertEqual(unmigratedAfterEmptySave.endpoint, "http://192.168.1.21:18080")
+
+        // 5b. 待握手状态 (pending-handshake) 下空 secret 元数据回写亦不得抹除待握手占位标记
+        let pendingMacID = "mac-pending-handshake"
+        store.save(MacBinding(
+            macID: pendingMacID,
+            name: "MacBook Pro",
+            secret: BindingStore.pendingHandshakeSentinel,
+            boundAt: Date(timeIntervalSince1970: 1_780_000_200),
+            endpoint: nil
+        ))
+        store.save(MacBinding(
+            macID: pendingMacID,
+            name: "MacBook Pro 书房",
+            secret: "",
+            boundAt: Date(timeIntervalSince1970: 1_780_000_200),
+            endpoint: "http://192.168.1.30:18080"
+        ))
+        let pendingAfterEmptySave = try XCTUnwrap(store.binding(macID: pendingMacID))
+        XCTAssertEqual(pendingAfterEmptySave.secret, BindingStore.pendingHandshakeSentinel)
+        XCTAssertEqual(pendingAfterEmptySave.endpoint, "http://192.168.1.30:18080")
+
+        // 6. 显式 remove(macID:) 仍须彻底清除绑定与钥匙串凭证
+        keychain.simulatedSaveSuccess = true
+        store.remove(macID: macID)
+        XCTAssertNil(store.binding(macID: macID))
+        XCTAssertNil(keychain.load(service: KeychainServiceNames.remoteBindings, account: macID))
+    }
 }

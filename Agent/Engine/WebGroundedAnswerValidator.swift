@@ -68,7 +68,12 @@ extension AgentEngine {
         // over the already-visible answer. The caller writes the returned text to
         // the message exactly once, so the user sees the answer settle, not a
         // jarring refresh + re-output.
-        guard let repairedText = await streamLLM(prompt: repairPrompt, images: images, turnContext: turnContext) else {
+        guard let repairedText = await streamLLM(
+            prompt: repairPrompt,
+            images: images,
+            turnContext: turnContext,
+            capturesUserVisibleDraft: true
+        ) else {
             return normalized
         }
 

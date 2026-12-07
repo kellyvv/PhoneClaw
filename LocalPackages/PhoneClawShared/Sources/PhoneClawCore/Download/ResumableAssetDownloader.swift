@@ -174,10 +174,13 @@ public actor ResumableAssetDownloader {
                 currentManifest = result.manifest
 
                 if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: partialURL) {
-                    try? fileManager.removeItem(at: partialURL)
-                    if let resumeDataURL = try? await manifestStore.resumeDataURL(for: asset.id, relativePath: file.relativePath) {
-                        try? fileManager.removeItem(at: resumeDataURL)
-                    }
+                    currentManifest = await resetCorruptedPartialArtifacts(
+                        asset: asset,
+                        file: file,
+                        partialURL: partialURL,
+                        manifest: currentManifest,
+                        selectedSourceLabel: source.label
+                    )
                     throw DownloadFailure.invalidResponse(
                         "DownloadAsset[\(asset.id)] rejected native executable content in '\(file.relativePath)': \(magicViolation)"
                     )
@@ -665,7 +668,13 @@ public actor ResumableAssetDownloader {
         }
 
         if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: partialURL) {
-            try? fileManager.removeItem(at: partialURL)
+            _ = await resetCorruptedPartialArtifacts(
+                asset: asset,
+                file: file,
+                partialURL: partialURL,
+                manifest: manifest,
+                selectedSourceLabel: entry?.selectedSourceLabel
+            )
             throw DownloadFailure.invalidResponse(
                 "DownloadAsset[\(asset.id)] rejected rehydrated native executable content in '\(file.relativePath)': \(magicViolation)"
             )
@@ -688,6 +697,35 @@ public actor ResumableAssetDownloader {
         try await manifestStore.writeManifest(updated, for: asset.id)
         BackgroundDownloadSession.logDebug("[Download] finalized rehydrated partial asset=\(asset.id) file=\(file.relativePath)")
         return (updated, partialBytes)
+    }
+
+    private func resetCorruptedPartialArtifacts(
+        asset: DownloadAsset,
+        file: DownloadFile,
+        partialURL: URL,
+        manifest: DownloadManifest,
+        selectedSourceLabel: String?
+    ) async -> DownloadManifest {
+        try? fileManager.removeItem(at: partialURL)
+        if let resumeDataURL = try? await manifestStore.resumeDataURL(for: asset.id, relativePath: file.relativePath) {
+            try? fileManager.removeItem(at: resumeDataURL)
+        }
+        let latestManifest = (try? await manifestStore.readManifest(for: asset.id)) ?? manifest
+        let existingEntry = latestManifest.files.first(where: { $0.relativePath == file.relativePath })
+        let resetManifest = updatedManifest(
+            latestManifest,
+            asset: asset,
+            replacing: DownloadManifestFile(
+                relativePath: file.relativePath,
+                state: .pending,
+                downloadedBytes: 0,
+                expectedBytes: existingEntry?.expectedBytes ?? file.expectedSize,
+                selectedSourceLabel: selectedSourceLabel ?? existingEntry?.selectedSourceLabel,
+                metadata: nil
+            )
+        )
+        try? await manifestStore.writeManifest(resetManifest, for: asset.id)
+        return resetManifest
     }
 
     private func fetchHeadMetadata(for source: DownloadFile.Source) async throws -> DownloadFileMetadata {
@@ -875,7 +913,7 @@ public actor ResumableAssetDownloader {
         try DownloadPreflight.validateDiskSpace(requiredBytes: required, at: asset.destinationDirectory)
     }
 
-    private func remainingExpectedBytes(for asset: DownloadAsset, manifest: DownloadManifest?) async throws -> Int64 {
+    func remainingExpectedBytes(for asset: DownloadAsset, manifest: DownloadManifest?) async throws -> Int64 {
         let manifestEntries = Dictionary(
             (manifest?.files ?? []).map { ($0.relativePath, $0) },
             uniquingKeysWith: { _, latest in latest }
@@ -900,15 +938,17 @@ public actor ResumableAssetDownloader {
                 // 超出期望大小的异常脏分片会在续传计划中重置重下，不计入可复用空间。
                 alreadyOnDisk = 0
                 usesRangeAppendMerge = false
+            } else if partialBytes > 0 {
+                // 当磁盘已有非空 .part 分片时（无论是否残留旧 resumeData），transfer 均忽略 resumeData
+                // 直接从 partialBytes 走 Range 续传并经临时文件追加合并，必须严格按 partialBytes 核算剩余量与合并峰值空间。
+                alreadyOnDisk = partialBytes
+                usesRangeAppendMerge = true
             } else {
                 let resumeDataURL = try await manifestStore.resumeDataURL(for: asset.id, relativePath: file.relativePath)
                 let hasResumeData = fileSize(resumeDataURL) > 0
                 let recordedResumeBytes = hasResumeData ? max(0, manifestEntries[file.relativePath]?.downloadedBytes ?? 0) : 0
-                alreadyOnDisk = min(expected, max(max(0, partialBytes), recordedResumeBytes))
-                // 当已有非空 .part 分片时（无论磁盘是否残留旧 resumeData，offset > 0 路径均走 Range 续传），
-                // transfer 先将剩余字节写入临时文件，再由 appendDownloadedFile 追加进 .part 后才删除临时文件，
-                // 因此该文件合并瞬间需额外占用一份 remaining 临时空间。
-                usesRangeAppendMerge = partialBytes > 0
+                alreadyOnDisk = min(expected, recordedResumeBytes)
+                usesRangeAppendMerge = false
             }
             let remaining = max(0, expected - alreadyOnDisk)
             required += remaining

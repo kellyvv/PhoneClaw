@@ -198,6 +198,8 @@ final class MiniCPMVBackend: InferenceService {
     /// 也用于 generate(prompt:) 的防御检查 — 如果调用方忘了 exitLive,
     /// 我们 best-effort 提示并强制 reset。
     @ObservationIgnored private var isLiveMode: Bool = false
+    /// 记录当前 Live 会话的系统提示，供内存熔断清空 KV 后在串行门控内无损重注。
+    @ObservationIgnored private var liveSystemPrompt: String?
 
     // MARK: - Live Transaction Gate
     //
@@ -264,7 +266,7 @@ final class MiniCPMVBackend: InferenceService {
     // MARK: - Lifecycle
 
     func load(modelID: String) async throws {
-        if loadedModelID == modelID, isLoaded { return }
+        if !isLoading, loadedModelID == modelID, isLoaded { return }
         guard !isLoading, tryBeginLoadLifecycle(usesMetalGPU: isLoaded && loadedUsesGPU) else {
             throw CoordinatorError.invalidStateTransition("MiniCPMV model load is already in progress")
         }
@@ -300,10 +302,20 @@ final class MiniCPMVBackend: InferenceService {
             self.statusMessage = tr("加载 MiniCPM-V...", "Loading MiniCPM-V...", "MiniCPM-V を読み込み中...")
         }
 
-        // 如果之前有其它模型, 先清掉
+        // 如果之前有其它模型, 先清掉并同步归零已就绪状态，避免新模型初始化失败后残留旧模型幽灵就绪态导致重入判重放行死包装器
         if let old = wrapper {
             await old.cleanup()
             updateInFlightLoadUsesMetalGPU(false)
+            await MainActor.run {
+                if self.wrapper === old {
+                    self.wrapper = nil
+                }
+                self.isLiveMode = false
+                self.liveSystemPrompt = nil
+                self.isLoaded = false
+                self.loadedModelID = nil
+                self.loadedUsesGPU = false
+            }
         }
         // 切模型后 KV cache 状态完全失效, 重置 tracker
         prefilledSegments = []
@@ -372,7 +384,12 @@ final class MiniCPMVBackend: InferenceService {
             }
         } catch {
             await MainActor.run {
+                if self.wrapper === w {
+                    self.wrapper = nil
+                }
                 self.isLoading = false
+                self.isLoaded = false
+                self.loadedModelID = nil
                 self.loadedUsesGPU = false
                 if !(error is CancellationError) && (error as? CoordinatorError) != .backgroundGPUExecutionDisallowed {
                     self.statusMessage = tr("加载失败: \(error.localizedDescription)",
@@ -400,6 +417,7 @@ final class MiniCPMVBackend: InferenceService {
         // 协议是 sync, 实际清理需要跑 @MainActor 上的 wrapper.cleanup。
         // 同步状态先翻掉, 后台异步执行 wrapper 清理 — 需要完整等待释放时请调 unloadAsync()。
         isLiveMode = false
+        liveSystemPrompt = nil
         isGenerating = false
         isLoaded = false
         loadedUsesGPU = false
@@ -420,6 +438,7 @@ final class MiniCPMVBackend: InferenceService {
     /// 根除切换模型时新旧后端双倍权重驻留引发的 Jetsam 强杀竞态。
     func unloadAsync() async {
         isLiveMode = false
+        liveSystemPrompt = nil
         await waitIfLoadingDuringUnload()
         let previousTail = takeAndReplaceLiveTxTail(with: nil)
 
@@ -501,6 +520,7 @@ final class MiniCPMVBackend: InferenceService {
 
         await w.setImageMaxSliceNumsInBackground(4)
 
+        liveSystemPrompt = systemPrompt
         isLiveMode = true
         PCLog.debug("[MiniCPMV] enterLiveMode: KV reset + slice=4, system prompt \(systemPrompt?.isEmpty == false ? "injected" : "skipped")")
     }
@@ -510,6 +530,7 @@ final class MiniCPMVBackend: InferenceService {
         // !isLiveMode 会走 warn 路径; 真正防止它们碰 ctx 的是下面把自己装上
         // liveTxTail 后, 新事务必须等我们 drain + cleanKVCache 完成。
         isLiveMode = false
+        liveSystemPrompt = nil
 
         // 把 exitLiveMode 当作一个 live tx node 串到 gate 链上:
         //   1. 在锁内 capture-and-replace tail
@@ -653,6 +674,7 @@ final class MiniCPMVBackend: InferenceService {
                 if self.isLiveMode {
                     PCLog.debug("[MiniCPMV] ⚠️ generate(prompt:) called while isLiveMode=true — auto-exitLiveMode + KV reset")
                     self.isLiveMode = false
+                    self.liveSystemPrompt = nil
                     await w.setImageMaxSliceNumsInBackground(9)
                     _ = await w.cleanKVCacheInBackground()
                     self.prefilledSegments = []
@@ -1321,7 +1343,18 @@ final class MiniCPMVBackend: InferenceService {
                                 }
                                 if let activeWrapper = self.wrapper {
                                     await activeWrapper.stopGenerationAndWait()
-                                    await activeWrapper.cleanKVCacheInBackground()
+                                    _ = await activeWrapper.cleanKVCacheInBackground()
+                                    // 仍在活跃 Live 会话且底层包装器未被替换时，重注系统提示保持后续轮次人设与规则完整。
+                                    if self.isLiveMode,
+                                       self.wrapper === activeWrapper,
+                                       let preservedPrompt = self.liveSystemPrompt,
+                                       !preservedPrompt.isEmpty {
+                                        do {
+                                            try await activeWrapper.addTextInBackground(preservedPrompt, role: "system")
+                                        } catch {
+                                            PCLog.debug("[MiniCPMV] Failed to reinject live system prompt after memory pressure abort: \(error.localizedDescription)")
+                                        }
+                                    }
                                 }
                                 self.isGenerating = false
                                 self.stats.ttftMs = finalTtftMs

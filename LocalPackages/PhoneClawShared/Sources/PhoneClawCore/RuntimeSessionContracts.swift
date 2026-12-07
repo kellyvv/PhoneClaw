@@ -285,6 +285,11 @@ public final class GenerationRecoveryCoordinator {
         lifecycleGeneration
     }
 
+    /// 返回最近一次进入就绪态时记录的权威主后端（供 `.generating` 态精确判定主后端，不与多模态视觉 GPU 混淆）。
+    public var lastKnownPrimaryBackend: String {
+        lastKnownBackend
+    }
+
     public func setReady(modelID: String, backend backendName: String = "cpu") {
         lastKnownBackend = backendName
         setSessionState(.ready(modelID: modelID, backend: backendName))
@@ -663,6 +668,111 @@ public enum ChatSessionContentSanitizer {
     public static func strippingStreamingCursor(from content: String) -> String {
         guard content.hasSuffix(streamingCursor) else { return content }
         return String(content.dropLast())
+    }
+
+    /// 过滤中止结算时的用户可见草稿：阻断半截 JSON 对象/数组、代码块围栏以及任意位置的未闭合 `<tool_call` 泄漏。
+    public static func sanitizeUserVisibleAbortDraft(_ text: String) -> String {
+        let cleaned = text
+            .replacingOccurrences(of: streamingCursor, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.hasPrefix("{")
+            || cleaned.hasPrefix("```")
+            || cleaned.contains("<tool_call")
+            || looksLikeJSONArrayPrefix(cleaned) {
+            return ""
+        }
+        return cleaned
+    }
+
+    private static func looksLikeJSONArrayPrefix(_ text: String) -> Bool {
+        guard text.hasPrefix("[") else { return false }
+        let rest = text.dropFirst().drop(while: { $0.isWhitespace || $0.isNewline })
+        guard let next = rest.first else { return false }
+        return next == "{" || next == "\"" || next == "["
+    }
+}
+
+/// 跨平台无界面/带界面流式中止结算幂等闸门：
+/// 1. 带界面流完成取消或内存熔断结算后登记 `lastSettledTransactionID` 并清空无界面待结算标志；
+/// 2. 无界面流仅在自身取消或内存熔断分支置位待结算，并在 `capturesUserVisibleDraft` 为真且非工具调用时保留清洗后的用户可见草稿；
+/// 3. `consumeSettlement` 对同一笔事务最多消费一次，从根源阻断带界面流二次误入无界面结算与半截 JSON 泄漏。
+public struct HeadlessAbortSettlementGate: Sendable, Equatable {
+    public enum SettlementDecision: Sendable, Equatable {
+        case skip
+        case settleCancelled(draft: String)
+        case settleMemoryPressure(draft: String, abortDescription: String?)
+    }
+
+    public private(set) var hasPendingHeadlessAbort: Bool = false
+    public private(set) var lastHeadlessStreamedText: String = ""
+    public private(set) var lastHeadlessAbortDescription: String?
+    public private(set) var lastSettledTransactionID: UUID?
+
+    public init() {}
+
+    public mutating func resetForNewTurn() {
+        clearPendingHeadless()
+        lastSettledTransactionID = nil
+    }
+
+    public mutating func clearPendingHeadless() {
+        hasPendingHeadlessAbort = false
+        lastHeadlessStreamedText = ""
+        lastHeadlessAbortDescription = nil
+    }
+
+    public mutating func markUIStreamAbortSettled(transactionID: UUID?) {
+        clearPendingHeadless()
+        if let transactionID {
+            lastSettledTransactionID = transactionID
+        }
+    }
+
+    public mutating func recordHeadlessAbort(
+        isMemoryPressure: Bool,
+        capturesUserVisibleDraft: Bool,
+        containsToolCall: Bool,
+        sanitizedDraft: String,
+        abortDescription: String? = nil
+    ) {
+        hasPendingHeadlessAbort = true
+        lastHeadlessStreamedText = (capturesUserVisibleDraft && !containsToolCall)
+            ? ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft(sanitizedDraft)
+            : ""
+        lastHeadlessAbortDescription = isMemoryPressure ? abortDescription : nil
+    }
+
+    public mutating func consumeSettlement(
+        transactionID: UUID,
+        isCancelled: Bool,
+        isMemoryPressure: Bool,
+        sanitizedFallbackDraft: String = ""
+    ) -> SettlementDecision {
+        if lastSettledTransactionID == transactionID {
+            clearPendingHeadless()
+            return .skip
+        }
+
+        if isMemoryPressure {
+            guard hasPendingHeadlessAbort else { return .skip }
+        } else if !isCancelled {
+            return .skip
+        }
+
+        let capturedDraft = lastHeadlessStreamedText
+        let capturedDescription = lastHeadlessAbortDescription
+        clearPendingHeadless()
+        lastSettledTransactionID = transactionID
+
+        let safeFallback = ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft(sanitizedFallbackDraft)
+        let safeHeadless = ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft(capturedDraft)
+        let preferredDraft = !safeFallback.isEmpty ? safeFallback : safeHeadless
+
+        if isCancelled {
+            return .settleCancelled(draft: preferredDraft)
+        }
+        return .settleMemoryPressure(draft: preferredDraft, abortDescription: capturedDescription)
     }
 }
 

@@ -376,6 +376,7 @@ extension AgentEngine {
             toolName: followUpToolName,
             toolResultDetail: toolResultDetail
         )
+        let expectedSessionID = turnContext?.sessionID ?? sessionStore.currentSessionID
         guard followUpToolName == "web-fetch",
               (WebAnswerValidator.webAnswerLooksInsufficient(answer) || validation.shouldTryAlternativeFetch),
               let attemptedURL = sourceURLs(fromToolResultDetail: toolResultDetail).first,
@@ -383,6 +384,12 @@ extension AgentEngine {
                 excluding: attemptedURL,
                 userQuestion: userQuestion
               ) else {
+            return nil
+        }
+
+        // 回退抓取挂起期间若已切会话、任务取消或交易终结，严禁向新会话追加 .skillResult 或继续发起推理。
+        guard !Task.isCancelled,
+              isActiveTurnContinuationValid(turnContext, expectedSessionID: expectedSessionID) else {
             return nil
         }
 
@@ -406,7 +413,12 @@ extension AgentEngine {
         // Headless: generate the fallback re-answer off-screen so the visible
         // message is not cleared to "▍" and re-streamed. It is written once by
         // the caller after finalizeWebAnswer.
-        guard let retryText = await streamLLM(prompt: retryPrompt, images: images, turnContext: turnContext) else {
+        guard let retryText = await streamLLM(
+            prompt: retryPrompt,
+            images: images,
+            turnContext: turnContext,
+            capturesUserVisibleDraft: true
+        ) else {
             return nil
         }
 

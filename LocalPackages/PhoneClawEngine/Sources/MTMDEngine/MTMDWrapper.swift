@@ -38,6 +38,8 @@ public class MTMDWrapper: ObservableObject {
     /// 从根源消除 `cmtmd_loop` / `cmtmd_prefill_*` 与 `cmtmd_free` 的并发释放后使用风险。
     private final class ContextStateBox: @unchecked Sendable {
         var pointer: OpaquePointer?
+        /// 当前指针所属初始化代际编号，用于跨代际回滚与重置时精确比对，根除堆地址复用引发的 ABA 误释放。
+        var pointerGeneration: UInt64 = 0
 
         private let cancelLock = NSLock()
         private var _isGenerationCancelled = false
@@ -107,6 +109,7 @@ public class MTMDWrapper: ObservableObject {
             if let ctx = box.pointer {
                 cmtmd_free(ctx)
                 box.pointer = nil
+                box.pointerGeneration = 0
             }
         }
 
@@ -129,14 +132,28 @@ public class MTMDWrapper: ObservableObject {
         contextGeneration &+= 1
         let initGeneration = contextGeneration
         updateInitializationState(.initializing)
+        if let activeTask = generationTask {
+            let activeTaskID = generationTaskID
+            contextBox.setGenerationCancelled(true)
+            activeTask.cancel()
+            await activeTask.value
+            if generationTaskID == activeTaskID {
+                generationTask = nil
+            }
+        }
+        guard contextGeneration == initGeneration else {
+            throw CancellationError()
+        }
         let box = contextBox
 
-        // 在串行 contextQueue 上初始化 C 上下文，不直接写指针而是回主线程核对代际后统一落状态
-        let createdCtx: OpaquePointer? = await withCheckedContinuation { continuation in
+        // 在串行 contextQueue 上初始化 C 上下文，写入指针的同时登记所属代际；
+        // 裸指针绝不跨出 contextQueue 边界，仅回传创建成功布尔值，彻底消除跨并发域非 Sendable 捕获与 ABA 风险。
+        let didCreateContext: Bool = await withCheckedContinuation { continuation in
             contextQueue.async {
                 if let oldCtx = box.pointer {
                     cmtmd_free(oldCtx)
                     box.pointer = nil
+                    box.pointerGeneration = 0
                 }
 
                 let ctx = params.modelPath.withCString { modelPathC in
@@ -160,30 +177,33 @@ public class MTMDWrapper: ObservableObject {
                 }
                 if let ctx {
                     box.pointer = ctx
+                    box.pointerGeneration = initGeneration
                     box.setGenerationCancelled(false)
                 }
-                continuation.resume(returning: ctx)
+                continuation.resume(returning: ctx != nil)
             }
         }
 
-        // 若初始化挂起期间被并发 reset() 打断，仅当底层指针仍为本轮刚创建的上下文时才释放，严禁误释放新代际上下文或双重释放
+        // 若初始化挂起期间被并发 reset() 或新一轮 initialize() 打断：
+        // 1. 仅当底层指针所属代际仍精确匹配本轮 initGeneration 时才释放，从根源免疫堆地址复用 ABA；
+        // 2. 严禁覆写新代际的 initializationState（reset 已同步置为 .notInitialized，新 init 已拥有自身状态）。
         guard contextGeneration == initGeneration else {
-            if let createdCtx {
+            if didCreateContext {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     contextQueue.async {
-                        if box.pointer == createdCtx {
-                            cmtmd_free(createdCtx)
+                        if let ctx = box.pointer, box.pointerGeneration == initGeneration {
+                            cmtmd_free(ctx)
                             box.pointer = nil
+                            box.pointerGeneration = 0
                         }
                         continuation.resume()
                     }
                 }
             }
-            initializationState = .notInitialized
             throw CancellationError()
         }
 
-        guard createdCtx != nil else {
+        guard didCreateContext else {
             initializationState = .notInitialized
             throw MTMDError.initializationFailed("无法创建 MTMD 上下文")
         }
@@ -431,26 +451,34 @@ public class MTMDWrapper: ObservableObject {
         print("MTMDWrapper: image_max_slice_nums 已切换为 \(n)")
     }
 
-    /// 重置上下文：先递增代际阻断在途初始化，请求停止并等待生成循环完整退出，再在串行 `contextQueue` 上释放 `ctx`。
+    /// 重置上下文：先递增代际阻断在途初始化，请求停止并等待生成循环完整退出，再在串行 `contextQueue` 上释放旧代际 `ctx`。
     public func reset() async {
         contextGeneration &+= 1
+        let resetGeneration = contextGeneration
         initializationState = .notInitialized
         stopGeneration()
         if let activeTask = generationTask {
+            let activeTaskID = generationTaskID
             await activeTask.value
-            generationTask = nil
+            if generationTaskID == activeTaskID {
+                generationTask = nil
+            }
         }
 
         let box = contextBox
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             contextQueue.async {
-                if let ctx = box.pointer {
+                if let ctx = box.pointer, box.pointerGeneration < resetGeneration {
                     cmtmd_free(ctx)
                     box.pointer = nil
+                    box.pointerGeneration = 0
                 }
                 continuation.resume()
             }
         }
+
+        // 若挂起等待期间已有新一轮 initialize() 递增了代际，严禁覆盖新代际状态与参数。
+        guard contextGeneration == resetGeneration else { return }
 
         // 重置状态
         initializationState = .notInitialized

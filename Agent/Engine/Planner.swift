@@ -615,12 +615,9 @@ extension AgentEngine {
                     guard continueIfCurrentPlanningSession() else { return true }
 
                     guard let rawOutput = await streamLLM(prompt: contentPrompt, images: images, turnContext: turnContext) else {
-                        guard continueIfCurrentPlanningSession() else {
-                            if messages.indices.contains(cardIndex) {
-                                messages[cardIndex].update(role: .system, content: "done", skillName: displayName)
-                            }
-                            return true
-                        }
+                        // 同会话中止时 continueIfCurrentPlanningSession() 内部已调用 markSkillsDone；
+                        // 跨会话切换时严禁覆写新会话中相同下标的消息。
+                        guard continueIfCurrentPlanningSession() else { return true }
                         guard updatePlannerMessageStateIfCurrent(
                             at: cardIndex,
                             role: .system,

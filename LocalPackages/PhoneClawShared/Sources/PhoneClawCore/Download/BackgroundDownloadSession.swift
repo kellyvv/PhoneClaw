@@ -590,6 +590,9 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
             if statusCode == 200 {
                 if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
                     try? FileManager.default.removeItem(at: location)
+                    try? FileManager.default.removeItem(at: context.partialFileURL)
+                    try? FileManager.default.removeItem(at: context.resumeDataFileURL)
+                    resetManifestForRejectedColdDownload(context: context)
                     throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
                 }
                 try? FileManager.default.removeItem(at: context.partialFileURL)
@@ -615,12 +618,16 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: context.partialFileURL) {
                     try? FileManager.default.removeItem(at: context.partialFileURL)
                     try? FileManager.default.removeItem(at: context.resumeDataFileURL)
+                    resetManifestForRejectedColdDownload(context: context)
                     throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
                 }
             }
         } else {
             if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
                 try? FileManager.default.removeItem(at: location)
+                try? FileManager.default.removeItem(at: context.partialFileURL)
+                try? FileManager.default.removeItem(at: context.resumeDataFileURL)
+                resetManifestForRejectedColdDownload(context: context)
                 throw DownloadFailure.invalidResponse("Rejected cold downloaded native executable: \(magicViolation)")
             }
             try? FileManager.default.removeItem(at: context.partialFileURL)
@@ -784,6 +791,36 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         )
         let encoded = try JSONEncoder.downloadManifestEncoder.encode(updated)
         try encoded.write(to: manifestURL, options: [.atomic])
+    }
+
+    private func resetManifestForRejectedColdDownload(context: BackgroundDownloadTaskContext) {
+        guard let manifestURL = context.manifestFileURL,
+              FileManager.default.fileExists(atPath: manifestURL.path),
+              let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder.downloadManifestDecoder.decode(DownloadManifest.self, from: data) else {
+            return
+        }
+        let files = manifest.files.map { file -> DownloadManifestFile in
+            guard file.relativePath == context.relativePath else { return file }
+            return DownloadManifestFile(
+                relativePath: file.relativePath,
+                state: .failed,
+                downloadedBytes: 0,
+                expectedBytes: file.expectedBytes,
+                selectedSourceLabel: file.selectedSourceLabel ?? context.sourceLabel,
+                metadata: nil
+            )
+        }
+        let updated = DownloadManifest(
+            schemaVersion: manifest.schemaVersion,
+            assetID: manifest.assetID,
+            createdAt: manifest.createdAt,
+            updatedAt: Date(),
+            files: files
+        )
+        if let encoded = try? JSONEncoder.downloadManifestEncoder.encode(updated) {
+            try? encoded.write(to: manifestURL, options: [.atomic])
+        }
     }
 
     private func appendColdDownloadedFile(_ sourceURL: URL, to destinationURL: URL) throws {

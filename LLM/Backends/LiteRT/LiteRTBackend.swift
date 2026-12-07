@@ -94,6 +94,7 @@ final class LiteRTBackend: InferenceService {
     private var isLoadInFlight = false
     private var inFlightLoadUsesMetalGPU = false
     private var unloadRequestedDuringLoad = false
+    private var liveSessionEpoch: UInt64 = 0
     private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
 
     nonisolated private func tryBeginLoadLifecycle(usesMetalGPU: Bool) -> Bool {
@@ -132,6 +133,20 @@ final class LiteRTBackend: InferenceService {
         loadLifecycleLock.lock()
         defer { loadLifecycleLock.unlock() }
         return unloadRequestedDuringLoad
+    }
+
+    @discardableResult
+    nonisolated private func bumpLiveSessionEpoch() -> UInt64 {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        liveSessionEpoch &+= 1
+        return liveSessionEpoch
+    }
+
+    nonisolated private func currentLiveSessionEpoch() -> UInt64 {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return liveSessionEpoch
     }
 
     nonisolated private func finishLoadAndTakeWaiters() -> [CheckedContinuation<Void, Never>] {
@@ -301,7 +316,9 @@ final class LiteRTBackend: InferenceService {
         if isLoaded {
             teardownLoadedEngineForReload()
             updateInFlightLoadUsesMetalGPU(false)
-            if isUnloadRequestedDuringLoad() || cancelled {
+            // 仅检查本轮加载周期内受锁保护的卸载/取消请求，严禁错读历史生成遗留的 cancelled 标志。
+            if isUnloadRequestedDuringLoad() {
+                statusMessage = tr("等待加载模型...", "Waiting to load model...", "モデルの読み込みを待機中...")
                 throw CancellationError()
             }
         }
@@ -500,6 +517,7 @@ final class LiteRTBackend: InferenceService {
     func abandonActiveRuntime(reason: String) async {
         runtimePoisonedReason = reason
         cancelled = true
+        _ = bumpLiveSessionEpoch()
         engine?.abandonAfterStuckGeneration(reason: reason)
         engine = nil
         resetStateAfterRuntimeAbandon(notifyCatalog: true)
@@ -507,6 +525,7 @@ final class LiteRTBackend: InferenceService {
     }
 
     private func teardownLoadedEngineForReload() {
+        _ = bumpLiveSessionEpoch()
         engine?.cancelSessionGeneration()
         engine?.cancelConversation()
         engine?.destroySynchronously()
@@ -635,18 +654,31 @@ final class LiteRTBackend: InferenceService {
         pendingTextSessionRestore = false
         sessionGroupManagedMultimodal = false
 
+        let targetLiveEpoch = bumpLiveSessionEpoch()
         PCLog.debug("[LiteRT] 📋 Live system prompt (\(systemPrompt?.count ?? 0) chars): \"\(systemPrompt?.prefix(200) ?? "nil")\"")
         try await engine.openConversation(
             systemMessage: systemPrompt,
             temperature: samplingTemperature,
             maxTokens: Int(maxOutputTokens)
         )
+        // 若 openConversation 挂起期间被并发 exitLiveMode / unload / 新一轮 enterLiveMode 取代，立刻中止避免覆盖状态。
+        guard currentLiveSessionEpoch() == targetLiveEpoch, isLoaded, self.engine === engine else {
+            if isLoaded, self.engine === engine, !liveModeActive {
+                engine.closeConversation()
+                if kvSessionActive {
+                    engine.closeSession()
+                    invalidateKVSession()
+                }
+            }
+            throw CancellationError()
+        }
         liveSystemPrompt = systemPrompt
         liveModeActive = true
         PCLog.debug("[LiteRT] Persistent Live conversation opened")
     }
 
     func exitLiveMode() async {
+        _ = bumpLiveSessionEpoch()
         liveSystemPrompt = nil
         guard let engine, isLoaded else {
             liveModeActive = false
@@ -1106,6 +1138,7 @@ final class LiteRTBackend: InferenceService {
 
         isGenerating = true
         cancelled = false
+        let liveEpoch = currentLiveSessionEpoch()
         let startTime = CFAbsoluteTimeGetCurrent()
 
         return AsyncThrowingStream { [weak self] continuation in
@@ -1163,7 +1196,10 @@ final class LiteRTBackend: InferenceService {
                     streamError: liveError,
                     memoryAbortError: memoryAbortError
                 )
-                if memoryAbortError != nil, self.liveModeActive {
+                if memoryAbortError != nil,
+                   self.liveModeActive,
+                   self.currentLiveSessionEpoch() == liveEpoch,
+                   self.engine === engine {
                     // 内存熔断后持久化多模态对话 KV 既处于半成品脏态又占满高水位内存，立即关闭并重建干净会话。
                     engine.closeConversation()
                     let preservedSystemPrompt = self.liveSystemPrompt
@@ -1173,9 +1209,25 @@ final class LiteRTBackend: InferenceService {
                             temperature: self.samplingTemperature,
                             maxTokens: Int(self.maxOutputTokens)
                         )
-                        PCLog.debug("[LiteRT] Reset persistent Live conversation after memory pressure abort")
+                        // 挂起重建期间若已发生代际切换（并发退出 Live、重新进入 Live 或卸载/替换引擎）：
+                        // 1. 若已退出 Live 且仍为同一引擎，关闭残留 conversation 并使可能受单会话约束干扰的 text session 失效；
+                        // 2. 若已进入新代际 Live 会话，绝不误关新会话。
+                        if self.currentLiveSessionEpoch() != liveEpoch || !self.liveModeActive || !self.isLoaded || self.engine !== engine {
+                            if self.isLoaded && self.engine === engine && !self.liveModeActive {
+                                engine.closeConversation()
+                                if self.kvSessionActive {
+                                    engine.closeSession()
+                                    self.invalidateKVSession()
+                                }
+                            }
+                            PCLog.debug("[LiteRT] Discarded reopened Live conversation after concurrent Live transition or unload")
+                        } else {
+                            PCLog.debug("[LiteRT] Reset persistent Live conversation after memory pressure abort")
+                        }
                     } catch {
-                        self.liveModeActive = false
+                        if self.currentLiveSessionEpoch() == liveEpoch && self.engine === engine {
+                            self.liveModeActive = false
+                        }
                         PCLog.debug("[LiteRT] Failed to reopen Live conversation after memory pressure abort: \(error)")
                     }
                 }

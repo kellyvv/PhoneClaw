@@ -75,6 +75,22 @@ public final class ModelRuntimeCoordinator {
     /// 当前生成事务 (nil = 无活跃生成)
     public private(set) var currentTransaction: GenerationTransaction?
 
+    /// 当前会话对应的权威主后端（严格区分主推理后端与多模态视觉编码器 GPU）。
+    public var activePrimaryBackend: String? {
+        switch sessionState {
+        case .ready(_, let backend):
+            return backend
+        case .switching(_, let target):
+            return target.backend
+        case .loading:
+            return pendingLoadBackend
+        case .generating:
+            return recoveryCoordinator.lastKnownPrimaryBackend
+        case .idle, .unloading, .failed:
+            return nil
+        }
+    }
+
     // MARK: - Dependencies
 
     /// 底层推理服务

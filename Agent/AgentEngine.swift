@@ -116,8 +116,8 @@ class AgentEngine {
     let plannerRevision = "planner-v3-local-selection"
     var lastTurnMatchedSkillIds: [String] = []
     var lastTurnRawModelOutputs: [String] = []
-    @ObservationIgnored var lastHeadlessStreamedText: String = ""
-    @ObservationIgnored var lastHeadlessAbortDescription: String?
+    /// 跨带界面/无界面流的中止界面结算幂等闸门，确保同一笔交易在取消或内存熔断下最多结算一次且不泄漏内部草稿。
+    @ObservationIgnored var abortSettlementGate = HeadlessAbortSettlementGate()
     var lastTurnPromptDiagnostics: [String] = []
     var lastTurnStreamingPrompt: String?
     let legacyContextBudgetPlanner: ContextBudgetPlanner

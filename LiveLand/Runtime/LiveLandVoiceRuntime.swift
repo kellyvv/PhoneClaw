@@ -135,14 +135,12 @@ final class LiveLandVoiceRuntime {
         guard isRunning, let agentEngine else { return }
         isAppInBackground = true
         if preLiveLandBackend == nil {
-            switch agentEngine.coordinator.sessionState {
-            case .ready(_, let backend) where backend == "gpu":
-                preLiveLandBackend = "gpu"
-            default:
-                if agentEngine.inference.usesMetalGPU {
-                    preLiveLandBackend = "gpu"
-                }
-            }
+            preLiveLandBackend = LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: agentEngine.coordinator.sessionState,
+                activePrimaryBackend: agentEngine.coordinator.activePrimaryBackend,
+                preferredBackend: agentEngine.config.preferredBackend,
+                usesMetalGPU: agentEngine.inference.usesMetalGPU
+            )
         }
         if backgroundContinuation.supportsBackgroundGPU {
             backgroundContinuation.begin(title: "PhoneClaw LiveLand", subtitle: "Listening")

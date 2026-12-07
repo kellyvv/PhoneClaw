@@ -801,6 +801,7 @@ extension AgentEngine {
                     if self.isUserCancellationError(error) {
                         log("[Agent] generation cancelled")
                         self.settleCancelledMessage(at: msgIndex)
+                        self.markUIStreamAbortSettled(for: turnContext)
                         self.finishTurn(context: turnContext, userCancelled: true)
                         return
                     }
@@ -811,6 +812,7 @@ extension AgentEngine {
                             streamedBuffer: detectedToolCall ? "" : buffer,
                             fallbackErrorDescription: error.localizedDescription
                         )
+                        self.markUIStreamAbortSettled(for: turnContext)
                         self.recordCompletedObservation(
                             plan: textPromptPlan,
                             tokenCapHit: self.classifyTokenCapHit(error),
@@ -849,11 +851,11 @@ extension AgentEngine {
     func streamLLM(
         prompt: String,
         images: [CIImage],
-        turnContext: GenerationTurnContext? = nil
+        turnContext: GenerationTurnContext? = nil,
+        capturesUserVisibleDraft: Bool = false
     ) async -> String? {
         logPromptDiagnostics(label: "streamLLM.headless", prompt: prompt)
-        lastHeadlessStreamedText = ""
-        lastHeadlessAbortDescription = nil
+        clearPendingHeadlessAbortState()
         beginStreamAttempt(turnContext: turnContext)
         var headlessBuffer = ""
         var headlessToolCallDetected = false
@@ -870,7 +872,7 @@ extension AgentEngine {
                     }
                     self.markFirstTokenReceived(context: turnContext)
                     headlessBuffer += token
-                    if headlessBuffer.contains("<tool_call>") {
+                    if headlessBuffer.contains("<tool_call") {
                         headlessToolCallDetected = true
                     }
                 },
@@ -887,15 +889,25 @@ extension AgentEngine {
                     case .failure(let error):
                         if self.isUserCancellationError(error) {
                             log("[Agent] headless LLM cancelled")
-                            self.lastHeadlessStreamedText = headlessToolCallDetected ? "" : headlessBuffer
+                            self.abortSettlementGate.recordHeadlessAbort(
+                                isMemoryPressure: false,
+                                capturesUserVisibleDraft: capturesUserVisibleDraft,
+                                containsToolCall: headlessToolCallDetected,
+                                sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : ""
+                            )
                             self.finishTurn(context: turnContext, userCancelled: true)
                             continuation.resume(returning: nil)
                             return
                         }
                         if self.isMemoryPressureAbortError(error) {
                             log("[Agent] headless LLM aborted on memory pressure: \(error.localizedDescription)")
-                            self.lastHeadlessStreamedText = headlessToolCallDetected ? "" : headlessBuffer
-                            self.lastHeadlessAbortDescription = error.localizedDescription
+                            self.abortSettlementGate.recordHeadlessAbort(
+                                isMemoryPressure: true,
+                                capturesUserVisibleDraft: capturesUserVisibleDraft,
+                                containsToolCall: headlessToolCallDetected,
+                                sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : "",
+                                abortDescription: error.localizedDescription
+                            )
                             self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
                             continuation.resume(returning: nil)
                             return
@@ -915,6 +927,7 @@ extension AgentEngine {
         turnContext: GenerationTurnContext? = nil
     ) async -> String? {
         logPromptDiagnostics(label: "streamLLM.ui", prompt: prompt)
+        clearPendingHeadlessAbortState()
         beginStreamAttempt(turnContext: turnContext)
         var buffer = ""
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
@@ -974,6 +987,7 @@ extension AgentEngine {
                         if self.messages.indices.contains(msgIndex) {
                             self.settleCancelledMessage(at: msgIndex)
                         }
+                        self.markUIStreamAbortSettled(for: turnContext)
                         self.finishTurn(context: turnContext, userCancelled: true)
                         continuation.resume(returning: nil)
                         return
@@ -987,6 +1001,7 @@ extension AgentEngine {
                                 fallbackErrorDescription: error.localizedDescription
                             )
                         }
+                        self.markUIStreamAbortSettled(for: turnContext)
                         self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
                         continuation.resume(returning: nil)
                         return
@@ -1076,6 +1091,7 @@ extension AgentEngine {
         )
         activeTurnContext = context
         activeTurnTask = nil
+        abortSettlementGate.resetForNewTurn()
         PCLog.event(
             "turn_started",
             detail: "turn_id=\(turnID.uuidString) session_id=\(sessionID.uuidString) txn_id=\(txn.id.uuidString) model=\(txn.modelID)"
@@ -1219,6 +1235,24 @@ extension AgentEngine {
         )
     }
 
+    func clearPendingHeadlessAbortState() {
+        abortSettlementGate.clearPendingHeadless()
+    }
+
+    func markUIStreamAbortSettled(for context: GenerationTurnContext?) {
+        abortSettlementGate.markUIStreamAbortSettled(transactionID: context?.transactionID)
+    }
+
+    func sanitizeUserVisibleAbortDraft(_ text: String) -> String {
+        let cleaned = ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft(cleanOutput(text))
+        guard !cleaned.isEmpty else { return "" }
+        if looksLikeStructuredIntermediateOutput(cleaned)
+            || looksLikePromptEcho(cleaned) {
+            return ""
+        }
+        return cleaned
+    }
+
     func settleAbortedHeadlessTurnIfNeeded(
         for context: GenerationTurnContext?,
         targetMessageIndex: Int? = nil,
@@ -1229,6 +1263,18 @@ extension AgentEngine {
               txn.id == context.transactionID else {
             return
         }
+
+        let isCancelled = txn.state == .cancelling || txn.terminationReason == .userCancelled
+        let isMemoryPressure = txn.terminationReason == .memoryPressure
+        let sanitizedFallbackDraft = draftFallback.map { sanitizeUserVisibleAbortDraft($0) } ?? ""
+        let decision = abortSettlementGate.consumeSettlement(
+            transactionID: context.transactionID,
+            isCancelled: isCancelled,
+            isMemoryPressure: isMemoryPressure,
+            sanitizedFallbackDraft: sanitizedFallbackDraft
+        )
+        guard decision != .skip else { return }
+
         let placeholderIndex: Int? = {
             if let targetMessageIndex,
                messages.indices.contains(targetMessageIndex),
@@ -1244,11 +1290,12 @@ extension AgentEngine {
             }
             return nil
         }()
-        let preferredDraft = (draftFallback?.isEmpty == false)
-            ? draftFallback!
-            : lastHeadlessStreamedText
 
-        if txn.state == .cancelling || txn.terminationReason == .userCancelled {
+        switch decision {
+        case .skip:
+            return
+
+        case .settleCancelled(let preferredDraft):
             if let placeholderIndex {
                 if !preferredDraft.isEmpty {
                     messages[placeholderIndex].update(
@@ -1259,21 +1306,14 @@ extension AgentEngine {
                 }
                 settleCancelledMessage(at: placeholderIndex)
             } else if !preferredDraft.isEmpty {
-                let cleanedDraft = cleanOutput(preferredDraft)
-                    .replacingOccurrences(of: "▍", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleanedDraft.isEmpty {
-                    messages.append(ChatMessage(role: .assistant, content: cleanedDraft))
-                }
+                messages.append(ChatMessage(role: .assistant, content: preferredDraft))
             }
-            return
-        }
 
-        if txn.terminationReason == .memoryPressure {
+        case .settleMemoryPressure(let preferredDraft, let capturedAbortDescription):
             let floorMB = catalog.availableModels
                 .first(where: { $0.id == config.selectedModelID })?
                 .runtimeProfile.headroomFloorMB ?? MLXModelProfiles.gemma4_e2b.headroomFloorMB
-            let fallbackDesc = lastHeadlessAbortDescription
+            let fallbackDesc = capturedAbortDescription
                 ?? LiteRTMemoryGuardError.headroomExhausted(
                     availableMB: MemoryStats.headroomMB,
                     floorMB: floorMB
@@ -1285,11 +1325,8 @@ extension AgentEngine {
                     fallbackErrorDescription: fallbackDesc
                 )
             } else {
-                let cleanedDraft = cleanOutput(preferredDraft)
-                    .replacingOccurrences(of: "▍", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleanedDraft.isEmpty {
-                    messages.append(ChatMessage(role: .assistant, content: cleanedDraft))
+                if !preferredDraft.isEmpty {
+                    messages.append(ChatMessage(role: .assistant, content: preferredDraft))
                 } else {
                     let errorBanner = "❌ \(fallbackDesc)"
                     if messages.last?.role != .system || messages.last?.content != errorBanner {

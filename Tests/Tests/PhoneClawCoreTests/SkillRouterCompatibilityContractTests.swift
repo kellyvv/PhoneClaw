@@ -772,4 +772,240 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertEqual(failedResultModel.resultPlainText, "今天无日程")
         XCTAssertEqual(failedResultModel.resultAccessibilityText, "未完成，今天无日程")
     }
+
+    func testLiveLandPreBackgroundBackendPolicyNeverPromotesCPUWithVisionGPU() {
+        // CPU 主后端 + 前台发图升级多模态导致 usesMetalGPU == true：绝不能误记为 "gpu"
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .ready(modelID: "gemma4-e2b", backend: "cpu"),
+                preferredBackend: "cpu",
+                usesMetalGPU: true
+            )
+        )
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .ready(modelID: "gemma4-e2b", backend: "cpu"),
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            )
+        )
+        // 远程 / Apple 后端即便标志位异常亦不得误记为本地 GPU
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .ready(modelID: "remote::mac::m", backend: "remote"),
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            )
+        )
+        // 真实 GPU 主后端就绪态：必须登记待恢复 "gpu"
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .ready(modelID: "gemma4-e2b", backend: "gpu"),
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            ),
+            "gpu"
+        )
+        // 切换目标为 CPU 时不登记，切换目标为 GPU 时登记
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .switching(
+                    from: BackendSwitch(modelID: "gemma4-e2b", backend: "gpu"),
+                    to: BackendSwitch(modelID: "gemma4-e2b", backend: "cpu")
+                ),
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            )
+        )
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .switching(
+                    from: BackendSwitch(modelID: "gemma4-e2b", backend: "cpu"),
+                    to: BackendSwitch(modelID: "gemma4-e2b", backend: "gpu")
+                ),
+                preferredBackend: "cpu",
+                usesMetalGPU: false
+            ),
+            "gpu"
+        )
+        // 生成中过渡态：权威主后端为 CPU 且开启视觉 GPU，即便用户刚改偏好为 GPU（尚未重载生效），绝不误记为 "gpu"
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .generating(modelID: "gemma4-e2b", txnID: UUID()),
+                activePrimaryBackend: "cpu",
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            )
+        )
+        // 生成中过渡态：权威主后端为 GPU 时必须登记 "gpu"
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .generating(modelID: "gemma4-e2b", txnID: UUID()),
+                activePrimaryBackend: "gpu",
+                preferredBackend: "cpu",
+                usesMetalGPU: false
+            ),
+            "gpu"
+        )
+        // 加载中过渡态：正在加载 GPU 主后端但尚未点亮 usesMetalGPU 时，依据权威 activePrimaryBackend 仍须登记 "gpu"
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .loading(modelID: "gemma4-e2b", phase: .preparingAccelerator),
+                activePrimaryBackend: "gpu",
+                preferredBackend: "cpu",
+                usesMetalGPU: false
+            ),
+            "gpu"
+        )
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .loading(modelID: "gemma4-e2b", phase: .loadingWeights),
+                activePrimaryBackend: "cpu",
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            )
+        )
+        // 未提供权威主后端时回退偏好与 Metal 占用组合判定
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .generating(modelID: "gemma4-e2b", txnID: UUID()),
+                preferredBackend: "cpu",
+                usesMetalGPU: true
+            )
+        )
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .generating(modelID: "gemma4-e2b", txnID: UUID()),
+                preferredBackend: "gpu",
+                usesMetalGPU: true
+            ),
+            "gpu"
+        )
+        // 空闲态未占用 GPU 时不登记
+        XCTAssertNil(
+            LiveLandSkillPromptPolicy.preBackgroundBackendToRestore(
+                sessionState: .idle,
+                preferredBackend: "gpu",
+                usesMetalGPU: false
+            )
+        )
+    }
+
+    func testHeadlessAbortSettlementGateAndDraftSanitizerPreventDuplicateBannerAndIntermediateLeaks() {
+        // 1. 中止草稿清洗：必须拦截半截 JSON 对象/数组、代码块围栏及任意位置的未闭合 <tool_call
+        XCTAssertEqual(ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft(#"{"city": "Bei"#), "")
+        XCTAssertEqual(ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft(#"[{"step": 1, "skill": "wea"#), "")
+        XCTAssertEqual(ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft("[\n  \"weather\", \"cal"), "")
+        XCTAssertEqual(ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft("```json\n{\"a\": 1"), "")
+        XCTAssertEqual(ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft("<tool_call"), "")
+        XCTAssertEqual(ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft("正在查询天气<tool_call"), "")
+        // 合法自然语言答复与带引用编号开头不得被误伤
+        XCTAssertEqual(
+            ChatSessionContentSanitizer.sanitizeUserVisibleAbortDraft("[1] 北京今日晴转多云，最高 24℃▍"),
+            "[1] 北京今日晴转多云，最高 24℃"
+        )
+
+        // 2. 带界面流已完成内存熔断结算后，外层同交易再调 consumeSettlement 必须返回 .skip，杜绝二次弹重复 ❌ 横幅
+        var gate = HeadlessAbortSettlementGate()
+        let uiTxnID = UUID()
+        gate.markUIStreamAbortSettled(transactionID: uiTxnID)
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: uiTxnID,
+                isCancelled: false,
+                isMemoryPressure: true,
+                sanitizedFallbackDraft: ""
+            ),
+            .skip,
+            "带界面流已结算的交易绝不可二次误入无界面熔断结算"
+        )
+
+        // 3. 内部控制面无界面流（capturesUserVisibleDraft: false）内存熔断不得泄漏半截 JSON，且仅消费一次
+        gate.resetForNewTurn()
+        let jsonTxnID = UUID()
+        gate.recordHeadlessAbort(
+            isMemoryPressure: true,
+            capturesUserVisibleDraft: false,
+            containsToolCall: false,
+            sanitizedDraft: #"{"city": "Bei"#,
+            abortDescription: "内存不足"
+        )
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: jsonTxnID,
+                isCancelled: false,
+                isMemoryPressure: true
+            ),
+            .settleMemoryPressure(draft: "", abortDescription: "内存不足")
+        )
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: jsonTxnID,
+                isCancelled: false,
+                isMemoryPressure: true
+            ),
+            .skip,
+            "同一笔无界面熔断交易最多只允许消费结算一次"
+        )
+
+        // 4. 面向用户无界面流（capturesUserVisibleDraft: true）保留合法自然语言草稿，但拦截未闭合 <tool_call
+        gate.resetForNewTurn()
+        let webTxnID = UUID()
+        gate.recordHeadlessAbort(
+            isMemoryPressure: true,
+            capturesUserVisibleDraft: true,
+            containsToolCall: false,
+            sanitizedDraft: "今日上海天气晴朗，气温 22℃",
+            abortDescription: "内存不足"
+        )
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: webTxnID,
+                isCancelled: false,
+                isMemoryPressure: true
+            ),
+            .settleMemoryPressure(draft: "今日上海天气晴朗，气温 22℃", abortDescription: "内存不足")
+        )
+
+        gate.resetForNewTurn()
+        let leakedToolTxnID = UUID()
+        gate.recordHeadlessAbort(
+            isMemoryPressure: true,
+            capturesUserVisibleDraft: true,
+            containsToolCall: false,
+            sanitizedDraft: "正在查询<tool_call",
+            abortDescription: "内存不足"
+        )
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: leakedToolTxnID,
+                isCancelled: false,
+                isMemoryPressure: true
+            ),
+            .settleMemoryPressure(draft: "", abortDescription: "内存不足"),
+            "无界面草稿包含未闭合 <tool_call 时必须清空草稿，避免吞掉内存报错"
+        )
+
+        // 5. 同回合非流挂起阶段（无 pending 无界面标记）用户取消仍须放行一次以清理占位光标，二次幂等跳过
+        gate.resetForNewTurn()
+        let nonStreamCancelTxnID = UUID()
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: nonStreamCancelTxnID,
+                isCancelled: true,
+                isMemoryPressure: false,
+                sanitizedFallbackDraft: "已生成的部分网页答复"
+            ),
+            .settleCancelled(draft: "已生成的部分网页答复")
+        )
+        XCTAssertEqual(
+            gate.consumeSettlement(
+                transactionID: nonStreamCancelTxnID,
+                isCancelled: true,
+                isMemoryPressure: false,
+                sanitizedFallbackDraft: "已生成的部分网页答复"
+            ),
+            .skip
+        )
+    }
 }

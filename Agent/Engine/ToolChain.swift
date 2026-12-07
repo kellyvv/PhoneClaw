@@ -201,12 +201,19 @@ extension AgentEngine {
             sessionStore.currentSessionID == toolChainSessionID
         }
 
-        func continueIfCurrentToolChainSession(draftFallback: String? = nil) -> Bool {
+        func continueIfCurrentToolChainSession(
+            targetMessageIndex: Int? = nil,
+            draftFallback: String? = nil
+        ) -> Bool {
             guard !Task.isCancelled else {
                 log("[Agent] tool chain abandoned after task cancellation")
                 if isCurrentToolChainSession() {
                     markCurrentTurnPendingSkillsDone()
-                    settleAbortedHeadlessTurnIfNeeded(for: turnContext, draftFallback: draftFallback)
+                    settleAbortedHeadlessTurnIfNeeded(
+                        for: turnContext,
+                        targetMessageIndex: targetMessageIndex,
+                        draftFallback: draftFallback
+                    )
                 }
                 abandonTurnIfOwner(turnContext, reason: "tool_chain_task_cancelled")
                 return false
@@ -219,7 +226,11 @@ extension AgentEngine {
             guard isActiveTurnContinuationValid(turnContext, expectedSessionID: toolChainSessionID) else {
                 log("[Agent] tool chain abandoned after turn transaction ended or superseded")
                 markCurrentTurnPendingSkillsDone()
-                settleAbortedHeadlessTurnIfNeeded(for: turnContext, draftFallback: draftFallback)
+                settleAbortedHeadlessTurnIfNeeded(
+                    for: turnContext,
+                    targetMessageIndex: targetMessageIndex,
+                    draftFallback: draftFallback
+                )
                 abandonTurnIfOwner(turnContext, reason: "tool_chain_turn_inactive")
                 return false
             }
@@ -555,7 +566,9 @@ extension AgentEngine {
             let followUpIndex = messages.count - 1
 
             guard let nextText = await streamLLM(prompt: followUpPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext) else {
-                markSkillsDone(loadedDisplayNames)
+                if isCurrentToolChainSession() {
+                    markSkillsDone(loadedDisplayNames)
+                }
                 finishTurnIfCurrentToolChainSession()
                 return
             }
@@ -589,7 +602,9 @@ extension AgentEngine {
                     )
 
                     guard let retryText = await streamLLM(prompt: retryPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext) else {
-                        markSkillsDone(loadedDisplayNames)
+                        if isCurrentToolChainSession() {
+                            markSkillsDone(loadedDisplayNames)
+                        }
                         finishTurnIfCurrentToolChainSession()
                         return
                     }
@@ -894,43 +909,66 @@ extension AgentEngine {
                 toolName: followUpToolName,
                 phase: .summarizing
             )
-            guard continueIfCurrentToolChainSession() else { return }
+            guard continueIfCurrentToolChainSession(targetMessageIndex: followUpIndex) else { return }
             let groundedWebFollowUp = usesGroundedSourcesContract(followUpToolName)
             let nextTextResult = groundedWebFollowUp
-                ? await streamLLM(prompt: selectedFollowUpPrompt, images: images, turnContext: turnContext)
+                ? await streamLLM(
+                    prompt: selectedFollowUpPrompt,
+                    images: images,
+                    turnContext: turnContext,
+                    capturesUserVisibleDraft: true
+                )
                 : await streamLLM(prompt: selectedFollowUpPrompt, msgIndex: followUpIndex, images: images, turnContext: turnContext)
             guard let nextText = nextTextResult else {
+                // 严禁跨会话覆写新会话中相同下标的消息。
+                guard isCurrentToolChainSession() else {
+                    abandonTurnIfOwner(turnContext, reason: "tool_chain_session_changed")
+                    return
+                }
+                if turnContext != nil,
+                   (Task.isCancelled || !isActiveTurnContinuationValid(turnContext, expectedSessionID: toolChainSessionID)) {
+                    _ = continueIfCurrentToolChainSession(targetMessageIndex: followUpIndex)
+                    return
+                }
                 let activeTxn = coordinator.currentTransaction
                 if activeTxn?.state == .cancelling || activeTxn?.terminationReason == .userCancelled {
-                    // 带界面流已在 streamLLM(..., msgIndex:) 内部结算消息；仅无界面流需在此结算占位符。
+                    markCurrentTurnPendingSkillsDone()
+                    // 仅遗留 turnContext == nil 且为无界面流时在此结算占位符；带界面流已在 streamLLM(..., msgIndex:) 内部结算。
                     if groundedWebFollowUp, messages.indices.contains(followUpIndex) {
-                        if !lastHeadlessStreamedText.isEmpty {
+                        let safeDraft = sanitizeUserVisibleAbortDraft(abortSettlementGate.lastHeadlessStreamedText)
+                        if !safeDraft.isEmpty {
                             messages[followUpIndex].update(
                                 role: .assistant,
-                                content: lastHeadlessStreamedText,
+                                content: safeDraft,
                                 skillName: messages[followUpIndex].skillName
                             )
                         }
                         settleCancelledMessage(at: followUpIndex)
+                        markUIStreamAbortSettled(for: turnContext)
                     }
                     return
                 }
                 if activeTxn?.terminationReason == .memoryPressure {
+                    markCurrentTurnPendingSkillsDone()
                     // 严禁对带界面流二次调用 settleMemoryAbortedMessage（否则会把已写入的 .system 错误气泡篡改为 .assistant）。
-                    if groundedWebFollowUp, messages.indices.contains(followUpIndex) {
+                    if groundedWebFollowUp,
+                       abortSettlementGate.hasPendingHeadlessAbort,
+                       messages.indices.contains(followUpIndex) {
                         let floorMB = catalog.availableModels
                             .first(where: { $0.id == config.selectedModelID })?
                             .runtimeProfile.headroomFloorMB ?? MLXModelProfiles.gemma4_e2b.headroomFloorMB
-                        let fallbackDesc = lastHeadlessAbortDescription
+                        let fallbackDesc = abortSettlementGate.lastHeadlessAbortDescription
                             ?? LiteRTMemoryGuardError.headroomExhausted(
                                 availableMB: MemoryStats.headroomMB,
                                 floorMB: floorMB
                             ).localizedDescription
+                        let safeDraft = sanitizeUserVisibleAbortDraft(abortSettlementGate.lastHeadlessStreamedText)
                         _ = settleMemoryAbortedMessage(
                             at: followUpIndex,
-                            streamedBuffer: lastHeadlessStreamedText,
+                            streamedBuffer: safeDraft,
                             fallbackErrorDescription: fallbackDesc
                         )
+                        markUIStreamAbortSettled(for: turnContext)
                     }
                     return
                 }
@@ -953,7 +991,7 @@ extension AgentEngine {
                 finishTurnIfCurrentToolChainSession()
                 return
             }
-            guard continueIfCurrentToolChainSession() else { return }
+            guard continueIfCurrentToolChainSession(targetMessageIndex: followUpIndex) else { return }
 
             if !parseAllToolCalls(nextText).isEmpty {
                 log("[Agent] 检测到第 \(round + 1) 轮工具调用")
@@ -995,13 +1033,19 @@ extension AgentEngine {
                         images: images,
                         turnContext: turnContext
                     ) {
-                        guard continueIfCurrentToolChainSession(draftFallback: fallbackNormalizedDraft) else { return }
+                        guard continueIfCurrentToolChainSession(
+                            targetMessageIndex: followUpIndex,
+                            draftFallback: fallbackNormalizedDraft
+                        ) else { return }
                         finalAnswer = retry.answer
                         finalToolName = retry.toolName
                         finalToolResultSummary = retry.toolResultSummary
                         finalToolResultDetail = retry.toolResultDetail
                     } else {
-                        guard continueIfCurrentToolChainSession(draftFallback: fallbackNormalizedDraft) else { return }
+                        guard continueIfCurrentToolChainSession(
+                            targetMessageIndex: followUpIndex,
+                            draftFallback: fallbackNormalizedDraft
+                        ) else { return }
                         finalAnswer = cleaned
                         finalToolName = followUpToolName
                         finalToolResultSummary = canonicalResult.summary
@@ -1016,7 +1060,10 @@ extension AgentEngine {
                         images: images,
                         turnContext: turnContext
                     )
-                    guard continueIfCurrentToolChainSession(draftFallback: finalizedAnswer) else { return }
+                    guard continueIfCurrentToolChainSession(
+                        targetMessageIndex: followUpIndex,
+                        draftFallback: finalizedAnswer
+                    ) else { return }
                     guard updateMessageContentIfCurrent(at: followUpIndex, content: finalizedAnswer) else { return }
                 }
                 finishTurnIfCurrentToolChainSession()

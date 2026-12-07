@@ -106,6 +106,33 @@ public enum LiveLandSkillPromptPolicy {
         }
         return "未完成\n\(normalized)"
     }
+
+    /// 切入后台前判定是否需要登记回前台待恢复的 GPU 主后端：
+    /// - 主后端明确处于就绪态或切换目标态时，仅依据主后端本身是否为 `"gpu"` 判定，
+    ///   防止“CPU 主后端 + 视觉多模态 GPU”被误记为 `"gpu"` 导致回前台擅自强切用户后端；
+    /// - 处于 `.loading` / `.generating` 过渡态时，若协调器提供了权威 `activePrimaryBackend`（正在加载或进入生成前的主后端），
+    ///   严格以权威主后端为准，既防止 CPU 主后端因视觉 GPU + 未生效的 GPU 偏好被误判，也避免 GPU 加载初期尚未点亮 `usesMetalGPU` 时漏记；
+    /// - 其余过渡态（或未提供权威主后端时）仅在用户偏好主后端确为 `"gpu"` 且当前占用 Metal GPU 时登记 `"gpu"`。
+    public static func preBackgroundBackendToRestore(
+        sessionState: RuntimeSessionState,
+        activePrimaryBackend: String? = nil,
+        preferredBackend: String,
+        usesMetalGPU: Bool
+    ) -> String? {
+        switch sessionState {
+        case .ready(_, let backend):
+            return backend == "gpu" ? "gpu" : nil
+        case .switching(_, let to):
+            return to.backend == "gpu" ? "gpu" : nil
+        case .loading, .generating:
+            if let activePrimaryBackend {
+                return activePrimaryBackend == "gpu" ? "gpu" : nil
+            }
+            return (preferredBackend == "gpu" && usesMetalGPU) ? "gpu" : nil
+        default:
+            return (preferredBackend == "gpu" && usesMetalGPU) ? "gpu" : nil
+        }
+    }
 }
 
 // MARK: - LiveAudioIOConfiguration 不可变配置模型

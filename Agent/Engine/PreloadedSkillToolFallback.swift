@@ -413,12 +413,14 @@ extension AgentEngine {
             allowedToolNames: scopedToolNames,
             turnContext: turnContext
         )
+        let safeFallbackDraft = sanitizeUserVisibleAbortDraft(fallbackText)
+        let isMemoryPressureTurn = coordinator.currentTransaction?.terminationReason == .memoryPressure
         guard !Task.isCancelled else {
             if sessionStore.currentSessionID == fallbackSessionID {
                 settleAbortedHeadlessTurnIfNeeded(
                     for: turnContext,
                     targetMessageIndex: msgIndex,
-                    draftFallback: fallbackText
+                    draftFallback: (!isMemoryPressureTurn && !safeFallbackDraft.isEmpty) ? safeFallbackDraft : nil
                 )
             }
             abandonTurnIfOwner(turnContext, reason: "preloaded_fallback_task_cancelled")
@@ -436,7 +438,7 @@ extension AgentEngine {
             settleAbortedHeadlessTurnIfNeeded(
                 for: turnContext,
                 targetMessageIndex: msgIndex,
-                draftFallback: isCancelledTurn ? fallbackText : nil
+                draftFallback: (isCancelledTurn && !safeFallbackDraft.isEmpty) ? safeFallbackDraft : nil
             )
             abandonTurnIfOwner(turnContext, reason: "preloaded_fallback_turn_inactive")
             return

@@ -30,8 +30,6 @@ public final class BindingStore {
     private let defaults: UserDefaults
     private let credentialStore: any CredentialStoring
     private let operationLock = NSLock()
-    /// 记录最近一次读取因锁屏等瞬态错误未能水合密钥的 macID，防止解锁瞬间回写空 secret 触发 TOCTOU 误删。
-    private var transientlyUnavailableMacIDs: Set<String> = []
 
     public init(
         defaults: UserDefaults = .standard,
@@ -64,7 +62,6 @@ public final class BindingStore {
             case .value(let secret) where !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                 let cleanSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
                 binding.secret = cleanSecret
-                transientlyUnavailableMacIDs.remove(binding.macID)
                 if !stored.secret.isEmpty {
                     needsScrub = true
                 }
@@ -79,18 +76,15 @@ public final class BindingStore {
                     )
                     binding.secret = legacySecret
                     if saved {
-                        transientlyUnavailableMacIDs.remove(binding.macID)
                         needsScrub = true
                     } else {
                         unmigratedSecrets[binding.macID] = stored.secret
                     }
                 } else {
                     binding.secret = stored.secret == Self.pendingHandshakeSentinel ? Self.pendingHandshakeSentinel : ""
-                    transientlyUnavailableMacIDs.insert(binding.macID)
                 }
 
             case .itemNotFound, .value:
-                transientlyUnavailableMacIDs.remove(binding.macID)
                 let legacySecret = stored.secret.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !legacySecret.isEmpty && legacySecret != Self.pendingHandshakeSentinel {
                     let saved = credentialStore.save(
@@ -129,7 +123,6 @@ public final class BindingStore {
 
         let rawBefore = rawStoredBindings() ?? []
         let previousStoredSecret = rawBefore.first(where: { $0.macID == binding.macID })?.secret ?? ""
-        let wasTransientBeforeSave = transientlyUnavailableMacIDs.contains(binding.macID)
 
         var list = allUnlocked().filter { $0.macID != binding.macID }
         let rawAfterAll = rawStoredBindings() ?? []
@@ -143,22 +136,11 @@ public final class BindingStore {
             // 握手挂起态仅保存占位标记，绝不触碰或误删钥匙串中可能已存在的正式凭证。
             preservedSecrets[binding.macID] = Self.pendingHandshakeSentinel
         } else if secret.isEmpty {
-            let isStillTransient = transientlyUnavailableMacIDs.contains(binding.macID)
-            if wasTransientBeforeSave || isStillTransient {
-                // 锁屏期间读出的空 secret 回写（含解锁瞬间及并发局域网端点自愈的连续多次回写）：
-                // 严禁删除钥匙串真实凭证，且在操作级互斥锁内原子恢复瞬态保护标记，杜绝并发自愈回写误删。
-                transientlyUnavailableMacIDs.insert(binding.macID)
-            } else if case .transientError = credentialStore.loadResult(
-                service: KeychainServiceNames.remoteBindings,
-                account: binding.macID
-            ) {
-                // 当前钥匙串瞬态不可达时不盲目删除，并记入瞬态保护集合。
-                transientlyUnavailableMacIDs.insert(binding.macID)
-            } else {
-                credentialStore.delete(
-                    service: KeychainServiceNames.remoteBindings,
-                    account: binding.macID
-                )
+            // 空 secret 调用 save(_:) 仅更新非秘密元数据（endpoint/name 等），严禁借空密钥删除钥匙串已有正式凭证或抹除待握手/未迁移明文状态；
+            // 删除绑定与钥匙串凭证统一且唯一走 remove(macID:)，从根源消除跨解锁窗口的旧快照回写误删风险。
+            if let existingPlaintextOrSentinel = rawAfterAll.first(where: { $0.macID == binding.macID })?.secret,
+               !existingPlaintextOrSentinel.isEmpty {
+                preservedSecrets[binding.macID] = existingPlaintextOrSentinel
             }
         } else {
             let saved = credentialStore.save(
@@ -166,9 +148,7 @@ public final class BindingStore {
                 service: KeychainServiceNames.remoteBindings,
                 account: binding.macID
             )
-            if saved {
-                transientlyUnavailableMacIDs.remove(binding.macID)
-            } else {
+            if !saved {
                 // 无论是新配对首次写入失败还是历史明文迁移失败，均保底暂存非空令牌防止静默丢失。
                 preservedSecrets[binding.macID] = !secret.isEmpty ? secret : previousStoredSecret
             }
@@ -181,7 +161,6 @@ public final class BindingStore {
         operationLock.lock()
         defer { operationLock.unlock() }
 
-        transientlyUnavailableMacIDs.remove(macID)
         let remaining = allUnlocked().filter { $0.macID != macID }
         let rawRemaining = rawStoredBindings() ?? []
         var preservedSecrets: [String: String] = [:]

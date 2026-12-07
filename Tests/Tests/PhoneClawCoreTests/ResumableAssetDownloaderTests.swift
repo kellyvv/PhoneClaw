@@ -313,4 +313,204 @@ final class ResumableAssetDownloaderTests: XCTestCase {
             "Downloader should keep metadata-free partials and try another source when one source ignores Range"
         )
     }
+
+    func testRemainingExpectedBytesIgnoresStaleResumeBytesWhenPartialExists() async throws {
+        let manifestStore = DownloadManifestStore(rootDirectory: modelsDirectory)
+        let downloader = ResumableAssetDownloader(
+            manifestStore: manifestStore,
+            urlSession: urlSession,
+            backgroundSession: backgroundSession
+        )
+
+        let now = Date(timeIntervalSince1970: 1_777_000_000)
+        let expectedSize: Int64 = 1_000_000
+        let partialSize = 100_000
+        let staleResumeDownloaded: Int64 = 900_000
+
+        // 场景 1：.part (100KB) 与残留 .resumeData (历史记录 900KB) 并存时，
+        // 实际下载路径会忽略 .resumeData 并从 100KB 走 Range 续传 + 临时文件双倍合并，
+        // 峰值空间必须严格按 2 * (1_000_000 - 100_000) = 1_800_000 核算，严禁被 900KB 低估为 200KB。
+        let assetIDBoth = "fixture-space-partial-and-resume"
+        let fileName = "weights.bin"
+        let partialURL = try await manifestStore.partialFileURL(for: assetIDBoth, relativePath: fileName)
+        let resumeURL = try await manifestStore.resumeDataURL(for: assetIDBoth, relativePath: fileName)
+        try Data(repeating: 0x11, count: partialSize).write(to: partialURL)
+        try Data(repeating: 0x22, count: 512).write(to: resumeURL)
+
+        let manifestBoth = DownloadManifest(
+            assetID: assetIDBoth,
+            createdAt: now,
+            updatedAt: now,
+            files: [
+                DownloadManifestFile(
+                    relativePath: fileName,
+                    state: .paused,
+                    downloadedBytes: staleResumeDownloaded,
+                    expectedBytes: expectedSize,
+                    selectedSourceLabel: "fixture",
+                    metadata: nil
+                )
+            ]
+        )
+        let assetBoth = DownloadAsset(
+            id: assetIDBoth,
+            displayName: "Space Both",
+            destinationDirectory: modelsDirectory,
+            files: [
+                DownloadFile(
+                    relativePath: fileName,
+                    expectedSize: expectedSize,
+                    sources: [DownloadFile.Source(label: "fixture", url: MockDownloadURLProtocol.url)]
+                )
+            ]
+        )
+
+        let requiredWhenBothExist = try await downloader.remainingExpectedBytes(for: assetBoth, manifest: manifestBoth)
+        XCTAssertEqual(
+            requiredWhenBothExist,
+            (expectedSize - Int64(partialSize)) * 2,
+            ".part 与 .resumeData 并存时必须按 partialBytes 计算剩余空间与 Range 合并双倍峰值"
+        )
+
+        // 场景 2：无 .part 仅有 .resumeData 时，走 URLSession resumeData 续传，无 Range 合并峰值，按历史进度抵扣为 100KB。
+        try FileManager.default.removeItem(at: partialURL)
+        let requiredWhenResumeOnly = try await downloader.remainingExpectedBytes(for: assetBoth, manifest: manifestBoth)
+        XCTAssertEqual(
+            requiredWhenResumeOnly,
+            expectedSize - staleResumeDownloaded,
+            "仅存在 .resumeData 且无 .part 时应按历史进度抵扣剩余空间"
+        )
+
+        // 场景 3：异常超长脏 .part (partialBytes > expected) 会重置重下，不复用已占空间。
+        try Data(repeating: 0x33, count: Int(expectedSize) + 128).write(to: partialURL)
+        let requiredWhenOversizedPartial = try await downloader.remainingExpectedBytes(for: assetBoth, manifest: manifestBoth)
+        XCTAssertEqual(
+            requiredWhenOversizedPartial,
+            expectedSize,
+            "超过期望大小的异常脏 .part 必须按完整大小重新核算所需空间"
+        )
+    }
+
+    func testFinalizeRecoveredPartialRejectsExecutableMagicAndDeletesResumeData() async throws {
+        let manifestStore = DownloadManifestStore(rootDirectory: modelsDirectory)
+        let downloader = ResumableAssetDownloader(
+            manifestStore: manifestStore,
+            urlSession: urlSession,
+            backgroundSession: backgroundSession
+        )
+
+        let now = Date(timeIntervalSince1970: 1_777_000_000)
+        let assetID = "fixture-recovered-macho"
+        let fileName = "poisoned.bin"
+        let expectedSize: Int64 = 4096
+
+        let partialURL = try await manifestStore.partialFileURL(for: assetID, relativePath: fileName)
+        let resumeURL = try await manifestStore.resumeDataURL(for: assetID, relativePath: fileName)
+        var evilData = Data([0xCF, 0xFA, 0xED, 0xFE])
+        evilData.append(Data(repeating: 0x00, count: Int(expectedSize) - evilData.count))
+        try evilData.write(to: partialURL)
+        try Data("stale-resume-blob".utf8).write(to: resumeURL)
+
+        try await manifestStore.writeManifest(
+            DownloadManifest(
+                assetID: assetID,
+                createdAt: now,
+                updatedAt: now,
+                files: [
+                    DownloadManifestFile(
+                        relativePath: fileName,
+                        state: .downloading,
+                        downloadedBytes: expectedSize,
+                        expectedBytes: expectedSize,
+                        selectedSourceLabel: "fixture",
+                        metadata: nil
+                    )
+                ]
+            ),
+            for: assetID
+        )
+
+        let asset = DownloadAsset(
+            id: assetID,
+            displayName: "Poisoned Partial",
+            destinationDirectory: modelsDirectory,
+            files: [
+                DownloadFile(
+                    relativePath: fileName,
+                    expectedSize: expectedSize,
+                    sources: [DownloadFile.Source(label: "fixture", url: MockDownloadURLProtocol.url)]
+                )
+            ]
+        )
+
+        do {
+            _ = try await downloader.download(asset: asset)
+            XCTFail("含原生可执行魔数的完整冷恢复分片必须被拒绝")
+        } catch let failure as DownloadFailure {
+            guard case .invalidResponse = failure else {
+                return XCTFail("预期抛出 DownloadFailure.invalidResponse，实际得到: \(failure)")
+            }
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path), "魔数拦截后必须删除已污染的 .part")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resumeURL.path), "魔数拦截后必须同步删除同文件 .resumeData")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDirectory.appendingPathComponent(fileName).path))
+        let resetManifest = try await manifestStore.readManifest(for: assetID)
+        XCTAssertEqual(
+            resetManifest?.files.first(where: { $0.relativePath == fileName })?.downloadedBytes,
+            0,
+            "完整冷恢复分片魔数拦截后必须同步归零 manifest 已下载字节数"
+        )
+    }
+
+    func testLiveDownloadExecutableMagicRejectsAndResetsManifestProgress() async throws {
+        let manifestStore = DownloadManifestStore(rootDirectory: modelsDirectory)
+        let downloader = ResumableAssetDownloader(
+            manifestStore: manifestStore,
+            urlSession: urlSession,
+            backgroundSession: backgroundSession
+        )
+
+        let assetID = "fixture-live-elf"
+        let fileName = "live-poisoned.bin"
+        var evilPayload = Data([0x7F, 0x45, 0x4C, 0x46])
+        evilPayload.append(Data(repeating: 0x2A, count: 4092))
+        MockDownloadURLProtocol.payload = evilPayload
+
+        let partialURL = try await manifestStore.partialFileURL(for: assetID, relativePath: fileName)
+        let resumeURL = try await manifestStore.resumeDataURL(for: assetID, relativePath: fileName)
+        try Data("stale-live-resume".utf8).write(to: resumeURL)
+
+        let asset = DownloadAsset(
+            id: assetID,
+            displayName: "Live Poisoned",
+            destinationDirectory: modelsDirectory,
+            files: [
+                DownloadFile(
+                    relativePath: fileName,
+                    expectedSize: Int64(evilPayload.count),
+                    sources: [DownloadFile.Source(label: "fixture", url: MockDownloadURLProtocol.url)]
+                )
+            ]
+        )
+
+        do {
+            _ = try await downloader.download(asset: asset)
+            XCTFail("热下载返回原生 ELF 可执行魔数负载必须被拦截")
+        } catch let failure as DownloadFailure {
+            guard case .invalidResponse = failure else {
+                return XCTFail("预期抛出 DownloadFailure.invalidResponse，实际得到: \(failure)")
+            }
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path), "热下载魔数拦截后必须删除 .part")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resumeURL.path), "热下载魔数拦截后必须删除 .resumeData")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDirectory.appendingPathComponent(fileName).path))
+        let resetManifest = try await manifestStore.readManifest(for: assetID)
+        XCTAssertEqual(
+            resetManifest?.files.first(where: { $0.relativePath == fileName })?.downloadedBytes,
+            0,
+            "热下载魔数拦截落入失败持久化后，manifest 不得残留 100% 满字节进度"
+        )
+    }
 }
