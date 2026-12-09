@@ -86,6 +86,13 @@ class ToolRegistry {
 
     private let contractRegistry = ToolContractRegistry()
     private var tools: [String: RegisteredTool] = [:]
+    private let permissionOverrideLock = NSLock()
+    private var _permissionRequestOverride: (@Sendable (AppPermissionKind) async throws -> Bool)?
+
+    var permissionRequestOverride: (@Sendable (AppPermissionKind) async throws -> Bool)? {
+        get { permissionOverrideLock.withLock { _permissionRequestOverride } }
+        set { permissionOverrideLock.withLock { _permissionRequestOverride = newValue } }
+    }
 
     private init() {
         registerBuiltInTools()

@@ -32,6 +32,7 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
     private var _loadedModelIDs: [String] = []
     private var _preferredBackends: [String] = []
     private var _recordedPrompts: [String] = []
+    private var _recordedMultimodalCalls: [(prompt: String, systemPrompt: String, imageCount: Int, audioCount: Int)] = []
     private var _recordedLivePrompts: [(prompt: String, imageCount: Int, audioCount: Int)] = []
     private var _cancelCount: Int = 0
     private var _unloadCount: Int = 0
@@ -41,6 +42,7 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
     private var _loadHandler: ((_ modelID: String, _ backend: String) async throws -> Void)?
     private var _unloadAsyncHandler: (() async -> Void)?
     private var _generateHandler: ((_ prompt: String) -> AsyncThrowingStream<String, Error>)?
+    private var _generateMultimodalHandler: ((_ images: [CIImage], _ audios: [AudioInput], _ prompt: String, _ systemPrompt: String) -> AsyncThrowingStream<String, Error>)?
     private var _generateLiveHandler: ((_ prompt: String, _ images: [CIImage], _ audios: [AudioInput]) -> AsyncThrowingStream<String, Error>)?
 
     private var queuedResponses: [Result<[String], Error>] = []
@@ -116,6 +118,7 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
     var loadedModelIDs: [String] { lock.withLock { _loadedModelIDs } }
     var preferredBackends: [String] { lock.withLock { _preferredBackends } }
     var recordedPrompts: [String] { lock.withLock { _recordedPrompts } }
+    var recordedMultimodalCalls: [(prompt: String, systemPrompt: String, imageCount: Int, audioCount: Int)] { lock.withLock { _recordedMultimodalCalls } }
     var recordedLivePrompts: [(prompt: String, imageCount: Int, audioCount: Int)] { lock.withLock { _recordedLivePrompts } }
     var cancelCount: Int { lock.withLock { _cancelCount } }
     var unloadCount: Int { lock.withLock { _unloadCount } }
@@ -133,6 +136,10 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
     var generateHandler: ((_ prompt: String) -> AsyncThrowingStream<String, Error>)? {
         get { lock.withLock { _generateHandler } }
         set { lock.withLock { _generateHandler = newValue } }
+    }
+    var generateMultimodalHandler: ((_ images: [CIImage], _ audios: [AudioInput], _ prompt: String, _ systemPrompt: String) -> AsyncThrowingStream<String, Error>)? {
+        get { lock.withLock { _generateMultimodalHandler } }
+        set { lock.withLock { _generateMultimodalHandler = newValue } }
     }
     var generateLiveHandler: ((_ prompt: String, _ images: [CIImage], _ audios: [AudioInput]) -> AsyncThrowingStream<String, Error>)? {
         get { lock.withLock { _generateLiveHandler } }
@@ -228,11 +235,18 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
         prompt: String,
         systemPrompt: String
     ) -> AsyncThrowingStream<String, Error> {
-        let handler = lock.withLock { () -> ((String) -> AsyncThrowingStream<String, Error>)? in
+        let handlers = lock.withLock { () -> (
+            ((_ images: [CIImage], _ audios: [AudioInput], _ prompt: String, _ systemPrompt: String) -> AsyncThrowingStream<String, Error>)?,
+            ((String) -> AsyncThrowingStream<String, Error>)?
+        ) in
             _recordedPrompts.append(prompt)
-            return _generateHandler
+            _recordedMultimodalCalls.append((prompt, systemPrompt, images.count, audios.count))
+            return (_generateMultimodalHandler, _generateHandler)
         }
-        if let handler {
+        if let mmHandler = handlers.0 {
+            return mmHandler(images, audios, prompt, systemPrompt)
+        }
+        if let handler = handlers.1 {
             return handler(prompt)
         }
         return dequeueStream()

@@ -35,15 +35,21 @@ enum LiveDownloadPlanner {
     ]
     private static let treeRequestTimeout: TimeInterval = 12
 
-    static func makePlans(for assets: [LiveModelAsset]) async throws -> [LiveAssetDownloadPlan] {
+    static func makePlans(
+        for assets: [LiveModelAsset],
+        session: URLSession = .shared
+    ) async throws -> [LiveAssetDownloadPlan] {
         var plans: [LiveAssetDownloadPlan] = []
         for asset in assets {
-            plans.append(try await makePlan(for: asset))
+            plans.append(try await makePlan(for: asset, session: session))
         }
         return plans
     }
 
-    static func makePlan(for asset: LiveModelAsset) async throws -> LiveAssetDownloadPlan {
+    static func makePlan(
+        for asset: LiveModelAsset,
+        session: URLSession = .shared
+    ) async throws -> LiveAssetDownloadPlan {
         // Baked manifest → 直连下载, 跳过 tree API (跟 LLM ModelDownloader 一致)。
         // 中英文/VAD 资产都在我们自己的 LIVE 仓库里有固定清单, 直接走:
         // ModelScope(kilywei/LIVE) → HuggingFace(kellyxiaowei/LIVE)。
@@ -56,6 +62,7 @@ enum LiveDownloadPlanner {
                     size: entry.expectedSize
                 )
             }
+            try validateRequiredLocalFiles(asset, scoped: scoped)
             try assertNoNativeBinaryDownloads(asset: asset, scoped: scoped)
             let downloadFiles = scoped.map { entry in
                 DownloadFile(
@@ -75,14 +82,18 @@ enum LiveDownloadPlanner {
                 // 1. 拉 repo tree (full repo paths, 包含可能的 prefix)
                 // 2. 用 LiveModelDefinition.localPath(...) 把每个 entry 映射成 (remote, local) tuple,
                 //    不在 prefix 范围内的返回 nil 被过滤掉
-                // 3. 应用 excludePatterns (按 remote path 判断 — patterns 是 repo 相对的)
+                // 3. 应用 excludePatterns / requiredFiles 白名单（按剥离 prefix 后的 local 路径判断）
                 // 4. validateRequiredFiles 用 local path 校验 (asset.requiredFiles 是 local 相对)
-                let scoped: [(remote: String, local: String, size: Int64?)] = try await fetchTree(host: host, repo: asset.repositoryID)
+                let scoped: [(remote: String, local: String, size: Int64?)] = try await fetchTree(
+                    host: host,
+                    repo: asset.repositoryID,
+                    session: session
+                )
                     .compactMap { repoFile -> (remote: String, local: String, size: Int64?)? in
                         guard let local = LiveModelDefinition.localPath(forRepository: repoFile.path, in: asset) else {
                             return nil
                         }
-                        guard LiveModelDefinition.shouldDownload(repoFile.path, for: asset) else {
+                        guard LiveModelDefinition.shouldDownload(local, for: asset) else {
                             return nil
                         }
                         return (remote: repoFile.path, local: local, size: repoFile.size)
@@ -178,9 +189,13 @@ enum LiveDownloadPlanner {
         }
     }
 
-    private static func fetchTree(host: String, repo: String) async throws -> [RepositoryFile] {
+    private static func fetchTree(
+        host: String,
+        repo: String,
+        session: URLSession
+    ) async throws -> [RepositoryFile] {
         do {
-            let files = try await fetchTreeRecursiveQuery(host: host, repo: repo)
+            let files = try await fetchTreeRecursiveQuery(host: host, repo: repo, session: session)
             if !files.isEmpty {
                 return files
             }
@@ -193,18 +208,23 @@ enum LiveDownloadPlanner {
             repo: repo,
             path: "",
             depth: 0,
-            visitedDirectories: &visitedDirectories
+            visitedDirectories: &visitedDirectories,
+            session: session
         )
     }
 
     private static let maxDirectoryWalkDepth = 8
 
-    private static func fetchTreeRecursiveQuery(host: String, repo: String) async throws -> [RepositoryFile] {
+    private static func fetchTreeRecursiveQuery(
+        host: String,
+        repo: String,
+        session: URLSession
+    ) async throws -> [RepositoryFile] {
         guard let url = URL(string: "https://\(host)/api/models/\(repo)/tree/main?recursive=true") else {
             throw DownloadFailure.invalidURL("https://\(host)/api/models/\(repo)/tree/main?recursive=true")
         }
 
-        let items = try await fetchTreeItems(url: url)
+        let items = try await fetchTreeItems(url: url, session: session)
         return items.compactMap { item in
             guard item.type == "file" else { return nil }
             return RepositoryFile(path: item.path, size: item.size)
@@ -216,7 +236,8 @@ enum LiveDownloadPlanner {
         repo: String,
         path: String,
         depth: Int,
-        visitedDirectories: inout Set<String>
+        visitedDirectories: inout Set<String>,
+        session: URLSession
     ) async throws -> [RepositoryFile] {
         guard depth <= maxDirectoryWalkDepth else {
             throw DownloadFailure.invalidResponse("Repository directory nesting exceeded maximum depth (\(maxDirectoryWalkDepth)) at '\(path)'")
@@ -238,7 +259,7 @@ enum LiveDownloadPlanner {
             throw DownloadFailure.invalidURL(urlPath)
         }
 
-        let items = try await fetchTreeItems(url: url)
+        let items = try await fetchTreeItems(url: url, session: session)
         var files: [RepositoryFile] = []
         for item in items {
             guard DownloadPathSecurity.isValidRelativePath(item.path) else {
@@ -252,7 +273,8 @@ enum LiveDownloadPlanner {
                     repo: repo,
                     path: item.path,
                     depth: depth + 1,
-                    visitedDirectories: &visitedDirectories
+                    visitedDirectories: &visitedDirectories,
+                    session: session
                 )
                 files.append(contentsOf: subFiles)
             }
@@ -260,10 +282,10 @@ enum LiveDownloadPlanner {
         return files
     }
 
-    private static func fetchTreeItems(url: URL) async throws -> [TreeItem] {
+    private static func fetchTreeItems(url: URL, session: URLSession) async throws -> [TreeItem] {
         var request = URLRequest(url: url)
         request.timeoutInterval = treeRequestTimeout
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw DownloadFailure.invalidResponse("Missing HTTP response")
         }

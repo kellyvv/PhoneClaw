@@ -81,10 +81,10 @@ extension ChatImageAttachment {
 extension ChatAudioAttachment {
     init?(snapshot: AudioCaptureSnapshot) {
         guard snapshot.sampleRate > 0,
-              (!snapshot.pcm.isEmpty || snapshot.rawFileData != nil) else { return nil }
+              (!snapshot.pcm.isEmpty || (snapshot.rawFileData?.isEmpty == false)) else { return nil }
         let wavBytes: Data
         let waveformValues: [Float]
-        if let rawData = snapshot.rawFileData {
+        if let rawData = snapshot.rawFileData, !rawData.isEmpty {
             wavBytes = rawData
             waveformValues = Array(repeating: Float(0.5), count: 36)
         } else {
@@ -106,7 +106,8 @@ extension ChatAudioAttachment {
     }
 
     var formattedDuration: String {
-        let totalSeconds = Int(duration.rounded())
+        let safeDuration = duration.isFinite ? max(0, duration) : 0
+        let totalSeconds = Int(safeDuration.rounded())
         if totalSeconds >= 60 {
             return "\(totalSeconds / 60)′\(String(format: "%02d", totalSeconds % 60))″"
         }

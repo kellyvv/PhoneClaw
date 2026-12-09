@@ -3,13 +3,25 @@ import PhoneClawCore
 
 @MainActor
 final class LiveLandVoiceRuntime {
-    private static let shortPromptDwell: Duration = .milliseconds(Int(LiveLandSkillPromptPolicy.shortPromptDwellSeconds * 1000))
-    private static let resultDwell: Duration = .seconds(Int(LiveLandSkillPromptPolicy.resultDwellSeconds))
-    private static let acceptedPromptDelay: Duration = .milliseconds(Int(LiveLandSkillPromptPolicy.acceptedPromptDelaySeconds * 1000))
-    private static let skillPromptMinimumDwellSeconds: TimeInterval = LiveLandSkillPromptPolicy.minimumDwellSeconds
-    private static let startupConfirmationDwell: Duration = .milliseconds(900)
+    struct DwellTimings: Sendable {
+        let shortPromptDwell: Duration
+        let resultDwell: Duration
+        let acceptedPromptDelay: Duration
+        let minimumDwellSeconds: TimeInterval
+        let startupConfirmationDwell: Duration
+        let backgroundGPULaunchWaitTimeout: TimeInterval
 
-    private enum Phase {
+        static let production = DwellTimings(
+            shortPromptDwell: .milliseconds(Int(LiveLandSkillPromptPolicy.shortPromptDwellSeconds * 1000)),
+            resultDwell: .seconds(Int(LiveLandSkillPromptPolicy.resultDwellSeconds)),
+            acceptedPromptDelay: .milliseconds(Int(LiveLandSkillPromptPolicy.acceptedPromptDelaySeconds * 1000)),
+            minimumDwellSeconds: LiveLandSkillPromptPolicy.minimumDwellSeconds,
+            startupConfirmationDwell: .milliseconds(900),
+            backgroundGPULaunchWaitTimeout: 0.45
+        )
+    }
+
+    enum Phase: Equatable {
         case idle
         case starting
         case listening
@@ -26,31 +38,61 @@ final class LiveLandVoiceRuntime {
     var onResultChanged: ((String) -> Void)?
     var onDismissRequested: (() -> Void)?
 
+    var asrTranscribeOverride: (([Float]) async -> String)?
+    var asrBeginStreamingOverride: (() -> Void)?
+    var asrAppendStreamingOverride: (([Float]) -> ASRService.StreamingResult)?
+    var asrEndStreamingOverride: (() -> ASRService.StreamingResult)?
+    var asrCancelStreamingOverride: (() -> Void)?
+    var onLiveActivityEventForTesting: ((String, String, String?) -> Void)?
+
     private let liveActivity = LiveLandActivityBridge()
-    private let backgroundContinuation = LiveLandBackgroundContinuation.shared
+    private let backgroundContinuation: LiveLandBackgroundContinuation
     private let skillPromptHaptics = LiveLandSkillPromptHaptics()
     private let vad = VADService(logTag: "[LiveLandVAD]")
     private let asr = ASRService()
-    private let turnController = VoiceTurnController()
+    private let turnController: VoiceTurnController
+    private let timings: DwellTimings
     private weak var agentEngine: AgentEngine?
     private var audioIO: LiveAudioIO?
-    private var phase: Phase = .idle
-    private var turnGeneration: UInt64 = 0
+    private(set) var phase: Phase = .idle
+    private(set) var turnGeneration: UInt64 = 0
     private var listeningRefreshTask: Task<Void, Never>?
     private var dismissalTask: Task<Void, Never>?
     private var backgroundPreparationTask: Task<Bool, Never>?
-    private var preLiveLandBackend: String?
+    private(set) var preLiveLandBackend: String?
     private var hasLiveActivitySession = false
-    private var isAppInBackground = false
+    private(set) var isAppInBackground = false
     private var isStreamingASRTurnActive = false
     private var streamingTranscript = ""
     private var streamingPartialRevisionCount = 0
-    private var liveActivitySkillSignalSeen = false
-    private var hasVisibleSkillPresentation = false
+    private(set) var liveActivitySkillSignalSeen = false
+    private(set) var hasVisibleSkillPresentation = false
     private var pendingSkillPrompt: SkillPrompt?
     private var skillPromptTask: Task<Void, Never>?
     private var visibleSkillPromptStartedAt: Date?
-    private var isRunning = false
+    private(set) var isRunning = false
+
+    init(
+        backgroundContinuation: LiveLandBackgroundContinuation = .shared,
+        turnController: VoiceTurnController = VoiceTurnController(),
+        timings: DwellTimings = .production
+    ) {
+        self.backgroundContinuation = backgroundContinuation
+        self.turnController = turnController
+        self.timings = timings
+    }
+
+    func activateListeningForTesting(agentEngine: AgentEngine?) {
+        self.agentEngine = agentEngine
+        isRunning = true
+        isAppInBackground = false
+        liveActivitySkillSignalSeen = false
+        hasVisibleSkillPresentation = false
+        preLiveLandBackend = nil
+        resetSkillPromptState()
+        wireCallbacks()
+        phase = .listening
+    }
 
     func start(agentEngine: AgentEngine) async {
         guard !isRunning else { return }
@@ -228,7 +270,7 @@ final class LiveLandVoiceRuntime {
         }
     }
 
-    private func handleSpeechStart() {
+    func handleSpeechStart() {
         guard isRunning else { return }
         switch phase {
         case .listening, .recording:
@@ -238,13 +280,13 @@ final class LiveLandVoiceRuntime {
         }
     }
 
-    private func handleSpeechEnd(_ samples: [Float]) {
+    func handleSpeechEnd(_ samples: [Float]) {
         guard isRunning else { return }
         guard phase == .recording else { return }
         turnController.handleSpeechEnd(samples: samples)
     }
 
-    private func handleTurnStarted() async {
+    func handleTurnStarted() async {
         guard isRunning else { return }
         listeningRefreshTask?.cancel()
         listeningRefreshTask = nil
@@ -260,7 +302,7 @@ final class LiveLandVoiceRuntime {
         setResult("")
     }
 
-    private func handleTurnConfirmed(_ samples: [Float]) async {
+    func handleTurnConfirmed(_ samples: [Float]) async {
         guard isRunning else { return }
         let streamingTranscript = finishStreamingASRTurn()
         turnGeneration &+= 1
@@ -270,16 +312,16 @@ final class LiveLandVoiceRuntime {
         await processAudio(samples, generation: generation, streamingTranscript: streamingTranscript)
     }
 
-    private func handleTurnCancelled() async {
+    func handleTurnCancelled() async {
         guard isRunning else { return }
         cancelStreamingASRTurn()
         returnToListeningSilently()
     }
 
-    private func handleSpeechChunk(_ chunk: [Float]) async {
+    func handleSpeechChunk(_ chunk: [Float]) async {
         guard isRunning, phase == .recording, isStreamingASRTurnActive else { return }
 
-        let result = asr.appendStreaming(samples: chunk)
+        let result = asrAppendStreamingOverride?(chunk) ?? asr.appendStreaming(samples: chunk)
         let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text != streamingTranscript else { return }
 
@@ -294,7 +336,7 @@ final class LiveLandVoiceRuntime {
         }
     }
 
-    private func processAudio(
+    func processAudio(
         _ samples: [Float],
         generation: UInt64,
         streamingTranscript: String
@@ -302,8 +344,13 @@ final class LiveLandVoiceRuntime {
         let partialTranscript = streamingTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let asrStart = CFAbsoluteTimeGetCurrent()
         print("[LiveLand] ASR full-turn start: \(samples.count) samples (\(String(format: "%.2f", Double(samples.count) / 16000.0))s)")
-        let finalTranscript = await asr.transcribe(samples: samples)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFinalTranscript: String
+        if let override = asrTranscribeOverride {
+            rawFinalTranscript = await override(samples)
+        } else {
+            rawFinalTranscript = await asr.transcribe(samples: samples)
+        }
+        let finalTranscript = rawFinalTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let asrMs = (CFAbsoluteTimeGetCurrent() - asrStart) * 1000
         let transcript = finalTranscript.isEmpty ? partialTranscript : finalTranscript
         print("[LiveLand] ASR full-turn done: \(String(format: "%.0f", asrMs))ms, final=\"\(finalTranscript)\", partial=\"\(partialTranscript)\", using=\"\(transcript)\"")
@@ -324,7 +371,7 @@ final class LiveLandVoiceRuntime {
             let message = "LiveLand 尚未连接到 PhoneClaw Agent。"
             await showFinalResult(message, success: false, status: message)
             phase = .listening
-            scheduleListeningRefresh(after: generation, delay: Self.resultDwell)
+            scheduleListeningRefresh(after: generation, delay: timings.resultDwell)
             return
         }
 
@@ -334,7 +381,7 @@ final class LiveLandVoiceRuntime {
                 let message = "LiveLand 后台语音运行无法切换到 CPU backend，请稍后再试。"
                 await showFinalResult(message, success: false, status: message)
                 phase = .listening
-                scheduleListeningRefresh(after: generation, delay: Self.resultDwell)
+                scheduleListeningRefresh(after: generation, delay: timings.resultDwell)
                 return
             }
         }
@@ -365,7 +412,7 @@ final class LiveLandVoiceRuntime {
             toolName: result.toolName
         )
         phase = .listening
-        scheduleListeningRefresh(after: generation, delay: Self.resultDwell)
+        scheduleListeningRefresh(after: generation, delay: timings.resultDwell)
     }
 
     private func showFinalResult(
@@ -381,6 +428,7 @@ final class LiveLandVoiceRuntime {
         hasVisibleSkillPresentation = true
         visibleSkillPromptStartedAt = nil
 
+        onLiveActivityEventForTesting?("result", resultDialog, toolName)
         _ = await liveActivity.presentTransientResult(
             headline: "LiveLand",
             detail: resultDialog,
@@ -398,13 +446,17 @@ final class LiveLandVoiceRuntime {
         streamingTranscript = ""
         streamingPartialRevisionCount = 0
         isStreamingASRTurnActive = true
-        asr.beginStreaming()
+        if let override = asrBeginStreamingOverride {
+            override()
+        } else {
+            asr.beginStreaming()
+        }
         print("[LiveLand] ASR streaming start")
     }
 
     private func finishStreamingASRTurn() -> String {
         guard isStreamingASRTurnActive else { return streamingTranscript }
-        let result = asr.endStreaming()
+        let result = asrEndStreamingOverride?() ?? asr.endStreaming()
         let final = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !final.isEmpty {
             streamingTranscript = final
@@ -417,14 +469,18 @@ final class LiveLandVoiceRuntime {
 
     private func cancelStreamingASRTurn() {
         guard isStreamingASRTurnActive || !streamingTranscript.isEmpty else { return }
-        asr.cancelStreaming()
+        if let override = asrCancelStreamingOverride {
+            override()
+        } else {
+            asr.cancelStreaming()
+        }
         isStreamingASRTurnActive = false
         streamingTranscript = ""
         streamingPartialRevisionCount = 0
         print("[LiveLand] ASR streaming cancelled")
     }
 
-    private func scheduleSkillPrompt(for event: AgentActivityEvent, generation: UInt64) async {
+    func scheduleSkillPrompt(for event: AgentActivityEvent, generation: UInt64) async {
         guard isRunning,
               phase == .processing,
               turnGeneration == generation
@@ -452,8 +508,9 @@ final class LiveLandVoiceRuntime {
     private func scheduleAcceptedPrompt(_ prompt: SkillPrompt, generation: UInt64) {
         cancelPendingSkillPrompt()
         pendingSkillPrompt = prompt
+        let delay = timings.acceptedPromptDelay
         skillPromptTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.acceptedPromptDelay)
+            try? await Task.sleep(for: delay)
             guard let self,
                   !Task.isCancelled,
                   self.pendingSkillPrompt == prompt
@@ -488,6 +545,7 @@ final class LiveLandVoiceRuntime {
         if playHaptic {
             skillPromptHaptics.prepare()
         }
+        onLiveActivityEventForTesting?(prompt.phase, prompt.detail, prompt.toolName)
         await liveActivity.update(
             phase: prompt.phase,
             headline: "LiveLand",
@@ -513,10 +571,18 @@ final class LiveLandVoiceRuntime {
     }
 
     private func waitForVisibleSkillPromptMinimumDwell(generation: UInt64) async -> Bool {
-        let remaining = LiveLandSkillPromptPolicy.remainingDwellSeconds(
-            visibleStartedAt: visibleSkillPromptStartedAt,
-            now: Date()
-        )
+        let now = Date()
+        let remaining: TimeInterval
+        if timings.minimumDwellSeconds == LiveLandSkillPromptPolicy.minimumDwellSeconds {
+            remaining = LiveLandSkillPromptPolicy.remainingDwellSeconds(
+                visibleStartedAt: visibleSkillPromptStartedAt,
+                now: now
+            )
+        } else if let visibleSkillPromptStartedAt {
+            remaining = max(0, timings.minimumDwellSeconds - now.timeIntervalSince(visibleSkillPromptStartedAt))
+        } else {
+            remaining = 0
+        }
         if remaining > 0 {
             try? await Task.sleep(for: .milliseconds(Int(ceil(remaining * 1000))))
         }
@@ -524,7 +590,7 @@ final class LiveLandVoiceRuntime {
         return isRunning && phase == .processing && turnGeneration == generation
     }
 
-    private func skillPrompt(from event: AgentActivityEvent) -> SkillPrompt {
+    func skillPrompt(from event: AgentActivityEvent) -> LiveLandSkillPrompt {
         let mappedPhase: LiveLandActivityPhase
         switch event.phase {
         case .accepted: mappedPhase = .accepted
@@ -559,7 +625,7 @@ final class LiveLandVoiceRuntime {
             headline: "LiveLand",
             detail: "LiveLand 已启动"
         )
-        try? await Task.sleep(for: Self.startupConfirmationDwell)
+        try? await Task.sleep(for: timings.startupConfirmationDwell)
         guard isRunning, phase == .listening, turnGeneration == generation else { return }
         await updateListening()
     }
@@ -591,7 +657,7 @@ final class LiveLandVoiceRuntime {
         delay: Duration? = nil
     ) {
         listeningRefreshTask?.cancel()
-        let refreshDelay = delay ?? Self.shortPromptDwell
+        let refreshDelay = delay ?? timings.shortPromptDwell
         let liveActivity = self.liveActivity
         listeningRefreshTask = Task { [weak self, liveActivity] in
             try? await Task.sleep(for: refreshDelay)
@@ -663,7 +729,7 @@ final class LiveLandVoiceRuntime {
         }
     }
 
-    private func ensureRuntimeReadyForLiveLandAgent(agentEngine: AgentEngine) async -> Bool {
+    func ensureRuntimeReadyForLiveLandAgent(agentEngine: AgentEngine) async -> Bool {
         if let existingTask = backgroundPreparationTask {
             let prepared = await existingTask.value
             // 若在后台期间系统未授予或已收回 BGContinuedProcessingTask(.gpu) 续期，
@@ -678,10 +744,10 @@ final class LiveLandVoiceRuntime {
         return await activeTask.value
     }
 
-    private func prepareRuntimeForBackgroundLiveLand(agentEngine: AgentEngine) async -> Bool {
+    func prepareRuntimeForBackgroundLiveLand(agentEngine: AgentEngine) async -> Bool {
         guard isRunning else { return false }
         guard isAppInBackground else { return true }
-        let gpuGranted = await backgroundContinuation.waitForPendingGPULaunchIfNeeded(timeout: 0.45)
+        let gpuGranted = await backgroundContinuation.waitForPendingGPULaunchIfNeeded(timeout: timings.backgroundGPULaunchWaitTimeout)
         guard isRunning else { return false }
         guard isAppInBackground else { return true }
         let hasActiveGPU = gpuGranted || backgroundContinuation.isGPUContinuationActive
@@ -739,7 +805,7 @@ final class LiveLandVoiceRuntime {
         }
     }
 
-    private func restoreRuntimeAfterLiveLand(agentEngine: AgentEngine?) async {
+    func restoreRuntimeAfterLiveLand(agentEngine: AgentEngine?) async {
         guard let backend = preLiveLandBackend else { return }
         guard let agentEngine else {
             preLiveLandBackend = nil
@@ -789,7 +855,7 @@ final class LiveLandVoiceRuntime {
         await agentEngine.coordinator.cancelCurrentGeneration()
     }
 
-    private func summarize(messages: [ChatMessage]) -> LiveLandAgentResult {
+    func summarize(messages: [ChatMessage]) -> LiveLandAgentResult {
         if let error = messages.last(where: {
             $0.role == .system
                 && $0.skillName == nil
@@ -833,7 +899,7 @@ final class LiveLandVoiceRuntime {
         )
     }
 
-    private func islandResultDialog(for result: LiveLandAgentResult) -> String {
+    func islandResultDialog(for result: LiveLandAgentResult) -> String {
         LiveLandSkillPromptPolicy.formatResultDialog(result.dialog, success: result.success)
     }
 
@@ -849,13 +915,14 @@ final class LiveLandVoiceRuntime {
         onResultChanged?(value)
     }
 
-    private func normalizedForDialog(_ value: String) -> String {
+    func normalizedForDialog(_ value: String) -> String {
         value
             .replacingOccurrences(of: "\n\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func clipped(_ value: String, limit: Int) -> String {
+    func clipped(_ value: String, limit: Int) -> String {
+        guard limit > 0 else { return "" }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > limit else { return trimmed }
         return String(trimmed.prefix(limit - 1)) + "…"

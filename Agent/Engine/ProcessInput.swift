@@ -780,8 +780,13 @@ extension AgentEngine {
                                 cleanedDraft: cleaned,
                                 assistantSummary: imageFollowUpBridgeSummary,
                                 userQuestion: normalizedText,
-                                msgIndex: msgIndex
+                                msgIndex: msgIndex,
+                                turnContext: turnContext
                             )
+                            guard !Task.isCancelled, self.isCurrentTurnOwner(turnContext) else {
+                                self.finishTurn(context: turnContext)
+                                return
+                            }
                             if self.messages.indices.contains(msgIndex) {
                                 self.setStreamingMessageContent(
                                     at: msgIndex,

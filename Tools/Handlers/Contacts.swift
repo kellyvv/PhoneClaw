@@ -123,7 +123,7 @@ enum ContactsTools {
         return contacts
     }
 
-    private static func formattedContactName(_ contact: CNContact) -> String {
+    static func formattedContactName(_ contact: CNContact) -> String {
         let manual = [contact.familyName, contact.middleName, contact.givenName]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -145,7 +145,7 @@ enum ContactsTools {
         return tr("未命名联系人", "Unnamed contact", "名称未設定の連絡先")
     }
 
-    private static func contactSearchTexts(_ contact: CNContact) -> [String] {
+    static func contactSearchTexts(_ contact: CNContact) -> [String] {
         [
             formattedContactName(contact),
             contact.familyName,
@@ -159,7 +159,7 @@ enum ContactsTools {
         .filter { !$0.isEmpty }
     }
 
-    private static func relaxedSearchAliases(for raw: String) -> [String] {
+    static func relaxedSearchAliases(for raw: String) -> [String] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
@@ -185,14 +185,14 @@ enum ContactsTools {
         return Array(NSOrderedSet(array: aliases)) as? [String] ?? aliases
     }
 
-    fileprivate static func normalizedPhoneDigits(_ raw: String) -> String {
+    static func normalizedPhoneDigits(_ raw: String) -> String {
         raw.compactMap { character -> String? in
             guard let value = character.wholeNumberValue else { return nil }
             return String(value)
         }.joined()
     }
 
-    fileprivate static func displayPhoneNumber(_ raw: String) -> String {
+    static func displayPhoneNumber(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
@@ -200,6 +200,9 @@ enum ContactsTools {
         let localDigits: String
         if digits.count == 13, digits.hasPrefix("86") {
             localDigits = String(digits.dropFirst(2))
+        } else if trimmed.hasPrefix("+") {
+            // 非 +86 的国际号码（如 +1 (415) 555-0199）严禁按中国 11 位手机号重排
+            return trimmed
         } else {
             localDigits = digits
         }
@@ -214,7 +217,7 @@ enum ContactsTools {
         return trimmed
     }
 
-    fileprivate static func phoneMatches(_ stored: String, query: String) -> Bool {
+    static func phoneMatches(_ stored: String, query: String) -> Bool {
         let stored = stored.trimmingCharacters(in: .whitespacesAndNewlines)
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !stored.isEmpty, !query.isEmpty else { return false }
@@ -230,19 +233,19 @@ enum ContactsTools {
         return storedDigits.contains(queryDigits) || queryDigits.contains(storedDigits)
     }
 
-    private static func primaryPhone(_ contact: CNContact) -> String? {
+    static func primaryPhone(_ contact: CNContact) -> String? {
         contact.phoneNumbers
             .map { displayPhoneNumber($0.value.stringValue) }
             .first(where: { !$0.isEmpty })
     }
 
-    private static func primaryEmail(_ contact: CNContact) -> String? {
+    static func primaryEmail(_ contact: CNContact) -> String? {
         contact.emailAddresses
             .map { String($0.value).trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
     }
 
-    private static func contactSummaryDictionary(_ contact: CNContact) -> [String: Any] {
+    static func contactSummaryDictionary(_ contact: CNContact) -> [String: Any] {
         [
             "identifier": contact.identifier,
             "name": formattedContactName(contact),
@@ -252,7 +255,7 @@ enum ContactsTools {
         ]
     }
 
-    private static func contactSummaryText(_ contact: CNContact) -> String {
+    static func contactSummaryText(_ contact: CNContact) -> String {
         var parts = [formattedContactName(contact)]
         if let phone = primaryPhone(contact) {
             parts.append(tr("电话 \(phone)", "phone \(phone)", "電話 \(phone)"))
@@ -506,7 +509,7 @@ enum ContactsTools {
 
     #if os(iOS)
     /// 更新已有联系人姓名时保留未变更的姓氏拆分，避免按手机号补充字段时清空原有 familyName。
-    private static func applyUpdatedContactName(
+    static func applyUpdatedContactName(
         _ newName: String,
         to mutableContact: CNMutableContact,
         existing: CNContact
@@ -789,7 +792,7 @@ enum ContactsTools {
         #endif
     }
 
-    private static func contactsFailure(
+    static func contactsFailure(
         summary: String,
         detail: String,
         errorCode: String

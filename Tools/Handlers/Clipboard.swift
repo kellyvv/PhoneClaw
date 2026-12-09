@@ -8,7 +8,7 @@ import AppKit
 
 // MARK: - 剪贴板快照模型
 
-private enum ClipboardSnapshot: Sendable {
+enum ClipboardSnapshot: Equatable, Sendable {
     case empty
     case image(itemCount: Int)
     case url(preview: String, truncated: Bool)
@@ -20,8 +20,11 @@ private enum ClipboardSnapshot: Sendable {
 
 private enum SystemPasteboard {
     static func readSnapshot(maxPreviewChars: Int = 500) async -> ClipboardSnapshot {
+        if let override = ClipboardTools.readSnapshotOverride {
+            return await override(maxPreviewChars)
+        }
         #if canImport(UIKit)
-        await MainActor.run {
+        return await MainActor.run { () -> ClipboardSnapshot in
             let pasteboard = UIPasteboard.general
             if pasteboard.numberOfItems == 0 {
                 return .empty
@@ -42,7 +45,7 @@ private enum SystemPasteboard {
             return .unsupported(itemCount: pasteboard.numberOfItems)
         }
         #elseif canImport(AppKit)
-        await MainActor.run {
+        return await MainActor.run { () -> ClipboardSnapshot in
             let pb = NSPasteboard.general
             let types = pb.types ?? []
             if types.isEmpty {
@@ -68,6 +71,10 @@ private enum SystemPasteboard {
     }
 
     static func writeString(_ text: String) async {
+        if let override = ClipboardTools.writeStringOverride {
+            await override(text)
+            return
+        }
         #if canImport(UIKit)
         await MainActor.run {
             UIPasteboard.general.string = text
@@ -85,6 +92,20 @@ private enum SystemPasteboard {
 // MARK: - 剪贴板工具注册与响应格式化
 
 enum ClipboardTools {
+    private static let overrideLock = NSLock()
+    private static var _readSnapshotOverride: (@Sendable (Int) async -> ClipboardSnapshot)?
+    private static var _writeStringOverride: (@Sendable (String) async -> Void)?
+
+    static var readSnapshotOverride: (@Sendable (Int) async -> ClipboardSnapshot)? {
+        get { overrideLock.withLock { _readSnapshotOverride } }
+        set { overrideLock.withLock { _readSnapshotOverride = newValue } }
+    }
+
+    static var writeStringOverride: (@Sendable (String) async -> Void)? {
+        get { overrideLock.withLock { _writeStringOverride } }
+        set { overrideLock.withLock { _writeStringOverride = newValue } }
+    }
+
     private static let clipboardContract = PhoneGroundToolContract(
         evidenceTypes: [.clipboard],
         answerContract: .none,
@@ -142,7 +163,7 @@ enum ClipboardTools {
 
     // MARK: - 内部辅助方法
 
-    fileprivate static func textPreview(
+    static func textPreview(
         from text: String,
         maxCharacters: Int = 500
     ) -> (preview: String, truncated: Bool)? {
@@ -161,7 +182,7 @@ enum ClipboardTools {
         )
     }
 
-    private static func canonicalReadResult(from snapshot: ClipboardSnapshot) -> CanonicalToolResult {
+    static func canonicalReadResult(from snapshot: ClipboardSnapshot) -> CanonicalToolResult {
         switch snapshot {
         case let .text(preview, truncated):
             let suffix = truncated
@@ -241,7 +262,7 @@ enum ClipboardTools {
         }
     }
 
-    private static func canonicalWriteResult(text: String) -> CanonicalToolResult {
+    static func canonicalWriteResult(text: String) -> CanonicalToolResult {
         let summary = tr(
             "已复制到剪贴板。",
             "Copied to the clipboard.",

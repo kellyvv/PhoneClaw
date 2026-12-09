@@ -28,30 +28,63 @@ final class LiteRTModelStore: ModelInstaller {
     private var downloaderStorage: ResumableAssetDownloader?
     @ObservationIgnored
     private var manifestStoreStorage: DownloadManifestStore?
+    @ObservationIgnored
+    private let customModelsDirectory: URL?
+    @ObservationIgnored
+    private let defaults: UserDefaults
+    @ObservationIgnored
+    private let managedModels: [ModelDescriptor]
+    @ObservationIgnored
+    private let downloadSession: URLSession
+    @ObservationIgnored
+    private let backgroundSession: BackgroundDownloadSession
+    @ObservationIgnored
+    private let bundleLookup: (@Sendable (String, String) -> URL?)?
+    @ObservationIgnored
+    private var corruptObserver: NSObjectProtocol?
 
     // MARK: - Paths
 
-    nonisolated private var modelsDirectory: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent("models", isDirectory: true)
+    nonisolated var modelsDirectory: URL {
+        if let customModelsDirectory {
+            return customModelsDirectory
+        }
+        return ModelPaths.documentsRoot()
     }
 
     // MARK: - Init
 
-    init() {
+    init(
+        modelsDirectory: URL? = nil,
+        defaults: UserDefaults = .standard,
+        models: [ModelDescriptor] = ModelDescriptor.allModels,
+        registerBackgroundSession: Bool = true,
+        downloadSession: URLSession = .shared,
+        backgroundSession: BackgroundDownloadSession = .shared,
+        bundleLookup: (@Sendable (String, String) -> URL?)? = nil
+    ) {
+        self.customModelsDirectory = modelsDirectory
+        self.defaults = defaults
+        self.managedModels = models
+        self.downloadSession = downloadSession
+        self.backgroundSession = backgroundSession
+        self.bundleLookup = bundleLookup
+
         // 启动期一次性清理已下线的 V4.6 CoreML companion 残留 (~3 GB)。
         // 必须在 refreshInstallStates() 之前跑, 否则 installer 会把残留目录
         // 当成"已安装"算进状态里。详见 cleanupObsoleteCoreMLV46 doc。
         cleanupObsoleteCoreMLV46()
-        BackgroundDownloadSession.shared.registerManifestRoot(modelsDirectory)
-        BackgroundDownloadSession.shared.cancelOrphanedTasks()
+        if registerBackgroundSession {
+            BackgroundDownloadSession.shared.registerManifestRoot(self.modelsDirectory)
+            BackgroundDownloadSession.shared.cancelOrphanedTasks()
+        }
 
         refreshInstallStates()
 
         // 监听模型加载失败（文件损坏）→ 立即刷新安装状态。
         // queue: .main 保证 closure 在主线程执行, 用 assumeIsolated 把这个动态事实
         // 桥接给 Swift 的静态隔离检查 (class 现在是 @MainActor)。
-        NotificationCenter.default.addObserver(
+        corruptObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("LiteRTModelCorrupt"),
             object: nil,
             queue: .main
@@ -64,6 +97,12 @@ final class LiteRTModelStore: ModelInstaller {
                 }
                 self?.refreshInstallStates()
             }
+        }
+    }
+
+    deinit {
+        if let corruptObserver {
+            NotificationCenter.default.removeObserver(corruptObserver)
         }
     }
 
@@ -109,7 +148,7 @@ final class LiteRTModelStore: ModelInstaller {
     private static let obsoleteCoreMLZipFileName = "coreml_minicpmv46_vit_all_f32.mlmodelc.zip"
 
     private func cleanupObsoleteCoreMLV46() {
-        let defaults = UserDefaults.standard
+        let defaults = self.defaults
         guard !defaults.bool(forKey: Self.coreMLV46CleanupKey) else { return }
 
         let fm = FileManager.default
@@ -246,6 +285,14 @@ final class LiteRTModelStore: ModelInstaller {
             }
             await refreshResumableState(for: model)
             throw CancellationError()
+        } catch DownloadFailure.cancelled {
+            activeTasks[modelID] = nil
+            installStates[modelID] = .notInstalled
+            if downloadProgress[modelID] != nil {
+                resumableModelIDs.insert(modelID)
+            }
+            await refreshResumableState(for: model)
+            throw CancellationError()
         } catch {
             activeTasks[modelID] = nil
             installStates[modelID] = .failed(userVisibleErrorMessage(for: error))
@@ -290,7 +337,13 @@ final class LiteRTModelStore: ModelInstaller {
 
         _ = try await downloadCoordinator().download(asset: asset)
 
+        let downloadedPrimaryURL = modelsDirectory.appendingPathComponent(model.fileName)
+        if FileManager.default.fileExists(atPath: downloadedPrimaryURL.path) {
+            try await validateDownloadedFile(model: model, at: downloadedPrimaryURL)
+        }
         guard let path = artifactPath(for: model) else {
+            purgeIncompletePrimaryArtifactIfNeeded(for: model)
+            try? await downloadCoordinator().purge(assetID: model.id)
             throw LiteRTDownloadError.invalidResponse
         }
         try await validateDownloadedFile(model: model, at: path)
@@ -375,7 +428,7 @@ final class LiteRTModelStore: ModelInstaller {
     }
 
     /// 根据 URL host 返回镜像名称
-    private func mirrorName(for url: URL) -> String {
+    func mirrorName(for url: URL) -> String {
         guard let host = url.host else { return "Unknown" }
         if host.contains("modelscope") { return "ModelScope" }
         if host.contains("hf-mirror") { return "HF Mirror" }
@@ -402,7 +455,9 @@ final class LiteRTModelStore: ModelInstaller {
         }
         let downloader = ResumableAssetDownloader(
             manifestStore: downloadManifestStore(),
-            observer: LiteRTDownloadObserver(store: self)
+            observer: LiteRTDownloadObserver(store: self),
+            urlSession: downloadSession,
+            backgroundSession: backgroundSession
         )
         downloaderStorage = downloader
         return downloader
@@ -417,7 +472,7 @@ final class LiteRTModelStore: ModelInstaller {
         return store
     }
 
-    private func userVisibleErrorMessage(for error: Error) -> String {
+    func userVisibleErrorMessage(for error: Error) -> String {
         if let failure = error as? DownloadFailure {
             switch failure {
             case .httpStatus(let code):
@@ -582,7 +637,8 @@ final class LiteRTModelStore: ModelInstaller {
         // 1. 优先检查 app bundle（打包进去的模型）
         let baseName = (model.fileName as NSString).deletingPathExtension
         let ext = (model.fileName as NSString).pathExtension
-        if let bundlePath = Bundle.main.url(forResource: baseName, withExtension: ext) {
+        let bundlePath = bundleLookup?(baseName, ext) ?? Bundle.main.url(forResource: baseName, withExtension: ext)
+        if let bundlePath {
             candidates.append(bundlePath)
         }
         // 2. fallback 到 Documents/models/（下载的模型）
@@ -644,7 +700,7 @@ final class LiteRTModelStore: ModelInstaller {
     }
 
     func refreshInstallStates() {
-        for model in ModelDescriptor.allModels {
+        for model in managedModels {
             if activeTasks[model.id] != nil {
                 continue
             }
@@ -656,7 +712,7 @@ final class LiteRTModelStore: ModelInstaller {
             }
 
             if let path = artifactPath(for: model) {
-                installStates[model.id] = path.path.hasPrefix(Bundle.main.bundlePath) ? .bundled : .downloaded
+                installStates[model.id] = isUserModelPath(path) ? .downloaded : .bundled
                 resumableModelIDs.remove(model.id)
                 downloadProgress[model.id] = nil
             } else {
@@ -693,7 +749,7 @@ final class LiteRTModelStore: ModelInstaller {
     private func refreshResumableStates() {
         Task { [weak self] in
             guard let self else { return }
-            for model in ModelDescriptor.allModels {
+            for model in self.managedModels {
                 await self.refreshResumableState(for: model)
             }
         }
@@ -731,23 +787,27 @@ final class LiteRTModelStore: ModelInstaller {
 
     // MARK: - App Store 合规防御
 
-    /// 禁止下载的文件后缀 — 任何 Mach-O / 动态库 / framework 都不能走下载链路。
-    /// 这些必须随 App 二进制 ship,见 App Store Review Guidelines 2.5.2。
-    private static let forbiddenDownloadExtensions: [String] = [
-        ".framework", ".xcframework", ".dylib", ".so", ".a", ".bundle"
-    ]
-
-    /// 检查 ModelDescriptor 及其 companion files,确保没有 native binary。
-    /// 配错就抛 fatalError — 这是架构约束,运行时拒绝绕过。
+    /// 检查 ModelDescriptor 及其 companion files,确保没有 native binary 或非法路径穿越。
     static func assertNoNativeBinaryDownloads(in model: ModelDescriptor) throws {
-        let allFileNames = [model.fileName] + model.companionFiles.map(\.fileName)
-        for fileName in allFileNames {
-            let lowered = fileName.lowercased()
-            for ext in forbiddenDownloadExtensions where lowered.hasSuffix(ext) {
-                let detail = "ModelDescriptor[\(model.id)] declares download of native binary '\(fileName)'. " +
+        var pathsToCheck = [model.fileName]
+        for companion in model.companionFiles {
+            pathsToCheck.append(companion.fileName)
+            if let extractedDirectoryName = companion.extractedDirectoryName {
+                pathsToCheck.append(extractedDirectoryName)
+            }
+        }
+
+        for candidate in pathsToCheck {
+            if let violation = DownloadPathSecurity.nativeBinaryViolationReason(forPath: candidate) {
+                let detail = "ModelDescriptor[\(model.id)] declares download of forbidden path '\(candidate)' (\(violation)). " +
                              "Native runtime (frameworks/dylibs) must ship with the App, not be downloaded. " +
                              "See App Store Review Guidelines 2.5.2 / RUNTIME_ARCHITECTURE_PLAN.md §10.3."
-                assertionFailure(detail)
+                PCLog.debug("[LiteRTModelStore] \(detail)")
+                throw InstallerError.forbiddenNativeBinaryDownload(detail)
+            }
+            if !DownloadPathSecurity.isValidRelativePath(candidate) {
+                let detail = "ModelDescriptor[\(model.id)] declares invalid relative path '\(candidate)'."
+                PCLog.debug("[LiteRTModelStore] \(detail)")
                 throw InstallerError.forbiddenNativeBinaryDownload(detail)
             }
         }

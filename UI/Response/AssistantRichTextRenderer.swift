@@ -44,7 +44,7 @@ struct StreamingMarkdownView: View {
         #endif
     }
 
-    private static func needsUIKitLinkTextView(_ content: String) -> Bool {
+    static func needsUIKitLinkTextView(_ content: String) -> Bool {
         content.range(of: "http://", options: [.caseInsensitive]) != nil
             || content.range(of: "https://", options: [.caseInsensitive]) != nil
             || content.range(of: "www.", options: [.caseInsensitive]) != nil
@@ -267,7 +267,7 @@ private struct AssistantAttributedLabel: UIViewRepresentable {
     }
 }
 
-private struct SelectableAssistantTextView: UIViewRepresentable {
+struct SelectableAssistantTextView: UIViewRepresentable {
     let renderID: UUID
     let content: String
     let useCache: Bool
@@ -399,7 +399,7 @@ private struct SelectableAssistantTextView: UIViewRepresentable {
         }
     }
 
-    fileprivate static func attributedText(from blocks: [AssistantTextBlock]) -> NSAttributedString {
+    static func attributedText(from blocks: [AssistantTextBlock]) -> NSAttributedString {
         let result = NSMutableAttributedString()
 
         for block in blocks {
@@ -481,7 +481,7 @@ private struct SelectableAssistantTextView: UIViewRepresentable {
     }
 
     private static func applyMarkdownLinks(in attributedText: NSMutableAttributedString) {
-        let pattern = #"\[([^\]\n]{1,160})\]\((https?://[^\s)]+)\)"#
+        let pattern = #"\[([^\]\n]{1,160})\]\(((?i:https?)://[^\s)]+)\)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullText = attributedText.string
         let matches = regex.matches(
@@ -507,46 +507,84 @@ private struct SelectableAssistantTextView: UIViewRepresentable {
         }
     }
 
+    private static func trimmedTrailingLinkPunctuationRange(
+        _ matchRange: NSRange,
+        in nsText: NSString
+    ) -> NSRange {
+        let trailingPunctuation = CharacterSet(charactersIn: ".,!?:;")
+        var length = matchRange.length
+        while length > 0 {
+            let lastCharRange = NSRange(location: matchRange.location + length - 1, length: 1)
+            let lastUnit = nsText.character(at: lastCharRange.location)
+            guard let scalar = UnicodeScalar(lastUnit),
+                  trailingPunctuation.contains(scalar) else {
+                break
+            }
+            length -= 1
+        }
+        return NSRange(location: matchRange.location, length: length)
+    }
+
+    private static func hasExistingLink(in attributedText: NSAttributedString, range: NSRange) -> Bool {
+        var found = false
+        attributedText.enumerateAttribute(.link, in: range, options: []) { value, _, stop in
+            if value != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+
     private static func applyRawURLLinks(in attributedText: NSMutableAttributedString) {
-        let pattern = #"https?://[^\s\]\)）>，。；;、]+"#
+        let pattern = #"(?i:https?)://[^\s\]\)）>，。；;、]+"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullText = attributedText.string
+        let nsText = fullText as NSString
         let matches = regex.matches(
             in: fullText,
-            range: NSRange(location: 0, length: (fullText as NSString).length)
+            range: NSRange(location: 0, length: nsText.length)
         )
 
         for match in matches {
-            let rawURL = (fullText as NSString).substring(with: match.range)
+            let trimmedRange = trimmedTrailingLinkPunctuationRange(match.range, in: nsText)
+            guard trimmedRange.length > 0 else { continue }
+            if hasExistingLink(in: attributedText, range: trimmedRange) {
+                continue
+            }
+            let rawURL = nsText.substring(with: trimmedRange)
             guard let url = URL(string: rawURL) else { continue }
             attributedText.addAttributes([
                 .link: url,
                 .foregroundColor: linkColor,
                 .underlineStyle: NSUnderlineStyle.single.rawValue
-            ], range: match.range)
+            ], range: trimmedRange)
         }
     }
 
     private static func applyRawDomainLinks(in attributedText: NSMutableAttributedString) {
-        let pattern = #"(?<![@/:])\b(?:www\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\]\)）>，。；;、]*)?"#
+        let pattern = #"(?<![@/:])\b(?:(?i:www)\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\]\)）>，。；;、]*)?"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullText = attributedText.string
+        let nsText = fullText as NSString
         let matches = regex.matches(
             in: fullText,
-            range: NSRange(location: 0, length: (fullText as NSString).length)
+            range: NSRange(location: 0, length: nsText.length)
         )
 
         for match in matches {
-            if attributedText.attribute(.link, at: match.range.location, effectiveRange: nil) != nil {
+            let trimmedRange = trimmedTrailingLinkPunctuationRange(match.range, in: nsText)
+            guard trimmedRange.length > 0 else { continue }
+            if hasExistingLink(in: attributedText, range: trimmedRange) {
                 continue
             }
-            let rawDomain = (fullText as NSString).substring(with: match.range)
+            let rawDomain = nsText.substring(with: trimmedRange)
             guard let url = URL(string: "https://\(rawDomain)") else { continue }
             attributedText.addAttributes([
                 .link: url,
                 .foregroundColor: linkColor,
                 .underlineStyle: NSUnderlineStyle.single.rawValue
-            ], range: match.range)
+            ], range: trimmedRange)
         }
     }
 
@@ -601,12 +639,12 @@ private final class AssistantTextSizeCacheBox {
     }
 }
 
-private enum AssistantRenderedTextKind: String {
+enum AssistantRenderedTextKind: String {
     case label
     case textView
 }
 
-private enum AssistantRenderedTextCache {
+enum AssistantRenderedTextCache {
     private static let attributedCache: NSCache<NSString, AssistantAttributedTextCacheBox> = {
         let cache = NSCache<NSString, AssistantAttributedTextCacheBox>()
         cache.countLimit = 700
@@ -673,7 +711,8 @@ private enum AssistantRenderedTextCache {
         content: String,
         width: CGFloat
     ) -> NSString {
-        let roundedWidth = Int(width.rounded(.toNearestOrAwayFromZero))
+        let safeWidth = width.isFinite ? width : 0
+        let roundedWidth = Int(safeWidth.rounded(.toNearestOrAwayFromZero))
         return NSString(string: "\(kind.rawValue)|\(roundedWidth)|\(renderID.uuidString)|\(content)")
     }
 }

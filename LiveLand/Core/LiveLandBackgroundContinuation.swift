@@ -14,6 +14,9 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
 
     static let taskIdentifier = "com.kellyvv.phoneclaw.liveland-continuation"
 
+    private static let registrationLock = NSLock()
+    private static var registeredTaskIdentifiers: Set<String> = []
+
     private let lock = NSLock()
     let gate = BackgroundGPUContinuationGate()
     private let supportsBackgroundGPUOverride: Bool?
@@ -60,6 +63,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     }
 
     func register() {
+        guard supportsBackgroundGPUOverride == nil else { return }
         #if canImport(BackgroundTasks)
         if #available(iOS 26.0, *) {
             lock.lock()
@@ -69,6 +73,16 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
             }
             registered = true
             lock.unlock()
+
+            let shouldRegisterWithSystem: Bool = Self.registrationLock.withLock {
+                Self.registeredTaskIdentifiers.insert(Self.taskIdentifier).inserted
+            }
+            guard shouldRegisterWithSystem else {
+                lock.lock()
+                registrationAccepted = true
+                lock.unlock()
+                return
+            }
 
             let ok = BGTaskScheduler.shared.register(
                 forTaskWithIdentifier: Self.taskIdentifier,
@@ -85,6 +99,13 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     }
 
     func begin(title: String = "PhoneClaw LiveLand", subtitle: String = "Listening") {
+        guard supportsBackgroundGPUOverride == nil else {
+            lock.lock()
+            activeTitle = title
+            activeSubtitle = subtitle
+            lock.unlock()
+            return
+        }
         #if canImport(BackgroundTasks)
         guard #available(iOS 26.0, *) else {
             print("[LiveLandBackground] continuous task unavailable before iOS 26")

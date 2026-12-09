@@ -310,8 +310,9 @@ extension WebTools {
 
     static func normalizeWhitespace(_ text: String) -> String {
         text
+            .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: #"[ \t\f\v]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[ \t\f\x0B]+"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\n\s*\n\s*\n+"#, with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -336,8 +337,8 @@ extension WebTools {
     static func normalizedSearchQuery(_ query: String) -> String {
         var value = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let commandPatterns = [
-            #"(?i)\bsearch\s+the\s+(web|internet)\s*(for|:)?\s*"#,
-            #"(?i)\bsearch\s+(online\s+)?(for|:)\s*"#,
+            #"(?i)\bsearch\s+the\s+(web|internet)\s*(?:for\s*:?|:\s*)?\s*"#,
+            #"(?i)\bsearch\s+(?:online\s+)?(?:for\s*:?|:\s*)\s*"#,
             #"(?i)\blook\s+up\s+"#,
             #"(?i)\bfind\s+(online\s+)?"#
         ]

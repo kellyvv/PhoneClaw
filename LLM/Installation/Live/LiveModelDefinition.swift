@@ -569,8 +569,9 @@ enum LiveModelDefinition {
 
         for pattern in asset.excludePatterns {
             if pattern.hasSuffix("/") {
-                // 目录排除
-                if path.hasPrefix(pattern) || path.hasPrefix(String(pattern.dropLast())) {
+                // 目录排除（严格匹配目录自身或目录前缀，避免误伤同名不同前缀文件如 graphs_v2.json）
+                let directoryName = String(pattern.dropLast())
+                if path == directoryName || path.hasPrefix(pattern) {
                     return false
                 }
             } else if pattern.hasPrefix("*") {

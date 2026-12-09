@@ -71,6 +71,7 @@ enum LiveComponentTest {
     }
 
     /// E2E Live loop: VAD → Gemma 4 ASR+LLM → TTS, 30 秒测试
+    @MainActor
     static func runLiveLoop(inference: InferenceService) async {
         print("[LiveTest] ════════════════════════════════════")
         print("[LiveTest] Live Loop E2E Test (30 seconds)")

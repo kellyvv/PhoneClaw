@@ -21,19 +21,44 @@ final class LiveModelStore {
     private var activePlans: [String: LiveAssetDownloadPlan] = [:]
     private var progressSnapshots: [String: DownloadProgressSnapshot] = [:]
 
+    @ObservationIgnored private let assetsProvider: @Sendable () -> [LiveModelAsset]
+    @ObservationIgnored private let checksAuxiliaryResources: Bool
+    @ObservationIgnored private let downloadSession: URLSession
+    @ObservationIgnored private let backgroundSession: BackgroundDownloadSession
+    @ObservationIgnored private let plannerSession: URLSession
+
+    init(
+        assetsProvider: @escaping @Sendable () -> [LiveModelAsset] = { LiveModelDefinition.all },
+        checksAuxiliaryResources: Bool = true,
+        downloadSession: URLSession = .shared,
+        backgroundSession: BackgroundDownloadSession = .shared,
+        plannerSession: URLSession = .shared
+    ) {
+        self.assetsProvider = assetsProvider
+        self.checksAuxiliaryResources = checksAuxiliaryResources
+        self.downloadSession = downloadSession
+        self.backgroundSession = backgroundSession
+        self.plannerSession = plannerSession
+    }
+
     var isAvailable: Bool {
-        LiveModelDefinition.isAvailable
+        let assetsAvailable = assetsProvider().allSatisfy { LiveModelDefinition.resolve(for: $0) != nil }
+        if checksAuxiliaryResources {
+            return assetsAvailable && LiveModelDefinition.requiredAuxiliaryResourcesAvailable
+        }
+        return assetsAvailable
     }
 
     var completedAssetCount: Int {
-        LiveModelDefinition.all.filter { LiveModelDefinition.resolve(for: $0) != nil }.count
+        assetsProvider().filter { LiveModelDefinition.resolve(for: $0) != nil }.count
     }
 
     func refreshState() {
+        let assets = assetsProvider()
         Task.detached(priority: .utility) {
-            Self.cleanupLegacyPartialsWithoutManifest()
+            Self.cleanupLegacyPartialsWithoutManifest(for: assets)
         }
-        if LiveModelDefinition.isAvailable {
+        if isAvailable {
             installState = .downloaded
             downloadMetrics = nil
             resumableAssetCount = 0
@@ -71,15 +96,17 @@ final class LiveModelStore {
 
     func removeAll() async throws {
         cancelDownload()
-        try await Self.removeAllAssetsOffMainActor()
+        try await Self.removeAllAssetsOffMainActor(assets: assetsProvider())
         installState = .notInstalled
         downloadMetrics = nil
         resumableAssetCount = 0
     }
 
-    nonisolated private static func removeAllAssetsOffMainActor() async throws {
+    nonisolated private static func removeAllAssetsOffMainActor(
+        assets: [LiveModelAsset] = LiveModelDefinition.all
+    ) async throws {
         let manifestStore = Self.makeManifestStore()
-        for asset in LiveModelDefinition.all {
+        for asset in assets {
             if let resolved = LiveModelDefinition.resolve(for: asset),
                resolved.path.hasPrefix(ModelPaths.documentsRoot().path) {
                 try? FileManager.default.removeItem(at: resolved)
@@ -92,19 +119,20 @@ final class LiveModelStore {
     nonisolated private func runDownloadAllOffMainActor() async {
         do {
             try Task.checkCancellation()
+            let assets = assetsProvider()
             let fm = FileManager.default
             let modelsRoot = ModelPaths.documentsRoot()
             if !fm.fileExists(atPath: modelsRoot.path) {
                 try fm.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
             }
-            Self.cleanupLegacyPartialsWithoutManifest()
+            Self.cleanupLegacyPartialsWithoutManifest(for: assets)
 
             await MainActor.run {
                 self.installState = .checkingSource
                 self.downloadMetrics = nil
             }
 
-            let missingAssets = LiveModelDefinition.all.filter {
+            let missingAssets = assets.filter {
                 LiveModelDefinition.resolve(for: $0) == nil
             }
             guard !missingAssets.isEmpty else {
@@ -116,11 +144,13 @@ final class LiveModelStore {
                 return
             }
 
-            let plans = try await LiveDownloadPlanner.makePlans(for: missingAssets)
+            let plans = try await LiveDownloadPlanner.makePlans(for: missingAssets, session: plannerSession)
             let manifestStore = Self.makeManifestStore()
             let downloader = ResumableAssetDownloader(
                 manifestStore: manifestStore,
-                observer: LiveDownloadObserver(store: self)
+                observer: LiveDownloadObserver(store: self),
+                urlSession: downloadSession,
+                backgroundSession: backgroundSession
             )
             let seededSnapshots = await Self.initialResumeSnapshots(for: plans, manifestStore: manifestStore)
             await MainActor.run {
@@ -171,6 +201,14 @@ final class LiveModelStore {
                 self.refreshState()
             }
         } catch is CancellationError {
+            await MainActor.run {
+                self.installState = .notInstalled
+                self.downloadMetrics = nil
+                self.currentTask = nil
+                self.activeTasks.removeAll()
+                self.refreshState()
+            }
+        } catch DownloadFailure.cancelled {
             await MainActor.run {
                 self.installState = .notInstalled
                 self.downloadMetrics = nil
@@ -281,7 +319,8 @@ final class LiveModelStore {
         return snapshots
     }
 
-    private func refreshResumableStates() {
+    func refreshResumableStates() {
+        let assets = assetsProvider()
         Task.detached(priority: .utility) { [weak self] in
             var count = 0
             var downloadedBytes: Int64 = 0
@@ -289,7 +328,7 @@ final class LiveModelStore {
             var hasUnknownTotal = false
             let manifestStore = Self.makeManifestStore()
 
-            for asset in LiveModelDefinition.all where LiveModelDefinition.resolve(for: asset) == nil {
+            for asset in assets where LiveModelDefinition.resolve(for: asset) == nil {
                 guard let state = try? await manifestStore.resumeState(for: asset.id) else {
                     continue
                 }
@@ -304,7 +343,7 @@ final class LiveModelStore {
 
             await MainActor.run {
                 guard let self else { return }
-                guard !LiveModelDefinition.isAvailable else {
+                guard !self.isAvailable else {
                     self.resumableAssetCount = 0
                     self.downloadMetrics = nil
                     return
@@ -327,8 +366,10 @@ final class LiveModelStore {
         }
     }
 
-    nonisolated private static func cleanupLegacyPartialsWithoutManifest() {
-        for asset in LiveModelDefinition.all {
+    nonisolated static func cleanupLegacyPartialsWithoutManifest(
+        for assets: [LiveModelAsset] = LiveModelDefinition.all
+    ) {
+        for asset in assets {
             let partial = LiveModelDefinition.partialDirectory(for: asset)
             guard FileManager.default.fileExists(atPath: partial.path) else { continue }
             if !FileManager.default.fileExists(atPath: manifestPath(for: asset.id).path) {
@@ -348,7 +389,7 @@ final class LiveModelStore {
         DownloadManifestStore(rootDirectory: ModelPaths.documentsRoot())
     }
 
-    private func userVisibleErrorMessage(for error: Error) -> String {
+    func userVisibleErrorMessage(for error: Error) -> String {
         if let failure = error as? DownloadFailure {
             switch failure {
             case .httpStatus(let code):

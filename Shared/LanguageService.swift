@@ -78,7 +78,10 @@ final class LanguageService {
 
     static let shared = LanguageService()
 
-    private static let defaultsKey = PhoneClawDefaultsKeys.appLanguage
+    static let defaultsKey = PhoneClawDefaultsKeys.appLanguage
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let preferredLanguagesProvider: () -> [String]
 
     /// 当前生效的语言上下文。读这个值即可, 无需再问 Locale。
     private(set) var current: LocalizationContext
@@ -88,34 +91,43 @@ final class LanguageService {
     var selected: AppLanguage {
         get { current.raw }
         set {
-            guard newValue != current.raw else { return }
-            UserDefaults.standard.set(newValue.rawValue, forKey: Self.defaultsKey)
-            current = Self.resolve(raw: newValue)
+            let storedRaw = defaults.string(forKey: Self.defaultsKey)
+            guard newValue != current.raw || storedRaw != newValue.rawValue else { return }
+            defaults.set(newValue.rawValue, forKey: Self.defaultsKey)
+            current = Self.resolve(raw: newValue, preferredLanguages: preferredLanguagesProvider())
         }
     }
 
-    private init() {
-        let stored = UserDefaults.standard.string(forKey: Self.defaultsKey)
-                                          .flatMap(AppLanguage.init(rawValue:))
-        self.current = Self.resolve(raw: stored ?? .auto)
+    init(
+        defaults: UserDefaults = .standard,
+        preferredLanguagesProvider: @escaping () -> [String] = { Locale.preferredLanguages }
+    ) {
+        self.defaults = defaults
+        self.preferredLanguagesProvider = preferredLanguagesProvider
+        let stored = defaults.string(forKey: Self.defaultsKey)
+            .flatMap(AppLanguage.init(rawValue:))
+        self.current = Self.resolve(raw: stored ?? .auto, preferredLanguages: preferredLanguagesProvider())
     }
 
     /// Process-local language override for CLI harnesses and diagnostics.
     /// Unlike `selected`, this does not persist to UserDefaults.
     func setTemporaryLanguageForCurrentProcess(_ language: AppLanguage) {
-        current = Self.resolve(raw: language)
+        current = Self.resolve(raw: language, preferredLanguages: preferredLanguagesProvider())
     }
 
     /// 根据 raw 选择计算 resolved 语言。`.auto` 走系统 preferred languages,
     /// 看首选语言前缀: `zh` → 中文, `ja` → 日语, 其它一律英文。
-    private static func resolve(raw: AppLanguage) -> LocalizationContext {
+    static func resolve(
+        raw: AppLanguage,
+        preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> LocalizationContext {
         let resolved: AppLanguage
         switch raw {
         case .auto:
             // 只看首选语言, 不用 `contains`: 用户主语言英文但备用语言有中文时, 应保持英文。
             // `lowercased()`: iOS 通常返回小写 ("zh-hans"), 但不同平台/模拟器配置可能
             // 返回大小写混合, 先归一化避免边界踩坑。
-            let first = Locale.preferredLanguages.first?.lowercased() ?? ""
+            let first = preferredLanguages.first?.lowercased() ?? ""
             if first.hasPrefix("zh") {
                 resolved = .zhHans
             } else if first.hasPrefix("ja") {
@@ -127,6 +139,10 @@ final class LanguageService {
             resolved = raw
         }
         return LocalizationContext(raw: raw, resolved: resolved)
+    }
+
+    static func japaneseFallbackText(zh: String, en: String) -> String? {
+        JapaneseFallbackLocalization.text(zh: zh, en: en)
     }
 }
 

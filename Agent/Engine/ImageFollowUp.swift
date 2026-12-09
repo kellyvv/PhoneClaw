@@ -167,7 +167,8 @@ extension AgentEngine {
         cleanedDraft: String,
         assistantSummary: String,
         userQuestion: String,
-        msgIndex: Int
+        msgIndex: Int,
+        turnContext: GenerationTurnContext? = nil
     ) async -> String {
         let trimmedDraft = cleanedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedDraft.isEmpty else {
@@ -193,6 +194,9 @@ extension AgentEngine {
             onToken: { [weak self] token in
                 guard let self = self,
                       self.messages.indices.contains(msgIndex) else { return }
+                if let turnContext, !self.isCurrentTurnOwner(turnContext) {
+                    return
+                }
 
                 if toolCallDetected {
                     buffer += token
@@ -218,6 +222,9 @@ extension AgentEngine {
                 }
             }
         )
+        if let turnContext, !isCurrentTurnOwner(turnContext) {
+            return ""
+        }
         flushPendingStreamingMessageContentUpdates()
         if let repairedRaw {
             log("[Agent] LLM raw: \(repairedRaw.prefix(300))")

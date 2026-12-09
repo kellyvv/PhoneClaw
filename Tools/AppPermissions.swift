@@ -163,6 +163,9 @@ extension ToolRegistry {
     }
 
     func requestAccess(for kind: AppPermissionKind) async throws -> Bool {
+        if let override = permissionRequestOverride {
+            return try await override(kind)
+        }
         switch kind {
         case .microphone:
             #if os(iOS)

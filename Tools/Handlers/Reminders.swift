@@ -49,7 +49,7 @@ enum RemindersTools {
             .first(where: \.allowsContentModifications)
     }
 
-    private static func newReminderListTitle() -> String {
+    static func newReminderListTitle() -> String {
         tr("PhoneClaw 提醒事项", "PhoneClaw Reminders", "PhoneClaw リマインダー")
     }
 
@@ -123,7 +123,7 @@ enum RemindersTools {
         return nil
     }
 
-    private static func reminderDateComponents(from date: Date) -> DateComponents {
+    static func reminderDateComponents(from date: Date) -> DateComponents {
         Calendar.current.dateComponents(
             in: .current,
             from: date
@@ -133,7 +133,7 @@ enum RemindersTools {
     // 约定:
     // - 业务失败不抛出, 统一返回 CanonicalToolResult(success: false, ...)
     // - 系统失败才 throw, 由上层 ToolChain / Planner 的 catch 统一兜底
-    private static func createReminderCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
+    static func createReminderCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
         guard let rawTitle = args["title"] as? String else {
             return reminderFailure(
                 summary: tr(
@@ -281,7 +281,7 @@ enum RemindersTools {
         #endif
     }
 
-    private static func reminderFailure(
+    static func reminderFailure(
         summary: String,
         detail: String,
         errorCode: String

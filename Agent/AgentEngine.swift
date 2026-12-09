@@ -503,7 +503,8 @@ class AgentEngine {
         inference: InferenceService? = nil,
         catalog: ModelCatalog? = nil,
         installer: ModelInstaller? = nil,
-        lan: LANConnectionManager? = nil
+        lan: LANConnectionManager? = nil,
+        sessionStore: ChatSessionStore? = nil
     ) {
         // LiteRT 是 iOS-only (xcframework 没有 macOS slice)。Mac harness / CLI
         // 编译时 LiteRTLMSwift 不在作用域, 相应的 LiteRTCatalog / LiteRTBackend /
@@ -633,7 +634,7 @@ class AgentEngine {
                     ?? !modelID.hasPrefix("remote::")
             }
         )
-        self.sessionStore = ChatSessionStore()
+        self.sessionStore = sessionStore ?? ChatSessionStore()
 
         self.coordinator.backgroundExecutionExemption = {
             LiveLandBackgroundContinuation.shared.isGPUContinuationActive

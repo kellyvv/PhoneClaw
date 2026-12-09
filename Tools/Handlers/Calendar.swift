@@ -60,15 +60,15 @@ enum CalendarTools {
         ))
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Internal Helpers
 
-    private struct CalendarQueryRange {
+    struct CalendarQueryRange {
         let start: Date
         let end: Date
         let label: String
     }
 
-    private struct CalendarEventSnapshot {
+    struct CalendarEventSnapshot {
         let id: String
         let title: String
         let start: Date
@@ -80,7 +80,7 @@ enum CalendarTools {
         let availability: String
     }
 
-    private struct CalendarBusyStats {
+    struct CalendarBusyStats {
         let busyMinutes: Int
         let allDayCount: Int
         let freeWindows: [[String: Any]]
@@ -346,8 +346,7 @@ enum CalendarTools {
         return CanonicalToolResult(success: true, summary: summary, detail: detail)
     }
 
-    private static func parseCalendarQueryRange(_ args: [String: Any]) -> CalendarQueryRange? {
-        let now = Date()
+    static func parseCalendarQueryRange(_ args: [String: Any], now: Date = Date()) -> CalendarQueryRange? {
         var calendar = Foundation.Calendar.current
         calendar.timeZone = .current
 
@@ -362,7 +361,8 @@ enum CalendarTools {
 
         if let startRaw,
            let preset = presetRange(for: startRaw, now: now, calendar: calendar),
-           endRaw == nil {
+           endRaw == nil,
+           days == 0 {
             return preset
         }
 
@@ -414,7 +414,7 @@ enum CalendarTools {
         )
     }
 
-    private static func presetRange(
+    static func presetRange(
         for raw: String,
         now: Date,
         calendar: Foundation.Calendar
@@ -443,7 +443,7 @@ enum CalendarTools {
         if ["yesterday", "昨天", "昨日"].contains(normalized) {
             return daysFromToday(-1, label: tr("昨天", "Yesterday", "昨日"))
         }
-        if normalized.contains("后天") {
+        if ["后天", "後天", "明後日"].contains(normalized) {
             return daysFromToday(2, label: tr("后天", "The day after tomorrow", "明後日"))
         }
 
@@ -478,7 +478,7 @@ enum CalendarTools {
         return nil
     }
 
-    private static func dayPartRange(
+    static func dayPartRange(
         for raw: String,
         parsedDate: Date,
         calendar: Foundation.Calendar
@@ -513,7 +513,7 @@ enum CalendarTools {
         return nil
     }
 
-    private static func busyStats(
+    static func busyStats(
         for events: [CalendarEventSnapshot],
         in range: CalendarQueryRange
     ) -> CalendarBusyStats {
@@ -545,7 +545,7 @@ enum CalendarTools {
         )
     }
 
-    private static func mergeIntervals(_ intervals: [(Date, Date)]) -> [(Date, Date)] {
+    static func mergeIntervals(_ intervals: [(Date, Date)]) -> [(Date, Date)] {
         var result: [(Date, Date)] = []
         for interval in intervals {
             guard let last = result.last else {
@@ -561,7 +561,7 @@ enum CalendarTools {
         return result
     }
 
-    private static func freeWindows(
+    static func freeWindows(
         in range: CalendarQueryRange,
         busyIntervals: [(Date, Date)]
     ) -> [[String: Any]] {
@@ -593,7 +593,7 @@ enum CalendarTools {
         ])
     }
 
-    private static func eventPayload(
+    static func eventPayload(
         _ event: CalendarEventSnapshot,
         includeNotes: Bool
     ) -> [String: Any] {
@@ -615,7 +615,7 @@ enum CalendarTools {
         return payload
     }
 
-    private static func calendarQuerySummary(
+    static func calendarQuerySummary(
         range: CalendarQueryRange,
         events: [CalendarEventSnapshot],
         stats: CalendarBusyStats
@@ -672,7 +672,7 @@ enum CalendarTools {
         return "\(formatter.string(from: start)) - \(formatter.string(from: end))"
     }
 
-    private static func formatMinutes(_ minutes: Int) -> String {
+    static func formatMinutes(_ minutes: Int) -> String {
         if minutes < 60 {
             return tr("\(minutes) 分钟", "\(minutes) minutes", "\(minutes) 分")
         }
@@ -690,7 +690,7 @@ enum CalendarTools {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func boundedInt(_ value: Any?, defaultValue: Int, min: Int, max: Int) -> Int {
+    static func boundedInt(_ value: Any?, defaultValue: Int, min: Int, max: Int) -> Int {
         let raw: Int?
         switch value {
         case let int as Int:
@@ -708,7 +708,7 @@ enum CalendarTools {
         return Swift.max(min, Swift.min(max, resolved))
     }
 
-    private static func boolArg(_ value: Any?) -> Bool? {
+    static func boolArg(_ value: Any?) -> Bool? {
         switch value {
         case let bool as Bool:
             return bool
@@ -725,7 +725,7 @@ enum CalendarTools {
     }
 
     #if os(iOS)
-    private static func availabilityLabel(_ availability: EKEventAvailability) -> String {
+    static func availabilityLabel(_ availability: EKEventAvailability) -> String {
         switch availability {
         case .busy:
             return "busy"
