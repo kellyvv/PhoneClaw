@@ -567,4 +567,71 @@ final class SystemToolsAndWebTextTests: XCTestCase {
         XCTAssertEqual(written.value, "PhoneClaw复制测试")
         XCTAssertTrue(writeOK.detail.contains("\"copied_length\":13"))
     }
+
+    // MARK: - 7. 对抗复审回归：实体单次解码、uddg 协议拦截、负数/非有限边界防崩与健康/号码解析修复
+
+    func testAdversarialEdgeCasesForWebTextCalendarClipboardContactsAndHealth() {
+        // 1) WebTools.htmlDecode 确定性单次解码，严禁二次解码 &amp;lt; / &amp;#65;
+        for _ in 0..<20 {
+            XCTAssertEqual(WebTools.htmlDecode("&amp;lt; &amp;#65; &amp;amp;"), "&lt; &#65; &amp;")
+        }
+
+        // 2) DuckDuckGo uddg 解包必须校验目标 scheme 且精确匹配 duckduckgo.com 域名
+        XCTAssertNil(WebTools.normalizeSearchResultURL("/l/?uddg=javascript%3Aalert(1)"))
+        XCTAssertNil(WebTools.normalizeSearchResultURL("/l/?uddg=file%3A%2F%2F%2Fetc%2Fpasswd"))
+        XCTAssertEqual(
+            WebTools.normalizeSearchResultURL("https://notduckduckgo.com/?uddg=https%3A%2F%2Fswift.org"),
+            "https://notduckduckgo.com/?uddg=https%3A%2F%2Fswift.org"
+        )
+
+        // 3) 负数/零/非有限边界防崩溃（WebTools.clippedText / clampedInt、CalendarTools.boundedInt、ClipboardTools.textPreview）
+        let zeroClip = WebTools.clippedText("hello", maxCharacters: 0)
+        XCTAssertEqual(zeroClip.text, "")
+        XCTAssertTrue(zeroClip.truncated)
+        let negClip = WebTools.clippedText("hello", maxCharacters: -5)
+        XCTAssertEqual(negClip.text, "")
+        XCTAssertTrue(negClip.truncated)
+        let negEmptyClip = WebTools.clippedText("", maxCharacters: -5)
+        XCTAssertEqual(negEmptyClip.text, "")
+        XCTAssertFalse(negEmptyClip.truncated)
+
+        XCTAssertEqual(WebTools.clampedInt(Double.nan, defaultValue: 5, minValue: 1, maxValue: 20), 5)
+        XCTAssertEqual(WebTools.clampedInt(Double.infinity, defaultValue: 5, minValue: 1, maxValue: 20), 20)
+        XCTAssertEqual(WebTools.clampedInt(-Double.infinity, defaultValue: 5, minValue: 1, maxValue: 20), 1)
+        XCTAssertEqual(WebTools.clampedInt(1e30, defaultValue: 5, minValue: 1, maxValue: 20), 20)
+
+        XCTAssertEqual(CalendarTools.boundedInt(Double.nan, defaultValue: 20, min: 1, max: 50), 20)
+        XCTAssertEqual(CalendarTools.boundedInt(Double.infinity, defaultValue: 20, min: 1, max: 50), 50)
+        XCTAssertEqual(CalendarTools.boundedInt(-Double.infinity, defaultValue: 20, min: 1, max: 50), 1)
+        XCTAssertEqual(CalendarTools.boundedInt(true, defaultValue: 20, min: 1, max: 50), 20)
+
+        XCTAssertNil(ClipboardTools.textPreview(from: "hello", maxCharacters: 0))
+        XCTAssertNil(ClipboardTools.textPreview(from: "hello", maxCharacters: -3))
+
+        // 4) ContactsTools.displayPhoneNumber 不得将无 "+" 的美国 11 位号（如 1-212-...）误排为中国手机号
+        XCTAssertEqual(ContactsTools.displayPhoneNumber("1-212-555-0199"), "1-212-555-0199")
+        XCTAssertEqual(ContactsTools.displayPhoneNumber("13912345678"), "139-1234-5678")
+
+        // 5) HealthMetric 不得将 "活动能量"/"活動エネルギー"/"运动步数"/"运动距离" 误吞为 .activity
+        XCTAssertEqual(HealthTools.HealthMetric(rawValue: "活动能量"), .activeEnergy)
+        XCTAssertEqual(HealthTools.HealthMetric(rawValue: "活动卡路里"), .activeEnergy)
+        XCTAssertEqual(HealthTools.HealthMetric(rawValue: "活動エネルギー"), .activeEnergy)
+        XCTAssertEqual(HealthTools.HealthMetric(rawValue: "运动步数"), .steps)
+        XCTAssertEqual(HealthTools.HealthMetric(rawValue: "运动距离"), .distance)
+        XCTAssertEqual(HealthTools.HealthMetric(rawValue: "今日活动"), .activity)
+
+        // 6) HealthRange 识别明确天数表达式（"最近7天"/"过去14天"/"last 7 days"）为 .lastNDays
+        XCTAssertEqual(HealthTools.HealthRange(rawValue: "最近7天"), .lastNDays)
+        XCTAssertEqual(HealthTools.HealthRange(rawValue: "过去14天"), .lastNDays)
+        XCTAssertEqual(HealthTools.HealthRange(rawValue: "last 7 days"), .lastNDays)
+        XCTAssertEqual(HealthTools.HealthRange(rawValue: "past 30 days"), .lastNDays)
+
+        // 7) HealthQueryRequest 对空字符串/非法字符串/布尔型 days 不误标 hasExplicitDays
+        XCTAssertFalse(HealthTools.HealthQueryRequest(args: ["days": ""]).hasExplicitDays)
+        XCTAssertFalse(HealthTools.HealthQueryRequest(args: ["days": "abc"]).hasExplicitDays)
+        XCTAssertFalse(HealthTools.HealthQueryRequest(args: ["days": true]).hasExplicitDays)
+        let explicitReq = HealthTools.HealthQueryRequest(args: ["days": "14"])
+        XCTAssertTrue(explicitReq.hasExplicitDays)
+        XCTAssertEqual(explicitReq.days, 14)
+    }
 }

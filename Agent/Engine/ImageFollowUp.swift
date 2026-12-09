@@ -101,10 +101,10 @@ extension AgentEngine {
         if normalized.contains("NORMAL_TEXT") {
             return .normalText
         }
-        if normalized.contains("YES") {
+        if normalized.range(of: #"\bYES\b"#, options: .regularExpression) != nil {
             return .reMultimodal
         }
-        if normalized.contains("NO") {
+        if normalized.range(of: #"\bNO\b"#, options: .regularExpression) != nil {
             return .imageText
         }
 

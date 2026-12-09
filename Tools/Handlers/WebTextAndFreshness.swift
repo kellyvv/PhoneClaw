@@ -19,36 +19,36 @@ extension WebTools {
 
     static func htmlDecode(_ text: String) -> String {
         var decoded = text
-        let named: [String: String] = [
-            "&amp;": "&",
-            "&lt;": "<",
-            "&gt;": ">",
-            "&quot;": "\"",
-            "&apos;": "'",
-            "&#39;": "'",
-            "&nbsp;": " "
+        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+            let matches = regex.matches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded))
+            for match in matches.reversed() {
+                guard let fullRange = Range(match.range(at: 0), in: decoded),
+                      let valueRange = Range(match.range(at: 1), in: decoded) else {
+                    continue
+                }
+                let raw = String(decoded[valueRange])
+                let radix = raw.lowercased().hasPrefix("x") ? 16 : 10
+                let numberText = radix == 16 ? String(raw.dropFirst()) : raw
+                guard let value = UInt32(numberText, radix: radix),
+                      let scalar = UnicodeScalar(value) else {
+                    continue
+                }
+                decoded.replaceSubrange(fullRange, with: String(Character(scalar)))
+            }
+        }
+
+        // Decode non-&amp; entities before &amp; in deterministic order so escaped
+        // entities like "&amp;lt;" or "&amp;#65;" are never double-decoded.
+        let named: [(entity: String, value: String)] = [
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&nbsp;", " "),
+            ("&amp;", "&")
         ]
         for (entity, value) in named {
             decoded = decoded.replacingOccurrences(of: entity, with: value)
-        }
-
-        guard let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) else {
-            return decoded
-        }
-        let matches = regex.matches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded))
-        for match in matches.reversed() {
-            guard let fullRange = Range(match.range(at: 0), in: decoded),
-                  let valueRange = Range(match.range(at: 1), in: decoded) else {
-                continue
-            }
-            let raw = String(decoded[valueRange])
-            let radix = raw.lowercased().hasPrefix("x") ? 16 : 10
-            let numberText = radix == 16 ? String(raw.dropFirst()) : raw
-            guard let value = UInt32(numberText, radix: radix),
-                  let scalar = UnicodeScalar(value) else {
-                continue
-            }
-            decoded.replaceSubrange(fullRange, with: String(Character(scalar)))
         }
         return decoded
     }
@@ -143,7 +143,15 @@ extension WebTools {
         if let intValue = value as? Int {
             raw = intValue
         } else if let doubleValue = value as? Double {
-            raw = Int(doubleValue)
+            if doubleValue.isNaN {
+                raw = defaultValue
+            } else if doubleValue <= Double(minValue) {
+                raw = minValue
+            } else if doubleValue >= Double(maxValue) {
+                raw = maxValue
+            } else {
+                raw = Int(doubleValue)
+            }
         } else if let stringValue = value as? String, let intValue = Int(stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) {
             raw = intValue
         } else {
@@ -161,11 +169,16 @@ extension WebTools {
         }
 
         guard let url = URL(string: href) else { return nil }
-        if url.host?.contains("duckduckgo.com") == true,
+        let host = (url.host ?? "").lowercased()
+        if (host == "duckduckgo.com" || host.hasSuffix(".duckduckgo.com")),
            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let unwrapped = components.queryItems?.first(where: { $0.name == "uddg" })?.value,
+           let unwrapped = components.queryItems?.first(where: { $0.name == "uddg" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
            !unwrapped.isEmpty {
-            return unwrapped
+            guard let unwrappedURL = URL(string: unwrapped),
+                  ["http", "https"].contains((unwrappedURL.scheme ?? "").lowercased()) else {
+                return nil
+            }
+            return unwrappedURL.absoluteString
         }
 
         guard ["http", "https"].contains((url.scheme ?? "").lowercased()) else { return nil }
@@ -318,6 +331,9 @@ extension WebTools {
     }
 
     static func clippedText(_ text: String, maxCharacters: Int) -> (text: String, truncated: Bool) {
+        guard maxCharacters > 0 else {
+            return ("", !text.isEmpty)
+        }
         guard text.count > maxCharacters else {
             return (text, false)
         }

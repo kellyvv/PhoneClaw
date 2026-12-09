@@ -829,4 +829,195 @@ final class ModelStoreAndDownloadPlannerTests: XCTestCase {
         XCTAssertTrue(store.userVisibleErrorMessage(for: DownloadFailure.cancelled).contains("取消"))
         XCTAssertTrue(store.userVisibleErrorMessage(for: DownloadFailure.invalidResponse("x")).contains("网络"))
     }
+
+    // MARK: - 5. 对抗复审回归：路径前缀边界隔离、取消重装代际保护、残缺 Companion 清理与 removeAll 竞态
+
+    @MainActor
+    func testLiteRTAndLiveModelStorePathPrefixBoundaryCancelReinstallRaceAndTruncatedCompanionPurge() async throws {
+        let baseDir = try makeTempDir(prefix: "ModelStorePrefixBoundary")
+        let modelsDir = baseDir.appendingPathComponent("models", isDirectory: true)
+        let siblingBundleDir = baseDir.appendingPathComponent("models_bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: siblingBundleDir, withIntermediateDirectories: true)
+
+        let bundledFile = siblingBundleDir.appendingPathComponent("sibling.litertlm")
+        try Data(repeating: 0x7A, count: 1024).write(to: bundledFile)
+
+        let siblingModel = makeTestDescriptor(
+            id: "sibling-bundle-model",
+            fileName: "sibling.litertlm",
+            expectedFileSize: 1024
+        )
+        let boundaryStore = LiteRTModelStore(
+            modelsDirectory: modelsDir,
+            defaults: makeIsolatedDefaults(),
+            models: [siblingModel],
+            registerBackgroundSession: false,
+            bundleLookup: { name, ext in
+                (name == "sibling" && ext == "litertlm") ? bundledFile : nil
+            }
+        )
+
+        // 1) 同前缀兄弟目录 /.../models_bundle/ 必须判为 .bundled 且 remove() 严禁删除目录外文件
+        XCTAssertFalse(boundaryStore.isUserModelPath(bundledFile), "Sibling directory sharing path prefix must not match isUserModelPath")
+        XCTAssertEqual(boundaryStore.installState(for: siblingModel.id), .bundled)
+        try boundaryStore.remove(model: siblingModel)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundledFile.path), "remove() must never delete bundled artifact outside modelsDirectory")
+
+        // 2) 截断 required companion (<90%) 下载后必须清理磁盘残缺 companion 文件
+        let host = "companion-purge.test"
+        registeredStubHosts.append(host)
+        let okPrimary = Data(repeating: 0x31, count: 1024)
+        let badCompanion = Data(repeating: 0x32, count: 64) // < 90% of expected 1024
+        StubURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let body = url.path.hasSuffix("main.gguf") ? okPrimary : badCompanion
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(body.count)"]
+            )!
+            return (resp, request.httpMethod == "HEAD" ? Data() : body)
+        }
+        let (stubSession, stubBG) = makeStubDownloadSessions()
+        let requiredCompanion = CompanionFile(
+            role: .multimodalProjector,
+            fileName: "mmproj-short.gguf",
+            downloadURLs: [URL(string: "https://\(host)/mmproj-short.gguf")!],
+            expectedFileSize: 1024,
+            isRequired: true
+        )
+        let shortCompanionModel = makeTestDescriptor(
+            id: "short-companion-model",
+            fileName: "main.gguf",
+            expectedFileSize: 1024,
+            downloadURLs: [URL(string: "https://\(host)/main.gguf")!],
+            companionFiles: [requiredCompanion]
+        )
+        let companionStore = LiteRTModelStore(
+            modelsDirectory: modelsDir,
+            defaults: makeIsolatedDefaults(),
+            models: [shortCompanionModel],
+            registerBackgroundSession: false,
+            downloadSession: stubSession,
+            backgroundSession: stubBG
+        )
+        do {
+            try await companionStore.install(model: shortCompanionModel)
+            XCTFail("Expected truncated required companion validation failure")
+        } catch {
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("mmproj-short.gguf").path),
+                "Truncated required companion must be purged on validation failure"
+            )
+        }
+
+        // 3) cancelInstall 后立刻重新 install：旧取消任务的 catch 分支绝不能把新安装的状态覆写回 .notInstalled
+        let raceHost = "cancel-reinstall.test"
+        registeredStreamingHosts.append(raceHost)
+        let firstAttemptStarted = AsyncSignal()
+        let requestNumber = LockedBox<Int>(0)
+        let fullPayload = Data(repeating: 0x5A, count: 1024)
+        StreamingStubURLProtocol.register(host: raceHost) { request, responder in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(fullPayload.count)"])!
+                responder.sendResponse(resp)
+                responder.finish()
+                return
+            }
+            let seq = requestNumber.withValue { count -> Int in
+                count += 1
+                return count
+            }
+            if seq == 1 {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(fullPayload.count)"])!
+                responder.sendResponse(resp)
+                responder.sendData(Data(repeating: 0x5A, count: 32))
+                firstAttemptStarted.signal()
+                // 保持第一次请求挂起等待取消
+                return
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(fullPayload.count)"])!
+            responder.sendResponse(resp)
+            responder.sendData(fullPayload)
+            responder.finish()
+        }
+
+        let (streamSession, streamBG) = makeStreamingDownloadSessions()
+        let raceDir = try makeTempDir(prefix: "CancelReinstallRace")
+        let raceModel = makeTestDescriptor(
+            id: "race-model",
+            fileName: "race.litertlm",
+            expectedFileSize: Int64(fullPayload.count),
+            downloadURLs: [URL(string: "https://\(raceHost)/race.litertlm")!]
+        )
+        let raceStore = LiteRTModelStore(
+            modelsDirectory: raceDir,
+            defaults: makeIsolatedDefaults(),
+            models: [raceModel],
+            registerBackgroundSession: false,
+            downloadSession: streamSession,
+            backgroundSession: streamBG
+        )
+
+        let firstInstall = Task { try await raceStore.install(model: raceModel) }
+        let enteredFirst = await firstAttemptStarted.wait(timeoutSeconds: 3.0)
+        XCTAssertTrue(enteredFirst)
+
+        raceStore.cancelInstall(modelID: raceModel.id)
+        let secondInstall = Task { try await raceStore.install(model: raceModel) }
+        _ = await firstInstall.result
+        try await secondInstall.value
+
+        XCTAssertEqual(raceStore.installState(for: raceModel.id), .downloaded, "Cancelled first install must not clobber immediate re-install")
+        XCTAssertNotNil(raceStore.artifactPath(for: raceModel))
+
+        // 4) LiveModelStore.removeAll() 并发取消在途 downloadAll() 并等待其退出，避免旧下载残留文件
+        let liveRaceRoot = try makeTempDir(prefix: "LiveRemoveAllRace")
+        ModelPaths.documentsRootOverride = liveRaceRoot
+        let liveStarted = AsyncSignal()
+        let liveHost = "modelscope.cn"
+        registeredStreamingHosts.append(liveHost)
+        StreamingStubURLProtocol.register(host: liveHost) { request, responder in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "4096"])!
+                responder.sendResponse(resp)
+                responder.finish()
+                return
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "4096"])!
+            responder.sendResponse(resp)
+            responder.sendData(Data(repeating: 0x22, count: 64))
+            liveStarted.signal()
+        }
+        let (liveStreamSession, liveStreamBG) = makeStreamingDownloadSessions()
+        let liveAsset = LiveModelAsset(
+            id: "test-live-remove-race",
+            displayName: "Remove Race",
+            directoryName: "test-live-remove-race-dir",
+            repositoryID: "owner/live",
+            modelScopeRepositoryID: "msowner/live",
+            requiredFiles: ["encoder.onnx"],
+            excludePatterns: [],
+            downloadManifest: [.init("encoder.onnx", expectedSize: 4096)]
+        )
+        let liveRaceStore = LiveModelStore(
+            assetsProvider: { [liveAsset] },
+            checksAuxiliaryResources: false,
+            downloadSession: liveStreamSession,
+            backgroundSession: liveStreamBG,
+            plannerSession: liveStreamSession
+        )
+        let liveDownloadTask = Task { await liveRaceStore.downloadAll() }
+        let liveEntered = await liveStarted.wait(timeoutSeconds: 3.0)
+        XCTAssertTrue(liveEntered)
+
+        try await liveRaceStore.removeAll()
+        await liveDownloadTask.value
+        XCTAssertEqual(liveRaceStore.installState, .notInstalled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: LiveModelDefinition.downloadedDirectory(for: liveAsset).path))
+    }
 }

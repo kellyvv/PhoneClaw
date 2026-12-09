@@ -1256,10 +1256,201 @@ final class AgentEngineOrchestrationTests: XCTestCase {
         XCTAssertEqual(rawAttachment.waveform, Array(repeating: Float(0.5), count: 36))
         XCTAssertEqual(rawAttachment.formattedDuration, "9″")
 
-        // 边界时长：0、负数、NaN、Infinity 均安全格式化不崩
+        // 边界时长：0、负数、NaN、Infinity、greatestFiniteMagnitude 均安全格式化不崩
         XCTAssertEqual(ChatAudioAttachment(id: UUID(), wavData: rawBytes, duration: 0, sampleRate: 16_000, waveform: []).formattedDuration, "0″")
         XCTAssertEqual(ChatAudioAttachment(id: UUID(), wavData: rawBytes, duration: -5, sampleRate: 16_000, waveform: []).formattedDuration, "0″")
         XCTAssertEqual(ChatAudioAttachment(id: UUID(), wavData: rawBytes, duration: .nan, sampleRate: 16_000, waveform: []).formattedDuration, "0″")
         XCTAssertEqual(ChatAudioAttachment(id: UUID(), wavData: rawBytes, duration: .infinity, sampleRate: 16_000, waveform: []).formattedDuration, "0″")
+        XCTAssertFalse(ChatAudioAttachment(id: UUID(), wavData: rawBytes, duration: .greatestFiniteMagnitude, sampleRate: 16_000, waveform: []).formattedDuration.isEmpty)
+
+        // 回归测试：非有限/超大 sampleRate 返回 nil；非有限 maxDimension 返回原图；NaN/Inf PCM 波形保持有限
+        XCTAssertNil(ChatAudioAttachment(snapshot: AudioCaptureSnapshot(pcm: [0.1], sampleRate: .infinity, channelCount: 1, duration: 1)))
+        XCTAssertNil(ChatAudioAttachment(snapshot: AudioCaptureSnapshot(pcm: [0.1], sampleRate: .nan, channelCount: 1, duration: 1)))
+        XCTAssertEqual(ChatImageAttachment.preparedImage(small, maxDimension: 0).size, small.size)
+        XCTAssertEqual(ChatImageAttachment.preparedImage(small, maxDimension: .nan).size, small.size)
+        let noisyAttachment = try XCTUnwrap(ChatAudioAttachment(
+            snapshot: AudioCaptureSnapshot(pcm: [.nan, .infinity, 0.4, -0.2], sampleRate: 16_000, channelCount: 1, duration: 1)
+        ))
+        XCTAssertTrue(noisyAttachment.waveform.allSatisfy(\.isFinite))
+    }
+
+    // MARK: - 8. 对抗复审回归：ProcessInput 预流式守卫、思考流清洗、Replay/ContextAct 与类型边界修复
+
+    func testProcessInputPreStreamingSessionSwitchCancelReplayThinkingAndContextActCleanup() async throws {
+        // 1) 预流式探针挂起期间切换会话：旧轮次必须立刻放弃，严禁向新会话追加 "▍" 或启动 inference.generate
+        let (engine, inference, _) = try await makeReadyEngine()
+        let probeEntered = AsyncSignal()
+        let allowProbeFinish = AsyncSignal()
+        let streamCallsAfterProbe = LockedBox<Int>(0)
+        inference.generateHandler = { prompt in
+            if prompt.contains("你只做路由分类") || prompt.contains("You only classify routing") {
+                return AsyncThrowingStream { c in
+                    Task {
+                        probeEntered.signal()
+                        await allowProbeFinish.wait()
+                        c.yield("none")
+                        c.finish()
+                    }
+                }
+            }
+            streamCallsAfterProbe.withValue { $0 += 1 }
+            return AsyncThrowingStream { c in
+                c.yield("不应写入新会话")
+                c.finish()
+            }
+        }
+
+        let inputTask = Task { await engine.processInput("测试预流式切会话") }
+        let entered = await probeEntered.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(entered)
+
+        engine.startNewSession()
+        engine.messages = [ChatMessage(role: .assistant, content: "新会话保留消息")]
+        allowProbeFinish.signal()
+        await inputTask.value
+
+        XCTAssertEqual(engine.messages.count, 1)
+        XCTAssertEqual(engine.messages[0].content, "新会话保留消息", "Pre-streaming session switch must not append placeholder into new session")
+        XCTAssertEqual(streamCallsAfterProbe.value, 0, "Abandoned pre-streaming turn must not invoke main generation")
+
+        // 2) enableThinking == true 跨分片 <|channel>thought\n...<channel|> 转换与保留
+        let (thinkEngine, thinkInference, _) = try await makeReadyEngine()
+        thinkEngine.config.enableThinking = true
+        let thinkReplies = installDirectChatResponder(on: thinkInference)
+        thinkReplies.withValue {
+            $0.append(["<|chan", "nel>thought\n先分析一下", "<chan", "nel|>最终清晰答案。"])
+        }
+        await thinkEngine.processInput("带思考模式回答")
+        await waitUntilNotProcessing(thinkEngine)
+        thinkEngine.flushPendingStreamingMessageContentUpdates()
+        XCTAssertEqual(thinkEngine.messages.last?.role, .assistant)
+        XCTAssertEqual(thinkEngine.messages.last?.content, "[[PHONECLAW_THINK]]先分析一下[[/PHONECLAW_THINK]]最终清晰答案。")
+
+        // 3) replayImageAttachments + attachReplayImagesToMessage == false：模型看到图但用户气泡不重复挂图
+        let remoteMM = ModelDescriptor(
+            id: "remote::test-replay",
+            displayName: "Remote Replay",
+            family: .gemma4,
+            artifactKind: .remoteEndpoint,
+            downloadURLs: [URL(string: "https://example.com/replay")!],
+            fileName: "replay",
+            expectedFileSize: 0,
+            capabilities: ModelDescriptor.gemma4E2B.capabilities,
+            runtimeProfile: ModelDescriptor.gemma4E2B.runtimeProfile
+        )
+        let (replayEngine, replayInference, _) = try await makeReadyEngine(
+            extraModels: [remoteMM],
+            selectedModelID: remoteMM.id
+        )
+        let replayAttachment = try XCTUnwrap(ChatImageAttachment(image: makeSolidImage(size: CGSize(width: 32, height: 32))))
+        replayInference.enqueueResponse("重放图片解析结果。")
+        await replayEngine.processInput(
+            "帮我再看下细节",
+            replayImageAttachments: [replayAttachment],
+            attachReplayImagesToMessage: false
+        )
+        await waitUntilNotProcessing(replayEngine)
+        XCTAssertEqual(replayInference.recordedMultimodalCalls.last?.imageCount, 1)
+        XCTAssertTrue(replayEngine.messages.first(where: { $0.role == .user })?.images.isEmpty == true)
+        XCTAssertEqual(replayEngine.messages.last?.content, "重放图片解析结果。")
+
+        // 4) forcedContextAct == .explainLastResult 且同时存在 pendingImageFollowUpContext 返回 NORMAL_TEXT：
+        //    必须移除早期 "▍" 占位符，不能残留空白占位气泡
+        let (ctxEngine, ctxInference, _) = try await makeReadyEngine()
+        ctxEngine.messages = [
+            ChatMessage(role: .user, content: "上一轮查询"),
+            ChatMessage(
+                role: .skillResult,
+                content: jsonString(["success": true, "result": "今日步数 6500 步"]),
+                skillName: "health-query",
+                skillResultKind: .toolExecution
+            ),
+            ChatMessage(role: .assistant, content: "今天一共走了 6500 步。")
+        ]
+        ctxEngine.recordRecentImageFollowUpContext(attachments: [replayAttachment], assistantSummary: "上一张图的摘要")
+        ctxInference.generateHandler = { prompt in
+            if prompt.contains("RE_MULTIMODAL") || prompt.contains("IMAGE_TEXT") {
+                return AsyncThrowingStream { c in c.yield("NORMAL_TEXT"); c.finish() }
+            }
+            if prompt.contains("你只做路由分类") || prompt.contains("You only classify routing") {
+                return AsyncThrowingStream { c in c.yield("none"); c.finish() }
+            }
+            return AsyncThrowingStream { c in c.yield("刚才的结果说明你今天走了 6500 步。"); c.finish() }
+        }
+        await ctxEngine.processInput("解释一下刚才的结果", forcedContextAct: .explainLastResult)
+        await waitUntilNotProcessing(ctxEngine)
+        XCTAssertFalse(ctxEngine.messages.contains(where: { $0.content == "▍" }), "Early placeholder must be removed before answerFromPriorContextArtifact")
+        XCTAssertEqual(ctxEngine.messages.last?.content, "刚才的结果说明你今天走了 6500 步。")
+
+        // 5) ImageFollowUp 词边界匹配：UNKNOWN / NONE / CANNOT / EYES 不得误命中 NO 或 YES
+        let (imgEngine, imgInference, _) = try await makeReadyEngine()
+        for ambiguous in ["UNKNOWN", "NONE", "CANNOT DETERMINE", "EYES ONLY"] {
+            imgInference.enqueueResponse(ambiguous)
+            let route = await imgEngine.classifyImageFollowUpRoute(assistantSummary: "图里有只猫", userQuestion: "无关问题")
+            XCTAssertEqual(route, .normalText, "Ambiguous token '\(ambiguous)' must not false-match YES/NO substring")
+        }
+
+        // 6) PreloadedSkillToolFallback：JSON 解析出的 Bool (__NSCFBoolean) 不得被当成可修正整数键；重复 skill ID 不得崩溃
+        let jsonData = Data("{\"title\":\"周会\",\"include_notes\":true}".utf8)
+        let parsedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        XCTAssertNil(
+            imgEngine.correctableIntegerArgumentKey(in: parsedJSON),
+            "JSON boolean (__NSCFBoolean) must not be treated as numeric integer argument"
+        )
+        let dupSkillA = PromptBuilder.PreloadedSkill(
+            id: "health", displayName: "Health A", type: .device, activationMode: .prompt,
+            body: "a", allowedTools: ["health-query"], compactSchema: "a"
+        )
+        let dupSkillB = PromptBuilder.PreloadedSkill(
+            id: "health", displayName: "Health B", type: .device, activationMode: .prompt,
+            body: "b", allowedTools: ["health-report"], compactSchema: "b"
+        )
+        XCTAssertEqual(imgEngine.scopedToolNames(for: ["health"], preloadedSkills: [dupSkillA, dupSkillB]), ["health-report"])
+
+        // 7) imageFollowUp 修复任务在同会话内被 cancelActiveGeneration() 取消：必须清掉 "▍" 并终结为 .userCancelled
+        let (cancelRepairEngine, cancelRepairInference, _) = try await makeReadyEngine()
+        cancelRepairEngine.recordRecentImageFollowUpContext(attachments: [replayAttachment], assistantSummary: "图里有大海。")
+        let cancelRepairEntered = AsyncSignal()
+        let allowCancelRepairFinish = AsyncSignal()
+        let repairCallSeq = LockedBox<Int>(0)
+        cancelRepairInference.generateHandler = { _ in
+            let idx = repairCallSeq.withValue { v -> Int in
+                v += 1
+                return v
+            }
+            if idx == 1 {
+                return AsyncThrowingStream { c in c.yield("IMAGE_TEXT"); c.finish() }
+            }
+            if idx == 2 {
+                return AsyncThrowingStream { c in c.yield("图里主要是大海"); c.finish() }
+            }
+            return AsyncThrowingStream { c in
+                Task {
+                    cancelRepairEntered.signal()
+                    await allowCancelRepairFinish.wait()
+                    c.finish(throwing: CancellationError())
+                }
+            }
+        }
+        await cancelRepairEngine.processInput("海是什么颜色")
+        let enteredCancelRepair = await cancelRepairEntered.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(enteredCancelRepair)
+
+        cancelRepairEngine.cancelActiveGeneration()
+        allowCancelRepairFinish.signal()
+        await waitUntilNotProcessing(cancelRepairEngine)
+        XCTAssertFalse(cancelRepairEngine.messages.contains(where: { $0.content.contains("▍") }))
+
+        // 8) ChatSessionStore 切换会话 / 新建会话时必须取消挂起的防抖保存，避免旧会话防抖任务残留
+        let storeDir = try makeTempDir(prefix: "SessionStoreCancelOnSwitch")
+        let storeDefaults = makeIsolatedDefaults()
+        let switchStore = ChatSessionStore(sessionsDirectory: storeDir, defaults: storeDefaults)
+        let s1 = switchStore.currentSessionID
+        switchStore.saveSession(id: s1, messages: [ChatMessage(role: .user, content: "原始会话1")])
+        switchStore.scheduleSave { [ChatMessage(role: .user, content: "不应落盘的覆盖内容")] }
+        let s2 = switchStore.newSession()
+        XCTAssertNotEqual(s2, s1)
+        try? await Task.sleep(for: .milliseconds(420))
+        XCTAssertEqual(switchStore.loadSessionRecord(id: s1)?.messages.first?.content, "原始会话1")
     }
 }

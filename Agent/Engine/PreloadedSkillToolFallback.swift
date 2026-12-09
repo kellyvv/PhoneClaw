@@ -140,7 +140,7 @@ extension AgentEngine {
         for skillIds: [String],
         preloadedSkills: [PromptBuilder.PreloadedSkill]
     ) -> [String]? {
-        let preloadedById = Dictionary(uniqueKeysWithValues: preloadedSkills.map { ($0.id, $0) })
+        let preloadedById = Dictionary(preloadedSkills.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let uniqueSkillIds = Array(NSOrderedSet(array: skillIds)) as? [String] ?? skillIds
         guard uniqueSkillIds.count == 1,
               let skillId = uniqueSkillIds.first,
@@ -159,7 +159,7 @@ extension AgentEngine {
             return nil
         }
 
-        let preloadedById = Dictionary(uniqueKeysWithValues: preloadedSkills.map { ($0.id, $0) })
+        let preloadedById = Dictionary(preloadedSkills.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let uniqueSkillIds = Array(NSOrderedSet(array: skillIds)) as? [String] ?? skillIds
         guard uniqueSkillIds.count == 1,
               let skillId = uniqueSkillIds.first,
@@ -188,7 +188,7 @@ extension AgentEngine {
         skillIds: [String],
         preloadedSkills: [PromptBuilder.PreloadedSkill]
     ) -> String {
-        let preloadedById = Dictionary(uniqueKeysWithValues: preloadedSkills.map { ($0.id, $0) })
+        let preloadedById = Dictionary(preloadedSkills.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let uniqueSkillIds = Array(NSOrderedSet(array: skillIds)) as? [String] ?? skillIds
 
         return uniqueSkillIds.compactMap { skillId -> String? in
@@ -296,6 +296,10 @@ extension AgentEngine {
 
         let numericKeys = arguments.keys.filter { key in
             guard let value = arguments[key] else { return false }
+            if value is Bool { return false }
+            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return false
+            }
             return value is Int
                 || value is Double
                 || value is Float

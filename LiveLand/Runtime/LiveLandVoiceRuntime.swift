@@ -288,10 +288,12 @@ final class LiveLandVoiceRuntime {
 
     func handleTurnStarted() async {
         guard isRunning else { return }
+        let generation = turnGeneration
         listeningRefreshTask?.cancel()
         listeningRefreshTask = nil
         if hasVisibleSkillPresentation {
             await updateListening()
+            guard isRunning, turnGeneration == generation else { return }
         }
         liveActivitySkillSignalSeen = false
         resetSkillPromptState()
@@ -370,6 +372,7 @@ final class LiveLandVoiceRuntime {
         guard let agentEngine else {
             let message = "LiveLand 尚未连接到 PhoneClaw Agent。"
             await showFinalResult(message, success: false, status: message)
+            guard isRunning, phase == .processing, turnGeneration == generation else { return }
             phase = .listening
             scheduleListeningRefresh(after: generation, delay: timings.resultDwell)
             return
@@ -377,9 +380,11 @@ final class LiveLandVoiceRuntime {
 
         if isAppInBackground {
             let preparedForBackground = await ensureRuntimeReadyForLiveLandAgent(agentEngine: agentEngine)
+            guard isRunning, phase == .processing, turnGeneration == generation else { return }
             guard preparedForBackground else {
                 let message = "LiveLand 后台语音运行无法切换到 CPU backend，请稍后再试。"
                 await showFinalResult(message, success: false, status: message)
+                guard isRunning, phase == .processing, turnGeneration == generation else { return }
                 phase = .listening
                 scheduleListeningRefresh(after: generation, delay: timings.resultDwell)
                 return
@@ -411,6 +416,7 @@ final class LiveLandVoiceRuntime {
             skillName: result.skillID,
             toolName: result.toolName
         )
+        guard isRunning, phase == .processing, turnGeneration == generation else { return }
         phase = .listening
         scheduleListeningRefresh(after: generation, delay: timings.resultDwell)
     }

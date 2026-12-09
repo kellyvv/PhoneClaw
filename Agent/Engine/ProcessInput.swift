@@ -94,6 +94,10 @@ extension AgentEngine {
                 assistantSummary: recentImageContext.assistantSummary,
                 userQuestion: normalizedText
             )
+            guard shouldContinuePreStreamingTurn(turnContext) else {
+                abortPreStreamingTurn(turnContext, earlyPlaceholderIndex: earlyAssistantPlaceholderIndex, reason: "pre_streaming_image_follow_up_abandoned")
+                return
+            }
             switch followUpRoute {
             case .reMultimodal:
                 promptAttachments = recentImageContext.attachments
@@ -129,6 +133,10 @@ extension AgentEngine {
         var ios27RouteDecision: GuardedSkillRouteDecision?
         if !requiresMultimodal, matchedSkillIdsForTurn.isEmpty, !guardedRouteBlocksModelIntent {
             ios27RouteDecision = await ios27FoundationSkillRouteDecision(for: normalizedText)
+            guard shouldContinuePreStreamingTurn(turnContext) else {
+                abortPreStreamingTurn(turnContext, earlyPlaceholderIndex: earlyAssistantPlaceholderIndex, reason: "pre_streaming_ios27_route_abandoned")
+                return
+            }
             if ios27RouteDecision?.action == .useSkill,
                let skillID = ios27RouteDecision?.skillID {
                 matchedSkillIdsForTurn = [skillID]
@@ -147,6 +155,10 @@ extension AgentEngine {
            !ios27RouteBlocksModelIntent {
             if shouldAttemptModelIntent {
                 matchedSkillIdsForTurn = await modelIntentRoutedSkillIds(for: normalizedText)
+                guard shouldContinuePreStreamingTurn(turnContext) else {
+                    abortPreStreamingTurn(turnContext, earlyPlaceholderIndex: earlyAssistantPlaceholderIndex, reason: "pre_streaming_intent_route_abandoned")
+                    return
+                }
             } else if activeKVConversation {
                 log("[SkillRouter] source=kv_guard action=answerDirectly selected=none reason=bypass_model_intent_probe_preserve_kv")
             }
@@ -184,10 +196,15 @@ extension AgentEngine {
                     artifact: previousArtifact,
                     forcedAct: forcedContextAct
                 )
+                guard shouldContinuePreStreamingTurn(turnContext) else {
+                    abortPreStreamingTurn(turnContext, earlyPlaceholderIndex: earlyAssistantPlaceholderIndex, reason: "pre_streaming_context_classify_abandoned")
+                    return
+                }
                 if let decision {
                     if decision.blocksToolExecution {
                         switch decision.act {
                         case .verifyLastResult, .explainLastResult, .clarifyLastResult, .elaborateLastResult, .transformLastResult:
+                            removeEarlyPlaceholderIfUnused(earlyAssistantPlaceholderIndex)
                             self.lastTurnMatchedSkillIds = []
                             await answerFromPriorContextArtifact(
                                 userQuestion: normalizedText,
@@ -333,6 +350,10 @@ extension AgentEngine {
                 historyDepth: 0
             )
             await prepareSessionGroupTransitionIfNeeded(for: multimodalPlan)
+            guard shouldContinuePreStreamingTurn(turnContext) else {
+                abortPreStreamingTurn(turnContext, earlyPlaceholderIndex: msgIndex, reason: "pre_streaming_multimodal_session_transition_abandoned")
+                return
+            }
             var multimodalBuffer = ""
 
             markStreamingStarted(context: turnContext)
@@ -618,6 +639,10 @@ extension AgentEngine {
             log("[Agent] KV cache delta mode: \(streamingPrompt.count) chars (vs full \(lightPrompt.count) chars)")
         }
         await prepareSessionGroupTransitionIfNeeded(for: textPromptPlan)
+        guard shouldContinuePreStreamingTurn(turnContext) else {
+            abortPreStreamingTurn(turnContext, earlyPlaceholderIndex: earlyAssistantPlaceholderIndex, reason: "pre_streaming_text_session_transition_abandoned")
+            return
+        }
         log("[Agent] text prompt mode=\(shouldUseFullAgentPrompt ? "agent" : "light"), planner-input-chars=\(plannerInputPrompt.count), streaming-chars=\(streamingPrompt.count), skills=\(activeSkillInfos.count)")
         logPromptDiagnostics(
             label: shouldUseFullAgentPrompt ? "processInput.agent" : "processInput.light",
@@ -643,7 +668,8 @@ extension AgentEngine {
             )
 
             if plannerHandled {
-                if messages.indices.contains(msgIndex),
+                if sessionStore.currentSessionID == turnContext.sessionID,
+                   messages.indices.contains(msgIndex),
                    messages[msgIndex].role == .assistant,
                    messages[msgIndex].content == "▍" {
                     messages.remove(at: msgIndex)
@@ -783,8 +809,15 @@ extension AgentEngine {
                                 msgIndex: msgIndex,
                                 turnContext: turnContext
                             )
-                            guard !Task.isCancelled, self.isCurrentTurnOwner(turnContext) else {
-                                self.finishTurn(context: turnContext)
+                            guard !Task.isCancelled else {
+                                if self.isCurrentTurnOwner(turnContext), self.messages.indices.contains(msgIndex) {
+                                    self.settleCancelledMessage(at: msgIndex)
+                                }
+                                self.finishTurn(context: turnContext, userCancelled: true)
+                                return
+                            }
+                            guard self.isCurrentTurnOwner(turnContext) else {
+                                self.abandonTurnIfOwner(turnContext, reason: "image_follow_up_repair_session_changed")
                                 return
                             }
                             if self.messages.indices.contains(msgIndex) {
@@ -1215,6 +1248,41 @@ extension AgentEngine {
         }
         PCLog.event("turn_abandoned", detail: "\(ownerDetail(context)) reason=\(reason)")
         finishTurn(context: context, error: reason)
+    }
+
+    func shouldContinuePreStreamingTurn(_ context: GenerationTurnContext) -> Bool {
+        guard !Task.isCancelled,
+              isActiveTurnContinuationValid(context, expectedSessionID: context.sessionID),
+              coordinator.currentTransaction?.state != .cancelling else {
+            return false
+        }
+        return true
+    }
+
+    func removeEarlyPlaceholderIfUnused(_ index: Int?) {
+        guard let index,
+              messages.indices.contains(index),
+              messages[index].role == .assistant,
+              messages[index].content == "▍" else {
+            return
+        }
+        messages.remove(at: index)
+    }
+
+    func abortPreStreamingTurn(
+        _ context: GenerationTurnContext,
+        earlyPlaceholderIndex: Int?,
+        reason: String
+    ) {
+        if sessionStore.currentSessionID == context.sessionID {
+            removeEarlyPlaceholderIfUnused(earlyPlaceholderIndex)
+        }
+        let isCancelling = Task.isCancelled || coordinator.currentTransaction?.state == .cancelling
+        if isCancelling {
+            finishTurn(context: context, userCancelled: true)
+        } else {
+            abandonTurnIfOwner(context, reason: reason)
+        }
     }
 
     func isCurrentTurnOwner(_ context: GenerationTurnContext) -> Bool {

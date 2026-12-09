@@ -692,17 +692,31 @@ enum CalendarTools {
 
     static func boundedInt(_ value: Any?, defaultValue: Int, min: Int, max: Int) -> Int {
         let raw: Int?
-        switch value {
-        case let int as Int:
-            raw = int
-        case let double as Double:
-            raw = Int(double)
-        case let number as NSNumber:
-            raw = number.intValue
-        case let string as String:
-            raw = Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
+        if value is Bool {
             raw = nil
+        } else if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            raw = nil
+        } else {
+            switch value {
+            case let int as Int:
+                raw = int
+            case let double as Double:
+                if double.isNaN {
+                    raw = nil
+                } else if double <= Double(min) {
+                    raw = min
+                } else if double >= Double(max) {
+                    raw = max
+                } else {
+                    raw = Int(double)
+                }
+            case let number as NSNumber:
+                raw = number.intValue
+            case let string as String:
+                raw = Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
+            default:
+                raw = nil
+            }
         }
         let resolved = raw ?? defaultValue
         return Swift.max(min, Swift.min(max, resolved))

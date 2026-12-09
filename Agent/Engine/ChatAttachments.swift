@@ -32,7 +32,7 @@ extension ChatImageAttachment {
     static func preparedImage(_ image: UIImage, maxDimension: CGFloat = storageMaxDimension) -> UIImage {
         let originalSize = image.size
         let longestSide = max(originalSize.width, originalSize.height)
-        guard longestSide > maxDimension, longestSide > 0 else {
+        guard maxDimension.isFinite, maxDimension > 0, longestSide > maxDimension, longestSide > 0 else {
             return image
         }
 
@@ -80,7 +80,9 @@ extension ChatImageAttachment {
 
 extension ChatAudioAttachment {
     init?(snapshot: AudioCaptureSnapshot) {
-        guard snapshot.sampleRate > 0,
+        guard snapshot.sampleRate.isFinite,
+              snapshot.sampleRate > 0,
+              snapshot.sampleRate <= Double(Int32.max),
               (!snapshot.pcm.isEmpty || (snapshot.rawFileData?.isEmpty == false)) else { return nil }
         let wavBytes: Data
         let waveformValues: [Float]
@@ -106,7 +108,7 @@ extension ChatAudioAttachment {
     }
 
     var formattedDuration: String {
-        let safeDuration = duration.isFinite ? max(0, duration) : 0
+        let safeDuration = duration.isFinite ? min(max(0, duration), Double(Int.max / 2)) : 0
         let totalSeconds = Int(safeDuration.rounded())
         if totalSeconds >= 60 {
             return "\(totalSeconds / 60)′\(String(format: "%02d", totalSeconds % 60))″"
@@ -125,7 +127,7 @@ extension ChatAudioAttachment {
             let end = min(index + samplesPerBucket, pcm.count)
             let slice = pcm[index..<end]
             let peak = slice.reduce(Float.zero) { current, sample in
-                max(current, abs(sample))
+                sample.isFinite ? max(current, abs(sample)) : current
             }
             levels.append(peak)
             index = end

@@ -169,14 +169,12 @@ enum HealthTools {
 
         init(rawValue: String) {
             let normalized = HealthTools.normalizedHealthSelector(rawValue)
-            if normalized.contains("activity") || normalized.contains("exercise") || normalized.contains("运动") || normalized.contains("活動") || normalized.contains("活动") {
-                self = .activity
-            } else if normalized.contains("step") || normalized.contains("步") {
+            if normalized.contains("active_energy") || normalized.contains("activeenergy") || normalized.contains("calorie") || normalized.contains("kcal") || normalized.contains("卡路") || normalized.contains("千卡") || normalized.contains("熱量") || normalized.contains("热量") || normalized.contains("能量") || normalized.contains("エネルギー") {
+                self = .activeEnergy
+            } else if normalized.contains("step") || normalized.contains("步") || normalized.contains("歩") {
                 self = .steps
             } else if normalized.contains("distance") || normalized.contains("公里") || normalized.contains("距離") || normalized.contains("距离") {
                 self = .distance
-            } else if normalized.contains("active_energy") || normalized.contains("activeenergy") || normalized.contains("calorie") || normalized.contains("kcal") || normalized.contains("卡路") || normalized.contains("千卡") || normalized.contains("熱量") || normalized.contains("热量") || normalized.contains("能量") {
-                self = .activeEnergy
             } else if normalized.contains("sleep") || normalized.contains("睡") {
                 self = .sleep
             } else if normalized.contains("workout") || normalized.contains("fitness") || normalized.contains("training") || normalized.contains("健身") || normalized.contains("训练") || normalized.contains("訓練") {
@@ -189,6 +187,8 @@ enum HealthTools {
                 self = .heartRate
             } else if normalized.contains("weight") || normalized.contains("体重") || normalized.contains("體重") {
                 self = .weight
+            } else if normalized.contains("activity") || normalized.contains("exercise") || normalized.contains("运动") || normalized.contains("活動") || normalized.contains("活动") {
+                self = .activity
             } else if normalized.contains("report") || normalized.contains("summary") || normalized.contains("健康") || normalized.contains("health") {
                 self = .report
             } else {
@@ -222,7 +222,13 @@ enum HealthTools {
                 self = .week
             } else if normalized.contains("month") || normalized.contains("月") {
                 self = .month
-            } else if normalized.contains("last_n") || normalized.contains("range") || normalized.contains("這幾") || normalized.contains("这几") || normalized.contains("最近几") || normalized.contains("最近幾") {
+            } else if normalized.contains("last_n")
+                || normalized.contains("range")
+                || normalized.contains("這幾")
+                || normalized.contains("这几")
+                || normalized.contains("最近几")
+                || normalized.contains("最近幾")
+                || normalized.range(of: #"(?:最近|过去|過去|近|last_?|past_?)\d+_?(?:天|日|days?)"#, options: .regularExpression) != nil {
                 self = .lastNDays
             } else if normalized.contains("recent") || normalized.contains("最近") {
                 self = .recent
@@ -252,8 +258,9 @@ enum HealthTools {
         init(args: [String: Any]) {
             metric = HealthMetric(rawValue: HealthTools.stringArg(args, keys: ["metric", "type", "item", "query"]))
             range = HealthRange(rawValue: HealthTools.stringArg(args, keys: ["range", "period", "time_range", "timeRange"]))
-            days = HealthTools.healthDays(from: args, defaultValue: 7, maximum: 90)
-            hasExplicitDays = args["days"] != nil
+            let parsedDays = HealthTools.explicitDays(from: args)
+            days = max(1, min(90, parsedDays ?? 7))
+            hasExplicitDays = parsedDays != nil
         }
     }
 
@@ -1440,13 +1447,27 @@ enum HealthTools {
             .replacingOccurrences(of: " ", with: "_")
     }
 
+    static func explicitDays(from args: [String: Any]) -> Int? {
+        guard let value = args["days"] else { return nil }
+        if value is Bool { return nil }
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
+        if let intValue = value as? Int {
+            return intValue
+        }
+        if let rawString = value as? String {
+            return Int(rawString.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
     static func healthDays(
         from args: [String: Any],
         defaultValue: Int,
         maximum: Int
     ) -> Int {
-        let rawDays = (args["days"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestedDays = (args["days"] as? Int) ?? rawDays.flatMap(Int.init) ?? defaultValue
+        let requestedDays = explicitDays(from: args) ?? defaultValue
         return max(1, min(maximum, requestedDays))
     }
 

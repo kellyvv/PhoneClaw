@@ -167,6 +167,7 @@ enum ClipboardTools {
         from text: String,
         maxCharacters: Int = 500
     ) -> (preview: String, truncated: Bool)? {
+        guard maxCharacters > 0 else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 

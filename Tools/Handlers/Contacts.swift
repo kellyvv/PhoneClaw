@@ -207,7 +207,10 @@ enum ContactsTools {
             localDigits = digits
         }
 
-        if localDigits.count == 11, localDigits.hasPrefix("1") {
+        if localDigits.count == 11,
+           localDigits.hasPrefix("1"),
+           let secondDigit = localDigits.dropFirst().first,
+           ("3"..."9").contains(secondDigit) {
             let first = localDigits.prefix(3)
             let middle = localDigits.dropFirst(3).prefix(4)
             let last = localDigits.suffix(4)

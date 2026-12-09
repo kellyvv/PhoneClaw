@@ -325,6 +325,7 @@ class LiveModeEngine {
 
         guard vad.isAvailable else {
             print("[Live] ❌ VAD not available")
+            teardownAudioResources()
             turnPhase = .inactive
             state = .idle
             statusMessage = liveStrings.vadUnavailable
@@ -359,26 +360,14 @@ class LiveModeEngine {
 
         vad.onProbabilityUpdate = { [weak self] probability in
             Task { @MainActor in
-                guard let self else { return }
-                // Probability no longer gates barge-in directly.
-                // Pipecat-style interruption uses semantic confirmation from ASR.
-                self.inputLevel = max(0, min(Double(probability), 1))
+                self?.handleVADProbabilityUpdate(probability)
             }
         }
 
         // Wire audio idle detection
         io.onAudioInputIdle = { [weak self] in
             Task { @MainActor in
-                guard let self else { return }
-                // Only act on idle during processing — during starting/speaking/listening
-                // the audio input may be legitimately quiet (e.g. TTS initialization takes ~3s)
-                guard self.turnPhase == .processing else { return }
-                print("[Live] ⚠️ Audio input idle — full cleanup")
-                await self.cancelActiveGeneration()
-                self.turnController.reset()
-                self.turnPhase = .listening
-                self.state = .listening
-                self.statusMessage = self.liveStrings.listeningPrompt
+                await self?.handleAudioInputIdle()
             }
         }
 
@@ -396,6 +385,7 @@ class LiveModeEngine {
         statusMessage = liveStrings.preparing
 
         guard let inference, inference.isLoaded else {
+            teardownAudioResources()
             turnPhase = .inactive
             state = .idle
             statusMessage = liveStrings.loadModelFirst
@@ -412,6 +402,7 @@ class LiveModeEngine {
             try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)
         } catch {
             print("[Live] ❌ Failed to enter Live conversation: \(error)")
+            teardownAudioResources()
             turnPhase = .inactive
             state = .idle
             statusMessage = liveStrings.initializationFailed
@@ -455,15 +446,17 @@ class LiveModeEngine {
         let playbackStartT0 = CFAbsoluteTimeGetCurrent()
         audioIO?.onPlaybackStarted = { [weak self] in
             Task { @MainActor in
-                let stateT = CFAbsoluteTimeGetCurrent()
-                self?.turnPhase = .speaking
-                self?.state = .speaking
-                self?.statusMessage = ""
-                print("[Live] 🔆 Orb bright at playback start (Δ\(Int((stateT - playbackStartT0) * 1000))ms from synth start)")
+                self?.handleGreetingPlaybackStarted(synthStartedAt: playbackStartT0)
             }
         }
 
-        if let wavData = tts.synthesize(spoken) {
+        let wavData = await Self.synthesizeWithTimeout(tts: tts, text: spoken)
+        guard turnPhase == .starting else {
+            audioIO?.onPlaybackStarted = nil
+            return
+        }
+
+        if let wavData {
             await tts.playWAV(wavData)
         } else if tts.allowsSystemFallback {
             turnPhase = .speaking
@@ -481,8 +474,11 @@ class LiveModeEngine {
         audioIO?.onPlaybackStarted = nil
         lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
 
-        // 4. conversation 已有 context (system + greeting)，后续 turn 直接复用
-        guard turnPhase == .speaking else { return }
+        // 4. conversation 已有 context (system + greeting)，后续 turn 直接复用。
+        //    注意：onPlaybackStarted 经由 Task { @MainActor } 异步切回主线程，若 WAV 极短或
+        //    playWAV 快速返回时 turnPhase 可能仍为 .starting（尚未轮到该 Task），必须放行
+        //    .starting || .speaking，同时拦截 .stopping / .inactive。
+        guard turnPhase == .starting || turnPhase == .speaking else { return }
 
         turnPhase = .listening
         state = .listening
@@ -495,6 +491,21 @@ class LiveModeEngine {
         await stopLegacy()
     }
 
+    private func teardownAudioResources() {
+        // 先断 handler，再清 analyser（防止 displayLink 读到 deallocating 对象）
+        audioIO?.visualisationInputRawHandler = nil
+        audioIO?.visualisationInputHandler  = nil
+        audioIO?.visualisationOutputHandler = nil
+        audioIO?.onPlaybackStarted = nil
+        audioIO?.onAudioInputIdle = nil
+        inputAnalyser  = nil
+        outputAnalyser = nil
+
+        audioIO?.stop()
+        audioIO = nil
+        tts.audioIO = nil
+    }
+
     @MainActor
     private func stopLegacy() async {
         guard turnPhase != .stopping, turnPhase != .inactive else { return }
@@ -505,16 +516,7 @@ class LiveModeEngine {
 
         await inference?.exitLiveMode()
 
-        // 先断 handler，再清 analyser（防止 displayLink 读到 deallocating 对象）
-        audioIO?.visualisationInputRawHandler = nil
-        audioIO?.visualisationInputHandler  = nil
-        audioIO?.visualisationOutputHandler = nil
-        inputAnalyser  = nil
-        outputAnalyser = nil
-
-        audioIO?.stop()
-        audioIO = nil
-        tts.audioIO = nil
+        teardownAudioResources()
 
         turnController.reset()
 
@@ -606,6 +608,42 @@ class LiveModeEngine {
         } else {
             handleCurrentTurnSpeechChunk(chunk)
         }
+    }
+
+    func handleVADProbabilityUpdate(_ probability: Float) {
+        guard turnPhase != .inactive, turnPhase != .stopping else { return }
+        // Probability no longer gates barge-in directly.
+        // Pipecat-style interruption uses semantic confirmation from ASR.
+        inputLevel = max(0, min(Double(probability), 1))
+    }
+
+    func handleGreetingPlaybackStarted(synthStartedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        guard turnPhase == .starting else { return }
+        let stateT = CFAbsoluteTimeGetCurrent()
+        turnPhase = .speaking
+        state = .speaking
+        statusMessage = ""
+        print("[Live] 🔆 Orb bright at playback start (Δ\(Int((stateT - synthStartedAt) * 1000))ms from synth start)")
+    }
+
+    func handleAudioInputIdle() async {
+        // Only act on idle during processing — during starting/speaking/listening
+        // the audio input may be legitimately quiet (e.g. TTS initialization takes ~3s)
+        guard turnPhase == .processing else { return }
+        print("[Live] ⚠️ Audio input idle — full cleanup")
+        await cancelActiveGeneration()
+        // Re-check phase after suspension: stop() may have transitioned to .stopping/.inactive.
+        guard turnPhase == .processing else { return }
+        turnController.reset()
+        turnPhase = .listening
+        state = .listening
+        statusMessage = liveStrings.listeningPrompt
+    }
+
+    func enterStartingForTesting() {
+        turnPhase = .starting
+        state = .idle
+        statusMessage = liveStrings.preparing
     }
 
     func enterListeningForTesting() {
@@ -739,12 +777,16 @@ class LiveModeEngine {
         clearPendingInterruption()
 
         turnGeneration &+= 1
+        let promotedGen = turnGeneration
         turnController.reset()
         turnController.handleSpeechStart()
         turnPhase = .recording
         state = .recording
 
         stopSynthesisPipeline()
+        // Cancel superseded generation immediately before any suspension so a delayed
+        // TTS reset task can never cancel a newer turn's inference.
+        inference?.cancel()
 
         if transcript.isEmpty {
             print("[Live] ⚡ Barge-in — user turn started")
@@ -753,13 +795,12 @@ class LiveModeEngine {
         }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.turnGeneration == promotedGen else { return }
             if let override = self.ttsResetOverride {
                 await override()
             } else {
                 await self.ttsQueue?.reset()
             }
-            self.inference?.cancel()
         }
     }
 
@@ -887,11 +928,14 @@ class LiveModeEngine {
 
         var parser = LiveTurnCompletionParser()
         let parsed = parser.consume(text)
+        if case .suppressed = parser.state {
+            return fallbackIncompleteTurnFollowUp(for: type)
+        }
         let parsedSpoken = parsed.speakableText.isEmpty ? parser.finalizeWithoutMarker() : parsed.speakableText
         let spoken = OutputSanitizer.sanitizeFinal(parsedSpoken, mode: .liveVoice)
 
-        if parser.sawCompleteMarker, !spoken.isEmpty {
-            return spoken
+        if parser.sawCompleteMarker {
+            return spoken.isEmpty ? fallbackIncompleteTurnFollowUp(for: type) : spoken
         }
 
         let cleaned = OutputSanitizer.sanitizeFinal(text, mode: .liveVoice)
@@ -1190,7 +1234,9 @@ class LiveModeEngine {
         } catch let memoryError as LiteRTMemoryGuardError {
             print("[Live] ⚠️ LLM aborted by memory guard: \(memoryError.localizedDescription)")
             memoryGuardStatusOverride = memoryError.localizedDescription
-            statusMessage = memoryError.localizedDescription
+            if turnPhase == .processing, turnGeneration == gen {
+                statusMessage = memoryError.localizedDescription
+            }
         } catch {
             print("[Live] ❌ LLM error: \(error)")
         }
@@ -1201,14 +1247,17 @@ class LiveModeEngine {
         synthesisTask = nil
 
         if let incompleteType {
-            currentTurnMetrics = nil
-            lastReply = ""
-
             guard turnPhase == .processing, turnGeneration == gen else {
                 metrics.interrupted = true
+                if currentTurnMetrics?.turnId == gen {
+                    currentTurnMetrics = nil
+                }
                 print(metrics.summary())
                 return
             }
+
+            currentTurnMetrics = nil
+            lastReply = ""
 
             let marker = String(incompleteType.marker)
             print("[Live] \(marker) Incomplete user turn — suppressing assistant reply")
@@ -1221,15 +1270,18 @@ class LiveModeEngine {
             return
         }
 
-        lastReply = OutputSanitizer.sanitizeFinal(rawBuffer, mode: .liveVoice)
-        print("[Live] 💬 Reply: \"\(lastReply.prefix(60))\"")
-
         guard turnPhase == .processing, turnGeneration == gen else {
             metrics.interrupted = true
-            currentTurnMetrics = nil
+            if currentTurnMetrics?.turnId == gen {
+                currentTurnMetrics = nil
+            }
             print(metrics.summary())
             return
         }
+
+        lastReply = OutputSanitizer.sanitizeFinal(rawBuffer, mode: .liveVoice)
+        print("[Live] 💬 Reply: \"\(lastReply.prefix(60))\"")
+
         if let memoryGuardStatusOverride, lastReply.isEmpty {
             currentTurnMetrics = nil
             print(metrics.summary())
@@ -1252,10 +1304,10 @@ class LiveModeEngine {
         }
 
         // Sync TTS timestamp from shared metrics (set by enqueueForPlayback)
-        if let shared = currentTurnMetrics {
+        if let shared = currentTurnMetrics, shared.turnId == gen {
             metrics.ttsFirstChunkAt = shared.ttsFirstChunkAt
+            currentTurnMetrics = nil
         }
-        currentTurnMetrics = nil
 
         // Final guard BEFORE printing metrics — don't report interrupted turns as normal completion
         guard turnPhase == .speaking, turnGeneration == gen else {

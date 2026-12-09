@@ -433,8 +433,11 @@ final class LiveModeAndLiveLandRuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.phase, .listening)
         XCTAssertTrue(liveActivityEvents.contains(where: { $0.phase == "result" && $0.detail == "你好，这是 LiveLand 的回答。" }))
 
-        // 等待 resultDwell 后自动刷新回空聆听态
-        try? await Task.sleep(for: .milliseconds(80))
+        // 等待 resultDwell 后自动刷新回空聆听态（轮询代替固定短 sleep，避免 TSan/高负载抖动）
+        let refreshDeadline = Date().addingTimeInterval(2.0)
+        while Date() < refreshDeadline && resultHistory.last != "" {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         XCTAssertEqual(resultHistory.last, "")
 
         // 2) 整句 ASR 返回空时回退到 streamingTranscript；两者都空时静默返回监听
@@ -579,5 +582,184 @@ final class LiveModeAndLiveLandRuntimeTests: XCTestCase {
         asrGate.signal()
         await turnTask.value
         await runtime.stop(endLiveActivity: false)
+    }
+
+    // MARK: - 5. 对抗复审回归：LiveModeEngine 与 LiveLand 并发竞态、停机守卫与标记泄露修复
+
+    func testLiveModeEngineStopGuardsBargeInStaleTurnIsolationAndSuppressedFollowUpFallback() async {
+        let inference = ScriptedInferenceService()
+        inference.isLoaded = true
+        let engine = LiveModeEngine()
+        engine.setup(inference: inference)
+        engine.ttsEnqueueOverride = { _, _ in }
+        engine.ttsWaitUntilDoneOverride = {}
+        engine.ttsResetOverride = {}
+
+        // 1) stop() 后延迟到达的 onPlaybackStarted / onProbabilityUpdate 绝不能污染已停机的 .idle 状态
+        engine.enterStartingForTesting()
+        await engine.stop()
+        XCTAssertEqual(engine.state, .idle)
+
+        engine.handleGreetingPlaybackStarted()
+        XCTAssertEqual(engine.state, .idle, "Late onPlaybackStarted after stop() must not resurrect .speaking")
+        engine.handleVADProbabilityUpdate(0.95)
+        XCTAssertEqual(engine.inputLevel, 0, "Late onProbabilityUpdate after stop() must not mutate inputLevel")
+
+        // 2) onAudioInputIdle 在 cancelActiveGeneration 挂起期间被 stop() 打断，绝不能恢复回 .listening
+        let flushEntered = AsyncSignal()
+        let allowFlushFinish = AsyncSignal()
+        engine.ttsFlushOverride = {
+            flushEntered.signal()
+            await allowFlushFinish.wait()
+        }
+        engine.enterListeningForTesting()
+        let processingGate = AsyncSignal()
+        let asrEntered = AsyncSignal()
+        engine.asrTranscribeOverride = { _ in
+            asrEntered.signal()
+            await processingGate.wait()
+            return "不会完成"
+        }
+        let turnTask = Task { await engine.runProcessAudioForTesting([0.1]) }
+        let enteredASR = await asrEntered.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(enteredASR)
+        XCTAssertEqual(engine.state, .processing)
+
+        let idleTask = Task { await engine.handleAudioInputIdle() }
+        let enteredFlush = await flushEntered.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(enteredFlush)
+
+        // stop() 并发切入，释放 flush 后 engine 必须保持 .idle 而非被 idleTask 覆盖成 .listening
+        engine.ttsFlushOverride = {}
+        let stopTask = Task { await engine.stop() }
+        allowFlushFinish.signal()
+        await stopTask.value
+        await idleTask.value
+        processingGate.signal()
+        await turnTask.value
+        XCTAssertEqual(engine.state, .idle, "stop() during handleAudioInputIdle must keep engine .idle")
+
+        // 3) Barge-in 必须同步立即 cancel 旧推理，不得因异步 ttsResetOverride 延迟而误杀下一轮推理
+        let resetGate = AsyncSignal()
+        engine.ttsResetOverride = { await resetGate.wait() }
+        engine.asrBeginStreamingOverride = {}
+        engine.asrAppendStreamingOverride = { _ in ASRService.StreamingResult(text: "请先停一下", unitCount: 5) }
+        engine.asrEndStreamingOverride = { ASRService.StreamingResult(text: "请先停一下", unitCount: 5) }
+        engine.asrCancelStreamingOverride = {}
+        engine.enterSpeakingForTesting()
+
+        let cancelsBefore = inference.cancelCount
+        engine.handleVADSpeechStart()
+        engine.handleVADSpeechChunk([0.2])
+        XCTAssertEqual(engine.state, .recording)
+        XCTAssertEqual(inference.cancelCount, cancelsBefore + 1, "Barge-in must cancel superseded inference synchronously before TTS reset awaits")
+
+        // 在旧 ttsReset 仍挂起期间推进新轮次并完成，再释放旧 ttsReset → 不应追加 cancel
+        let cancelsAfterBargeIn = inference.cancelCount
+        resetGate.signal()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(inference.cancelCount, cancelsAfterBargeIn, "Delayed barge-in TTS reset task must not call inference.cancel() again")
+
+        // 4) Stale turn 在被 barge-in 取代后收尾，绝不能覆盖新轮次的 lastReply
+        engine.ttsResetOverride = {}
+        engine.asrTranscribeOverride = { _ in "旧轮问题" }
+        let staleStreamEntered = AsyncSignal()
+        let allowStaleStreamFinish = AsyncSignal()
+        inference.generateLiveHandler = { prompt, _, _ in
+            if prompt.contains("旧轮问题") {
+                return AsyncThrowingStream { c in
+                    Task {
+                        c.yield("✓ 旧轮残留回复")
+                        staleStreamEntered.signal()
+                        await allowStaleStreamFinish.wait()
+                        c.finish()
+                    }
+                }
+            }
+            return AsyncThrowingStream { c in
+                c.yield("✓ 新轮正确回复")
+                c.finish()
+            }
+        }
+
+        engine.enterListeningForTesting()
+        let staleTurnTask = Task { await engine.runProcessAudioForTesting([0.1]) }
+        let staleEntered = await staleStreamEntered.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(staleEntered)
+
+        // 启动新轮次覆盖 generation，并放行旧轮次结束
+        engine.asrTranscribeOverride = { _ in "新轮问题" }
+        await engine.runProcessAudioForTesting([0.2])
+        XCTAssertEqual(engine.lastReply, "新轮正确回复")
+        allowStaleStreamFinish.signal()
+        await staleTurnTask.value
+        XCTAssertEqual(engine.lastReply, "新轮正确回复", "Superseded turn must not overwrite newer turn's lastReply")
+
+        // 5) generateIncompleteTurnFollowUp 遇到模型违规输出 ○ / ◐ / 裸 ✓ 时必须回退本地兜底文案，绝不朗读控制符号
+        inference.generateLiveHandler = nil
+        inference.enqueueResponse("○")
+        let suppressedShort = await engine.generateIncompleteTurnFollowUp(for: .short, transcript: "我刚才")
+        XCTAssertEqual(suppressedShort, engine.fallbackIncompleteTurnFollowUp(for: .short))
+
+        inference.enqueueResponse("◐")
+        let suppressedLong = await engine.generateIncompleteTurnFollowUp(for: .long, transcript: "让我想想")
+        XCTAssertEqual(suppressedLong, engine.fallbackIncompleteTurnFollowUp(for: .long))
+
+        inference.enqueueResponse("✓   ")
+        let emptyAfterCheck = await engine.generateIncompleteTurnFollowUp(for: .short, transcript: "嗯")
+        XCTAssertEqual(emptyAfterCheck, engine.fallbackIncompleteTurnFollowUp(for: .short))
+    }
+
+    func testLiveLandRuntimeStopDuringBackgroundPrepDoesNotRunAgentOrRevertToListening() async throws {
+        let (agentEngine, inference) = try await makeReadyAgentEngine()
+        let continuation = LiveLandBackgroundContinuation(supportsBackgroundGPUOverride: false)
+        let timings = LiveLandVoiceRuntime.DwellTimings(
+            shortPromptDwell: .milliseconds(20),
+            resultDwell: .milliseconds(20),
+            acceptedPromptDelay: .milliseconds(20),
+            minimumDwellSeconds: 0.01,
+            startupConfirmationDwell: .milliseconds(10),
+            backgroundGPULaunchWaitTimeout: 0.05
+        )
+        let runtime = LiveLandVoiceRuntime(backgroundContinuation: continuation, timings: timings)
+        runtime.activateListeningForTesting(agentEngine: agentEngine)
+
+        // 模拟后台切换 CPU 挂起期间用户调用 stop()
+        let loadStarted = AsyncSignal()
+        let allowLoadFinish = AsyncSignal()
+        inference.loadHandler = { _, _ in
+            loadStarted.signal()
+            await allowLoadFinish.wait()
+        }
+
+        runtime.prepareForAppBackground()
+        let prepEntered = await loadStarted.wait(timeoutSeconds: 2.0)
+        XCTAssertTrue(prepEntered)
+
+        runtime.asrTranscribeOverride = { _ in "停机期间不该执行的语音命令" }
+        await runtime.handleTurnStarted()
+        let promptsBefore = inference.recordedPrompts.count
+        let confirmTask = Task {
+            await runtime.handleTurnConfirmed([0.1])
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+
+        let stopTask = Task {
+            await runtime.stop(endLiveActivity: false)
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        allowLoadFinish.signal()
+
+        await stopTask.value
+        await confirmTask.value
+
+        XCTAssertFalse(runtime.isRunning)
+        XCTAssertEqual(runtime.phase, .idle, "stop() during background prep must leave LiveLand .idle, never .listening")
+        XCTAssertEqual(inference.recordedPrompts.count, promptsBefore, "Stopped LiveLand runtime must not invoke AgentEngine")
+
+        // LiveLandBackgroundContinuation override 路径 end(success:) 安全重置 gate 不触碰系统 BGTaskScheduler
+        _ = continuation.gate.markSessionBeginning(canSubmit: true)
+        continuation.end(success: true)
+        XCTAssertFalse(continuation.isGPUContinuationActive)
     }
 }

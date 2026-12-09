@@ -121,6 +121,7 @@ final class ChatSessionStore {
     }
 
     func newSession() -> UUID {
+        cancelPendingSave()
         let newID = diskStore.newSession()
         currentSessionID = newID
         return newID
@@ -128,6 +129,7 @@ final class ChatSessionStore {
 
     func switchToSession(id: UUID) -> [ChatMessage]? {
         guard let messages = diskStore.switchToSession(id: id) else { return nil }
+        cancelPendingSave()
         currentSessionID = diskStore.currentSessionID
         sessionSummaries = diskStore.sessionSummaries
         return messages

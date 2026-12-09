@@ -481,7 +481,7 @@ struct SelectableAssistantTextView: UIViewRepresentable {
     }
 
     private static func applyMarkdownLinks(in attributedText: NSMutableAttributedString) {
-        let pattern = #"\[([^\]\n]{1,160})\]\(((?i:https?)://[^\s)]+)\)"#
+        let pattern = #"\[([^\]\n]{1,160})\]\(((?i:https?)://(?:[^\s()]|\([^\s()]*\))+)\)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullText = attributedText.string
         let matches = regex.matches(
@@ -511,16 +511,28 @@ struct SelectableAssistantTextView: UIViewRepresentable {
         _ matchRange: NSRange,
         in nsText: NSString
     ) -> NSRange {
-        let trailingPunctuation = CharacterSet(charactersIn: ".,!?:;")
+        let trailingPunctuation = CharacterSet(charactersIn: ".,!?:;\"'”’！？：")
         var length = matchRange.length
         while length > 0 {
-            let lastCharRange = NSRange(location: matchRange.location + length - 1, length: 1)
-            let lastUnit = nsText.character(at: lastCharRange.location)
-            guard let scalar = UnicodeScalar(lastUnit),
-                  trailingPunctuation.contains(scalar) else {
+            let lastCharLocation = matchRange.location + length - 1
+            let lastUnit = nsText.character(at: lastCharLocation)
+            guard let scalar = UnicodeScalar(lastUnit) else {
                 break
             }
-            length -= 1
+            if trailingPunctuation.contains(scalar) {
+                length -= 1
+                continue
+            }
+            if scalar == ")" {
+                let candidate = nsText.substring(with: NSRange(location: matchRange.location, length: length))
+                let openCount = candidate.filter { $0 == "(" }.count
+                let closeCount = candidate.filter { $0 == ")" }.count
+                if closeCount > openCount {
+                    length -= 1
+                    continue
+                }
+            }
+            break
         }
         return NSRange(location: matchRange.location, length: length)
     }
@@ -537,7 +549,7 @@ struct SelectableAssistantTextView: UIViewRepresentable {
     }
 
     private static func applyRawURLLinks(in attributedText: NSMutableAttributedString) {
-        let pattern = #"(?i:https?)://[^\s\]\)）>，。；;、]+"#
+        let pattern = #"(?i:https?)://[^\s\]）>，。；;、"'”’！？：]+"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullText = attributedText.string
         let nsText = fullText as NSString
@@ -563,7 +575,7 @@ struct SelectableAssistantTextView: UIViewRepresentable {
     }
 
     private static func applyRawDomainLinks(in attributedText: NSMutableAttributedString) {
-        let pattern = #"(?<![@/:])\b(?:(?i:www)\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\]\)）>，。；;、]*)?"#
+        let pattern = #"(?<![@/:])\b(?:(?i:www)\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\]）>，。；;、"'”’！？：]*)?"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullText = attributedText.string
         let nsText = fullText as NSString
@@ -711,7 +723,7 @@ enum AssistantRenderedTextCache {
         content: String,
         width: CGFloat
     ) -> NSString {
-        let safeWidth = width.isFinite ? width : 0
+        let safeWidth = width.isFinite ? min(max(width, -1_000_000), 1_000_000) : 0
         let roundedWidth = Int(safeWidth.rounded(.toNearestOrAwayFromZero))
         return NSString(string: "\(kind.rawValue)|\(roundedWidth)|\(renderID.uuidString)|\(content)")
     }

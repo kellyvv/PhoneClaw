@@ -23,6 +23,8 @@ final class LiteRTModelStore: ModelInstaller {
     private(set) var resumableModelIDs: Set<String> = []
 
     private var activeTasks: [String: Task<Void, Error>] = [:]
+    @ObservationIgnored
+    private var installGenerations: [String: UInt64] = [:]
 
     @ObservationIgnored
     private var downloaderStorage: ResumableAssetDownloader?
@@ -75,8 +77,8 @@ final class LiteRTModelStore: ModelInstaller {
         // 当成"已安装"算进状态里。详见 cleanupObsoleteCoreMLV46 doc。
         cleanupObsoleteCoreMLV46()
         if registerBackgroundSession {
-            BackgroundDownloadSession.shared.registerManifestRoot(self.modelsDirectory)
-            BackgroundDownloadSession.shared.cancelOrphanedTasks()
+            self.backgroundSession.registerManifestRoot(self.modelsDirectory)
+            self.backgroundSession.cancelOrphanedTasks()
         }
 
         refreshInstallStates()
@@ -254,50 +256,62 @@ final class LiteRTModelStore: ModelInstaller {
             return
         }
 
+        let installGen = (installGenerations[modelID] ?? 0) &+ 1
+        installGenerations[modelID] = installGen
         installStates[modelID] = .checkingSource
         downloadProgress[modelID] = nil
 
-        let initialProgress = await initialDownloadProgress(for: model)
-        installStates[modelID] = .downloading(
-            completedFiles: 0,
-            totalFiles: 1 + model.companionFiles.count,
-            currentFile: model.fileName
-        )
-        downloadProgress[modelID] = initialProgress
-
         let task = Task { [weak self] in
             guard let self else { throw CancellationError() }
+            let initialProgress = await self.initialDownloadProgress(for: model)
+            try Task.checkCancellation()
+            guard self.installGenerations[modelID] == installGen else {
+                throw CancellationError()
+            }
+            self.installStates[modelID] = .downloading(
+                completedFiles: 0,
+                totalFiles: 1 + model.companionFiles.count,
+                currentFile: model.fileName
+            )
+            self.downloadProgress[modelID] = initialProgress
             try await self.performInstall(model: model)
         }
         activeTasks[modelID] = task
 
         do {
             try await task.value
+            guard installGenerations[modelID] == installGen else { return }
             activeTasks[modelID] = nil
             installStates[modelID] = .downloaded
             downloadProgress[modelID] = nil
             resumableModelIDs.remove(modelID)
         } catch is CancellationError {
-            activeTasks[modelID] = nil
-            installStates[modelID] = .notInstalled
-            if downloadProgress[modelID] != nil {
-                resumableModelIDs.insert(modelID)
+            if installGenerations[modelID] == installGen {
+                activeTasks[modelID] = nil
+                installStates[modelID] = .notInstalled
+                if downloadProgress[modelID] != nil {
+                    resumableModelIDs.insert(modelID)
+                }
+                await refreshResumableState(for: model)
             }
-            await refreshResumableState(for: model)
             throw CancellationError()
         } catch DownloadFailure.cancelled {
-            activeTasks[modelID] = nil
-            installStates[modelID] = .notInstalled
-            if downloadProgress[modelID] != nil {
-                resumableModelIDs.insert(modelID)
+            if installGenerations[modelID] == installGen {
+                activeTasks[modelID] = nil
+                installStates[modelID] = .notInstalled
+                if downloadProgress[modelID] != nil {
+                    resumableModelIDs.insert(modelID)
+                }
+                await refreshResumableState(for: model)
             }
-            await refreshResumableState(for: model)
             throw CancellationError()
         } catch {
-            activeTasks[modelID] = nil
-            installStates[modelID] = .failed(userVisibleErrorMessage(for: error))
-            downloadProgress[modelID] = nil
-            await refreshResumableState(for: model)
+            if installGenerations[modelID] == installGen {
+                activeTasks[modelID] = nil
+                installStates[modelID] = .failed(userVisibleErrorMessage(for: error))
+                downloadProgress[modelID] = nil
+                await refreshResumableState(for: model)
+            }
             throw error
         }
     }
@@ -343,10 +357,13 @@ final class LiteRTModelStore: ModelInstaller {
         }
         guard let path = artifactPath(for: model) else {
             purgeIncompletePrimaryArtifactIfNeeded(for: model)
+            purgeIncompleteCompanionsIfNeeded(for: model)
             try? await downloadCoordinator().purge(assetID: model.id)
             throw LiteRTDownloadError.invalidResponse
         }
-        try await validateDownloadedFile(model: model, at: path)
+        if path.standardizedFileURL != downloadedPrimaryURL.standardizedFileURL {
+            try await validateDownloadedFile(model: model, at: path)
+        }
         try await validateRequiredCompanions(for: model, baseDirectory: path.deletingLastPathComponent())
 
         // 下载完成后处理: 解压归档型 companion (例如 ANE .mlmodelc.zip).
@@ -543,6 +560,7 @@ final class LiteRTModelStore: ModelInstaller {
     }
 
     func remove(model: ModelDescriptor) throws {
+        installGenerations[model.id] = (installGenerations[model.id] ?? 0) &+ 1
         activeTasks[model.id]?.cancel()
         activeTasks[model.id] = nil
         let fileManager = FileManager.default
@@ -572,6 +590,7 @@ final class LiteRTModelStore: ModelInstaller {
     }
 
     func cancelInstall(modelID: String) {
+        installGenerations[modelID] = (installGenerations[modelID] ?? 0) &+ 1
         activeTasks[modelID]?.cancel()
         Task { await downloadCoordinator().pause(assetID: modelID) }
         activeTasks[modelID] = nil
@@ -742,8 +761,25 @@ final class LiteRTModelStore: ModelInstaller {
         }
     }
 
-    nonisolated private func isUserModelPath(_ url: URL) -> Bool {
-        url.standardizedFileURL.path.hasPrefix(modelsDirectory.standardizedFileURL.path)
+    private func purgeIncompleteCompanionsIfNeeded(for model: ModelDescriptor) {
+        let fm = FileManager.default
+        for companion in model.companionFiles where companion.expectedFileSize > 0 {
+            for candidate in companionStorageCandidates(for: companion, baseDirectory: modelsDirectory)
+                where isUserModelPath(candidate) && fm.fileExists(atPath: candidate.path) {
+                guard !completeFileExists(at: candidate, expectedSize: companion.expectedFileSize) else {
+                    continue
+                }
+                PCLog.debug("[ModelStore] ⚠️ companion \(candidate.lastPathComponent) 文件不完整，已自动清理")
+                try? fm.removeItem(at: candidate)
+            }
+        }
+    }
+
+    nonisolated func isUserModelPath(_ url: URL) -> Bool {
+        let candidatePath = url.standardizedFileURL.path
+        let rootPath = modelsDirectory.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return candidatePath == rootPath || candidatePath.hasPrefix(rootPrefix)
     }
 
     private func refreshResumableStates() {

@@ -95,11 +95,20 @@ final class LiveModelStore {
     }
 
     func removeAll() async throws {
+        let inFlightTask = currentTask
         cancelDownload()
+        await inFlightTask?.value
         try await Self.removeAllAssetsOffMainActor(assets: assetsProvider())
         installState = .notInstalled
         downloadMetrics = nil
         resumableAssetCount = 0
+    }
+
+    nonisolated private static func isInsideDocumentsRoot(_ url: URL) -> Bool {
+        let candidatePath = url.standardizedFileURL.path
+        let rootPath = ModelPaths.documentsRoot().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return candidatePath == rootPath || candidatePath.hasPrefix(rootPrefix)
     }
 
     nonisolated private static func removeAllAssetsOffMainActor(
@@ -108,7 +117,7 @@ final class LiveModelStore {
         let manifestStore = Self.makeManifestStore()
         for asset in assets {
             if let resolved = LiveModelDefinition.resolve(for: asset),
-               resolved.path.hasPrefix(ModelPaths.documentsRoot().path) {
+               isInsideDocumentsRoot(resolved) {
                 try? FileManager.default.removeItem(at: resolved)
             }
             try? FileManager.default.removeItem(at: LiveModelDefinition.partialDirectory(for: asset))

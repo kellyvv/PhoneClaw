@@ -259,5 +259,57 @@ final class LanguageAndRichTextRendererTests: XCTestCase {
 
         AssistantRenderedTextCache.storeSize(CGSize(width: 0, height: 0), for: .label, renderID: id1, content: "nan", width: .nan)
         XCTAssertNotNil(AssistantRenderedTextCache.size(for: .label, renderID: id1, content: "nan", width: .infinity))
+
+        // 回归测试：有限但超 Int.max 的极端宽度（greatestFiniteMagnitude / -greatestFiniteMagnitude）不得整数溢出崩溃
+        let hugeMeasured = CGSize(width: 100, height: 20)
+        AssistantRenderedTextCache.storeSize(hugeMeasured, for: .label, renderID: id1, content: "huge", width: .greatestFiniteMagnitude)
+        XCTAssertEqual(
+            AssistantRenderedTextCache.size(for: .label, renderID: id1, content: "huge", width: .greatestFiniteMagnitude),
+            hugeMeasured
+        )
+        AssistantRenderedTextCache.storeSize(hugeMeasured, for: .label, renderID: id1, content: "negHuge", width: -.greatestFiniteMagnitude)
+        XCTAssertEqual(
+            AssistantRenderedTextCache.size(for: .label, renderID: id1, content: "negHuge", width: -.greatestFiniteMagnitude),
+            hugeMeasured
+        )
+    }
+
+    func testRichTextLinksBalancedParenthesesQuotesAndChineseTerminalPunctuationRegression() {
+        let content = """
+        维基链接 [Swift语言](https://en.wikipedia.org/wiki/Swift_(programming_language)) 无残余括号；
+        括号包裹裸链 (https://en.wikipedia.org/wiki/Swift_(programming_language))。
+        引号包裹 "https://example.com/quoted"，中文叹号 https://example.com/bang！中文问号 https://example.com/ask？中文冒号 https://example.com/colon：结束。
+        """
+        let blocks = AssistantTextBlock.parse(content)
+        let attr = SelectableAssistantTextView.attributedText(from: blocks)
+        let text = attr.string as NSString
+
+        func linkAt(_ substring: String) -> URL? {
+            let range = text.range(of: substring)
+            guard range.location != NSNotFound else { return nil }
+            return attr.attribute(.link, at: range.location, effectiveRange: nil) as? URL
+        }
+
+        // 1) Markdown 链接含平衡括号：完整保留目标 URL 且无残余右括号
+        XCTAssertFalse(attr.string.contains("Swift语言)"))
+        XCTAssertEqual(
+            linkAt("Swift语言")?.absoluteString,
+            "https://en.wikipedia.org/wiki/Swift_(programming_language)"
+        )
+
+        // 2) 外层括号包裹含内部平衡括号的裸链接：只剥外层 ")"，保留内部平衡 "(programming_language)"
+        XCTAssertEqual(
+            linkAt("https://en.wikipedia.org/wiki/Swift_(programming_language)")?.absoluteString,
+            "https://en.wikipedia.org/wiki/Swift_(programming_language)"
+        )
+        let wrappedRange = text.range(of: "(https://en.wikipedia.org/wiki/Swift_(programming_language))")
+        XCTAssertNotEqual(wrappedRange.location, NSNotFound)
+        XCTAssertNil(attr.attribute(.link, at: wrappedRange.location + wrappedRange.length - 1, effectiveRange: nil))
+
+        // 3) 英文引号与中文句末标点（！ / ？ / ：）不混入 URL
+        XCTAssertEqual(linkAt("https://example.com/quoted")?.absoluteString, "https://example.com/quoted")
+        XCTAssertEqual(linkAt("https://example.com/bang")?.absoluteString, "https://example.com/bang")
+        XCTAssertEqual(linkAt("https://example.com/ask")?.absoluteString, "https://example.com/ask")
+        XCTAssertEqual(linkAt("https://example.com/colon")?.absoluteString, "https://example.com/colon")
     }
 }

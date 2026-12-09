@@ -15,7 +15,7 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
     static let taskIdentifier = "com.kellyvv.phoneclaw.liveland-continuation"
 
     private static let registrationLock = NSLock()
-    private static var registeredTaskIdentifiers: Set<String> = []
+    private static var registeredTaskResults: [String: Bool] = [:]
 
     private let lock = NSLock()
     let gate = BackgroundGPUContinuationGate()
@@ -74,21 +74,18 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
             registered = true
             lock.unlock()
 
-            let shouldRegisterWithSystem: Bool = Self.registrationLock.withLock {
-                Self.registeredTaskIdentifiers.insert(Self.taskIdentifier).inserted
-            }
-            guard shouldRegisterWithSystem else {
-                lock.lock()
-                registrationAccepted = true
-                lock.unlock()
-                return
-            }
-
-            let ok = BGTaskScheduler.shared.register(
-                forTaskWithIdentifier: Self.taskIdentifier,
-                using: nil
-            ) { [weak self] task in
-                self?.handle(task: task)
+            let ok: Bool = Self.registrationLock.withLock {
+                if let existingResult = Self.registeredTaskResults[Self.taskIdentifier] {
+                    return existingResult
+                }
+                let registeredOK = BGTaskScheduler.shared.register(
+                    forTaskWithIdentifier: Self.taskIdentifier,
+                    using: nil
+                ) { [weak self] task in
+                    self?.handle(task: task)
+                }
+                Self.registeredTaskResults[Self.taskIdentifier] = registeredOK
+                return registeredOK
             }
             lock.lock()
             registrationAccepted = ok
@@ -173,6 +170,12 @@ final class LiveLandBackgroundContinuation: @unchecked Sendable {
         lock.lock()
         let title = activeTitle
         lock.unlock()
+
+        guard supportsBackgroundGPUOverride == nil else {
+            _ = task
+            _ = title
+            return
+        }
 
         #if canImport(BackgroundTasks)
         guard #available(iOS 26.0, *) else { return }
