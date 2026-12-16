@@ -180,7 +180,8 @@ extension WebTools {
     ) async -> (documents: [SearchDocument], failedCount: Int) {
         await withTaskGroup(of: SearchDocument?.self) { group in
             for (index, result) in results.enumerated() {
-                guard let url = URL(string: result.url) else { continue }
+                guard let url = URL(string: result.url),
+                      isAllowedExternalWebURL(url) else { continue }
                 group.addTask {
                     do {
                         let fetched = try await fetchReadablePage(url: httpsUpgradedURLIfNeeded(url), maxCharacters: 9_000)

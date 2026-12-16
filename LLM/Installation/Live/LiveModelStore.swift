@@ -55,6 +55,9 @@ final class LiveModelStore {
 
     func refreshState() {
         let assets = assetsProvider()
+        if FileManager.default.fileExists(atPath: ModelPaths.documentsRoot().path) {
+            ModelPaths.excludeFromBackup(ModelPaths.documentsRoot())
+        }
         Task.detached(priority: .utility) {
             Self.cleanupLegacyPartialsWithoutManifest(for: assets)
         }

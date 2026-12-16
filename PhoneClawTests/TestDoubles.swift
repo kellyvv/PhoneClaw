@@ -203,10 +203,28 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
         }
     }
 
+    private var _cancelHandler: (() -> Void)?
+    private var _activeQueuedStreamCancel: (() -> Void)?
+
+    var cancelHandler: (() -> Void)? {
+        get { lock.withLock { _cancelHandler } }
+        set { lock.withLock { _cancelHandler = newValue } }
+    }
+
     func cancel() {
-        lock.withLock {
+        let (customHandler, queuedCancel) = lock.withLock { () -> ((() -> Void)?, (() -> Void)?) in
             _cancelCount += 1
-            _isGenerating = false
+            return (_cancelHandler, _activeQueuedStreamCancel)
+        }
+        // Faithful production contract: `cancel()` signals cancellation without prematurely clearing
+        // `_isGenerating = false` synchronously — the active stream clears `_isGenerating` only when
+        // it actually terminates, preserving `ModelRuntimeCoordinator`'s drain & stuck-isolation logic.
+        if let customHandler {
+            customHandler()
+        } else if let queuedCancel {
+            queuedCancel()
+        } else if lock.withLock({ _generateHandler == nil && _generateMultimodalHandler == nil && _generateLiveHandler == nil }) {
+            isGenerating = false
         }
     }
 
@@ -296,12 +314,27 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
         let next: Result<[String], Error>? = lock.withLock {
             queuedResponses.isEmpty ? nil : queuedResponses.removeFirst()
         }
+        isGenerating = true
         return AsyncThrowingStream { continuation in
-            Task { [weak self] in
-                self?.isGenerating = true
+            let task = Task { [weak self] in
+                defer {
+                    self?.lock.withLock {
+                        self?._activeQueuedStreamCancel = nil
+                    }
+                }
+                if Task.isCancelled {
+                    self?.isGenerating = false
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
                 switch next {
                 case .success(let chunks):
                     for chunk in chunks {
+                        if Task.isCancelled {
+                            self?.isGenerating = false
+                            continuation.finish(throwing: CancellationError())
+                            return
+                        }
                         continuation.yield(chunk)
                     }
                     self?.isGenerating = false
@@ -314,6 +347,10 @@ final class ScriptedInferenceService: InferenceService, @unchecked Sendable {
                     continuation.finish()
                 }
             }
+            lock.withLock {
+                _activeQueuedStreamCancel = { task.cancel() }
+            }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 }

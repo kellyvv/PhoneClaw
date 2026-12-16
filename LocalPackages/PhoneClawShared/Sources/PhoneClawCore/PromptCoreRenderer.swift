@@ -194,7 +194,7 @@ public struct PromptCoreRenderer: Sendable {
     internal func extractSystemBlock(from prompt: String, includeTimeAnchor: Bool = false) -> String {
         let raw: String
         if let turnEnd = prompt.range(of: "<turn|>\n") {
-            raw = String(prompt[prompt.startIndex...turnEnd.upperBound])
+            raw = String(prompt[prompt.startIndex..<turnEnd.upperBound])
         } else {
             raw = prompt
         }

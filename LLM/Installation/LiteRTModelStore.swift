@@ -76,6 +76,9 @@ final class LiteRTModelStore: ModelInstaller {
         // 必须在 refreshInstallStates() 之前跑, 否则 installer 会把残留目录
         // 当成"已安装"算进状态里。详见 cleanupObsoleteCoreMLV46 doc。
         cleanupObsoleteCoreMLV46()
+        if FileManager.default.fileExists(atPath: self.modelsDirectory.path) {
+            ModelPaths.excludeFromBackup(self.modelsDirectory)
+        }
         if registerBackgroundSession {
             self.backgroundSession.registerManifestRoot(self.modelsDirectory)
             self.backgroundSession.cancelOrphanedTasks()
@@ -318,6 +321,7 @@ final class LiteRTModelStore: ModelInstaller {
 
     private func performInstall(model: ModelDescriptor) async throws {
         try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        ModelPaths.excludeFromBackup(modelsDirectory)
         let sources = await rankedDownloadSources(for: model)
 
         // 主文件 (LLM 主权重) — 永远在 files[0]

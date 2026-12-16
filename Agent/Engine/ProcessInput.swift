@@ -80,6 +80,13 @@ extension AgentEngine {
         }
 
         var requiresMultimodal = !promptAttachments.isEmpty || audioInput != nil
+        if !requiresMultimodal,
+           await handlePendingDestructiveConfirmationIfApplicable(
+               userText: normalizedText,
+               turnContext: turnContext
+           ) {
+            return
+        }
         var imageFollowUpBridgeSummary: String?
         var forceImageFollowUpTextPrompt = false
         let pendingImageFollowUpContext = !requiresMultimodal ? latestActiveImageFollowUpContext() : nil
@@ -357,7 +364,8 @@ extension AgentEngine {
             var multimodalBuffer = ""
 
             markStreamingStarted(context: turnContext)
-            inference.generateMultimodal(
+            activeStreamConsumerTask?.cancel()
+            activeStreamConsumerTask = inference.generateMultimodal(
                 images: promptImages,
                 audios: audioInput.map { [$0] } ?? [],
                 prompt: normalizedText,
@@ -379,7 +387,17 @@ extension AgentEngine {
             } onComplete: { [weak self] result in
                 guard let self = self else { return }
                 guard self.isCurrentTurnOwner(turnContext) else {
-                    self.finishTurn(context: turnContext)
+                    let wasCancelling = self.isCurrentTurnTransactionOwner(turnContext)
+                        && self.coordinator.currentTransaction?.state == .cancelling
+                    if wasCancelling {
+                        if self.messages.indices.contains(msgIndex) {
+                            self.settleCancelledMessage(at: msgIndex)
+                        }
+                        self.markUIStreamAbortSettled(for: turnContext)
+                        self.finishCancelledTurnWhenBackendDrained(context: turnContext)
+                    } else {
+                        self.finishTurn(context: turnContext)
+                    }
                     return
                 }
                 guard self.messages.indices.contains(msgIndex) else {
@@ -407,7 +425,8 @@ extension AgentEngine {
                     if self.isUserCancellationError(error) {
                         log("[Agent] multimodal cancelled")
                         self.settleCancelledMessage(at: msgIndex)
-                        self.finishTurn(context: turnContext, userCancelled: true)
+                        self.markUIStreamAbortSettled(for: turnContext)
+                        self.finishCancelledTurnWhenBackendDrained(context: turnContext)
                         return
                     }
                     if self.isMemoryPressureAbortError(error) {
@@ -688,7 +707,8 @@ extension AgentEngine {
         var bufferFlushed = false
 
         markStreamingStarted(context: turnContext)
-        inference.generate(
+        activeStreamConsumerTask?.cancel()
+        activeStreamConsumerTask = inference.generate(
             prompt: streamingPrompt,
             runtimeToolScope: runtimeToolScope,
             onToken: { [weak self] token in
@@ -736,7 +756,17 @@ extension AgentEngine {
             onComplete: { [weak self] result in
                 guard let self = self else { return }
                 guard self.isCurrentTurnOwner(turnContext) else {
-                    self.finishTurn(context: turnContext)
+                    let wasCancelling = self.isCurrentTurnTransactionOwner(turnContext)
+                        && self.coordinator.currentTransaction?.state == .cancelling
+                    if wasCancelling {
+                        if self.messages.indices.contains(msgIndex) {
+                            self.settleCancelledMessage(at: msgIndex)
+                        }
+                        self.markUIStreamAbortSettled(for: turnContext)
+                        self.finishCancelledTurnWhenBackendDrained(context: turnContext)
+                    } else {
+                        self.finishTurn(context: turnContext)
+                    }
                     return
                 }
                 guard self.messages.indices.contains(msgIndex) else {
@@ -840,7 +870,7 @@ extension AgentEngine {
                         log("[Agent] generation cancelled")
                         self.settleCancelledMessage(at: msgIndex)
                         self.markUIStreamAbortSettled(for: turnContext)
-                        self.finishTurn(context: turnContext, userCancelled: true)
+                        self.finishCancelledTurnWhenBackendDrained(context: turnContext)
                         return
                     }
                     if self.isMemoryPressureAbortError(error) {
@@ -892,69 +922,96 @@ extension AgentEngine {
         turnContext: GenerationTurnContext? = nil,
         capturesUserVisibleDraft: Bool = false
     ) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        if let turnContext, !isCurrentTurnOwner(turnContext) {
+            return nil
+        }
         logPromptDiagnostics(label: "streamLLM.headless", prompt: prompt)
         clearPendingHeadlessAbortState()
         beginStreamAttempt(turnContext: turnContext)
         var headlessBuffer = ""
         var headlessToolCallDetected = false
-        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            inference.generate(
-                prompt: prompt,
-                onToken: { [weak self] token in
-                    guard let self else { return }
-                    if let turnContext {
-                        guard self.isCurrentTurnOwner(turnContext) else {
-                            self.inference.cancel()
-                            return
+        let consumerBox = LockedStreamTaskBox()
+        let activeInference = inference
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                let consumerTask = inference.generate(
+                    prompt: prompt,
+                    onToken: { [weak self] token in
+                        guard let self else { return }
+                        if let turnContext {
+                            guard self.isCurrentTurnOwner(turnContext) else {
+                                self.inference.cancel()
+                                return
+                            }
                         }
-                    }
-                    self.markFirstTokenReceived(context: turnContext)
-                    headlessBuffer += token
-                    if headlessBuffer.contains("<tool_call") {
-                        headlessToolCallDetected = true
-                    }
-                },
-                onComplete: { result in
-                    if let turnContext, !self.isCurrentTurnOwner(turnContext) {
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    switch result {
-                    case .success(let text):
-                        self.lastTurnRawModelOutputs.append(text)
-                        log("[Agent] LLM raw: \(text.prefix(300))")
-                        continuation.resume(returning: text)
-                    case .failure(let error):
-                        if self.isUserCancellationError(error) {
-                            log("[Agent] headless LLM cancelled")
-                            self.abortSettlementGate.recordHeadlessAbort(
-                                isMemoryPressure: false,
-                                capturesUserVisibleDraft: capturesUserVisibleDraft,
-                                containsToolCall: headlessToolCallDetected,
-                                sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : ""
-                            )
-                            self.finishTurn(context: turnContext, userCancelled: true)
+                        self.markFirstTokenReceived(context: turnContext)
+                        headlessBuffer += token
+                        if headlessBuffer.contains("<tool_call") {
+                            headlessToolCallDetected = true
+                        }
+                    },
+                    onComplete: { [weak self] result in
+                        guard let self else {
                             continuation.resume(returning: nil)
                             return
                         }
-                        if self.isMemoryPressureAbortError(error) {
-                            log("[Agent] headless LLM aborted on memory pressure: \(error.localizedDescription)")
-                            self.abortSettlementGate.recordHeadlessAbort(
-                                isMemoryPressure: true,
-                                capturesUserVisibleDraft: capturesUserVisibleDraft,
-                                containsToolCall: headlessToolCallDetected,
-                                sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : "",
-                                abortDescription: error.localizedDescription
-                            )
-                            self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                        if let turnContext, !self.isCurrentTurnOwner(turnContext) {
+                            let wasCancelling = self.isCurrentTurnTransactionOwner(turnContext)
+                                && self.coordinator.currentTransaction?.state == .cancelling
+                            if wasCancelling {
+                                self.abortSettlementGate.recordHeadlessAbort(
+                                    isMemoryPressure: false,
+                                    capturesUserVisibleDraft: capturesUserVisibleDraft,
+                                    containsToolCall: headlessToolCallDetected,
+                                    sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : ""
+                                )
+                                self.finishCancelledTurnWhenBackendDrained(context: turnContext)
+                            }
                             continuation.resume(returning: nil)
                             return
                         }
-                        log("[Agent] LLM failed: \(error.localizedDescription)")
-                        continuation.resume(returning: nil)
+                        switch result {
+                        case .success(let text):
+                            self.lastTurnRawModelOutputs.append(text)
+                            log("[Agent] LLM raw: \(text.prefix(300))")
+                            continuation.resume(returning: text)
+                        case .failure(let error):
+                            if self.isUserCancellationError(error) {
+                                log("[Agent] headless LLM cancelled")
+                                self.abortSettlementGate.recordHeadlessAbort(
+                                    isMemoryPressure: false,
+                                    capturesUserVisibleDraft: capturesUserVisibleDraft,
+                                    containsToolCall: headlessToolCallDetected,
+                                    sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : ""
+                                )
+                                self.finishCancelledTurnWhenBackendDrained(context: turnContext)
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            if self.isMemoryPressureAbortError(error) {
+                                log("[Agent] headless LLM aborted on memory pressure: \(error.localizedDescription)")
+                                self.abortSettlementGate.recordHeadlessAbort(
+                                    isMemoryPressure: true,
+                                    capturesUserVisibleDraft: capturesUserVisibleDraft,
+                                    containsToolCall: headlessToolCallDetected,
+                                    sanitizedDraft: capturesUserVisibleDraft ? self.sanitizeUserVisibleAbortDraft(headlessBuffer) : "",
+                                    abortDescription: error.localizedDescription
+                                )
+                                self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            log("[Agent] LLM failed: \(error.localizedDescription)")
+                            continuation.resume(returning: nil)
+                        }
                     }
-                }
-            )
+                )
+                consumerBox.set(consumerTask)
+            }
+        } onCancel: {
+            consumerBox.cancel()
+            activeInference.cancel()
         }
     }
 
@@ -964,93 +1021,114 @@ extension AgentEngine {
         images: [CIImage],
         turnContext: GenerationTurnContext? = nil
     ) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        if let turnContext, !isCurrentTurnOwner(turnContext) {
+            return nil
+        }
         logPromptDiagnostics(label: "streamLLM.ui", prompt: prompt)
         clearPendingHeadlessAbortState()
         beginStreamAttempt(turnContext: turnContext)
         var buffer = ""
-        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            var toolCallDetected = false
-            var bufferFlushed = false
-            inference.generate(
-                prompt: prompt,
-                onToken: { [weak self] token in
-                    guard let self = self,
-                          self.messages.indices.contains(msgIndex) else { return }
-                    if let turnContext, !self.isCurrentTurnOwner(turnContext) {
-                        self.inference.cancel()
-                        return
-                    }
-                    self.markFirstTokenReceived(context: turnContext)
-                    buffer += token
-
-                if toolCallDetected { return }
-                if buffer.contains("<tool_call>") {
-                    toolCallDetected = true
-                    if bufferFlushed && self.messages[msgIndex].role == .assistant {
-                        self.setStreamingMessageContent(at: msgIndex, content: "")
-                    }
-                    return
-                }
-
-                if !bufferFlushed {
-                    let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty { return }
-                    if "<tool_call>".hasPrefix(trimmed) { return }
-                    bufferFlushed = true
-                }
-
-                let cleaned = self.cleanOutputStreaming(buffer)
-                if !cleaned.isEmpty && self.messages[msgIndex].role == .assistant {
-                    self.enqueueStreamingMessageContentUpdate(at: msgIndex, content: cleaned)
-                }
-            },
-            onComplete: { [weak self] result in
-                guard let self = self else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                if let turnContext, !self.isCurrentTurnOwner(turnContext) {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                switch result {
-                case .success(let text):
-                    self.flushPendingStreamingMessageContentUpdates()
-                    self.lastTurnRawModelOutputs.append(text)
-                    log("[Agent] LLM raw: \(text.prefix(300))")
-                    continuation.resume(returning: text)
-                case .failure(let error):
-                    if self.isUserCancellationError(error) {
-                        log("[Agent] LLM cancelled")
-                        if self.messages.indices.contains(msgIndex) {
-                            self.settleCancelledMessage(at: msgIndex)
+        let consumerBox = LockedStreamTaskBox()
+        let activeInference = inference
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                var toolCallDetected = false
+                var bufferFlushed = false
+                let consumerTask = inference.generate(
+                    prompt: prompt,
+                    onToken: { [weak self] token in
+                        guard let self = self,
+                              self.messages.indices.contains(msgIndex) else { return }
+                        if let turnContext, !self.isCurrentTurnOwner(turnContext) {
+                            self.inference.cancel()
+                            return
                         }
-                        self.markUIStreamAbortSettled(for: turnContext)
-                        self.finishTurn(context: turnContext, userCancelled: true)
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    if self.isMemoryPressureAbortError(error) {
-                        log("[Agent] LLM aborted on memory pressure: \(error.localizedDescription)")
-                        if self.messages.indices.contains(msgIndex) {
-                            _ = self.settleMemoryAbortedMessage(
-                                at: msgIndex,
-                                streamedBuffer: toolCallDetected ? "" : buffer,
-                                fallbackErrorDescription: error.localizedDescription
-                            )
+                        self.markFirstTokenReceived(context: turnContext)
+                        buffer += token
+
+                        if toolCallDetected { return }
+                        if buffer.contains("<tool_call>") {
+                            toolCallDetected = true
+                            if bufferFlushed && self.messages[msgIndex].role == .assistant {
+                                self.setStreamingMessageContent(at: msgIndex, content: "")
+                            }
+                            return
                         }
-                        self.markUIStreamAbortSettled(for: turnContext)
-                        self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
-                        continuation.resume(returning: nil)
-                        return
+
+                        if !bufferFlushed {
+                            let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty { return }
+                            if "<tool_call>".hasPrefix(trimmed) { return }
+                            bufferFlushed = true
+                        }
+
+                        let cleaned = self.cleanOutputStreaming(buffer)
+                        if !cleaned.isEmpty && self.messages[msgIndex].role == .assistant {
+                            self.enqueueStreamingMessageContentUpdate(at: msgIndex, content: cleaned)
+                        }
+                    },
+                    onComplete: { [weak self] result in
+                        guard let self = self else {
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        if let turnContext, !self.isCurrentTurnOwner(turnContext) {
+                            let wasCancelling = self.isCurrentTurnTransactionOwner(turnContext)
+                                && self.coordinator.currentTransaction?.state == .cancelling
+                            if wasCancelling {
+                                if self.messages.indices.contains(msgIndex) {
+                                    self.settleCancelledMessage(at: msgIndex)
+                                }
+                                self.markUIStreamAbortSettled(for: turnContext)
+                                self.finishCancelledTurnWhenBackendDrained(context: turnContext)
+                            }
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        switch result {
+                        case .success(let text):
+                            self.flushPendingStreamingMessageContentUpdates()
+                            self.lastTurnRawModelOutputs.append(text)
+                            log("[Agent] LLM raw: \(text.prefix(300))")
+                            continuation.resume(returning: text)
+                        case .failure(let error):
+                            if self.isUserCancellationError(error) {
+                                log("[Agent] LLM cancelled")
+                                if self.messages.indices.contains(msgIndex) {
+                                    self.settleCancelledMessage(at: msgIndex)
+                                }
+                                self.markUIStreamAbortSettled(for: turnContext)
+                                self.finishCancelledTurnWhenBackendDrained(context: turnContext)
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            if self.isMemoryPressureAbortError(error) {
+                                log("[Agent] LLM aborted on memory pressure: \(error.localizedDescription)")
+                                if self.messages.indices.contains(msgIndex) {
+                                    _ = self.settleMemoryAbortedMessage(
+                                        at: msgIndex,
+                                        streamedBuffer: toolCallDetected ? "" : buffer,
+                                        fallbackErrorDescription: error.localizedDescription
+                                    )
+                                }
+                                self.markUIStreamAbortSettled(for: turnContext)
+                                self.finishTurn(context: turnContext, abortedReason: "memory_pressure")
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            if self.messages.indices.contains(msgIndex) {
+                                self.messages[msgIndex].update(role: .system, content: "❌ \(error.localizedDescription)")
+                            }
+                            continuation.resume(returning: nil)
+                        }
                     }
-                    if self.messages.indices.contains(msgIndex) {
-                        self.messages[msgIndex].update(role: .system, content: "❌ \(error.localizedDescription)")
-                    }
-                    continuation.resume(returning: nil)
-                }
+                )
+                consumerBox.set(consumerTask)
             }
-            )
+        } onCancel: {
+            consumerBox.cancel()
+            activeInference.cancel()
         }
     }
 
@@ -1129,6 +1207,9 @@ extension AgentEngine {
         )
         activeTurnContext = context
         activeTurnTask = nil
+        activeStreamConsumerTask = nil
+        cancelDrainObserverTask?.cancel()
+        cancelDrainObserverTask = nil
         abortSettlementGate.resetForNewTurn()
         PCLog.event(
             "turn_started",
@@ -1234,9 +1315,39 @@ extension AgentEngine {
         if ownsActiveTurn {
             isProcessing = false
             activeTurnTask = nil
+            activeStreamConsumerTask = nil
+            cancelDrainObserverTask?.cancel()
+            cancelDrainObserverTask = nil
             activeTurnContext = nil
         } else {
             isProcessing = activeTurnContext != nil
+        }
+    }
+
+    /// Terminates a cancelled turn immediately if the backend is already idle; otherwise waits until
+    /// `inference.isGenerating` transitions to `false` (without prematurely terminating the transaction
+    /// while a hung backend is still running, preserving `ModelRuntimeCoordinator` stuck-isolation).
+    func finishCancelledTurnWhenBackendDrained(context: GenerationTurnContext?) {
+        if !inference.isGenerating {
+            finishTurn(context: context, userCancelled: true)
+            return
+        }
+        cancelDrainObserverTask?.cancel()
+        cancelDrainObserverTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                guard let txn = self.coordinator.currentTransaction,
+                      !txn.isTerminal,
+                      txn.state == .cancelling,
+                      context == nil || txn.id == context?.transactionID else {
+                    return
+                }
+                if !self.inference.isGenerating {
+                    self.finishTurn(context: context, userCancelled: true)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
         }
     }
 
@@ -1286,9 +1397,16 @@ extension AgentEngine {
     }
 
     func isCurrentTurnOwner(_ context: GenerationTurnContext) -> Bool {
-        activeTurnContext?.transactionID == context.transactionID
-            && sessionStore.currentSessionID == context.sessionID
-            && coordinator.currentTransaction?.id == context.transactionID
+        guard !Task.isCancelled else { return false }
+        guard activeTurnContext?.transactionID == context.transactionID,
+              sessionStore.currentSessionID == context.sessionID,
+              let txn = coordinator.currentTransaction,
+              txn.id == context.transactionID,
+              txn.state != .cancelling,
+              !txn.isTerminal else {
+            return false
+        }
+        return true
     }
 
     func isActiveTurnContinuationValid(

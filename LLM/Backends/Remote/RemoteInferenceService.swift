@@ -467,14 +467,24 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
     }
 
     func cancel() {
-        let taskToCancel = withMutation(keyPath: \.isGenerating) {
-            withStateLock { () -> Task<Void, Never>? in
-                _streamGeneration &+= 1
-                _isGenerating = false
+        let (taskToCancel, shouldClearImmediately) = withStateLock { () -> (Task<Void, Never>?, Bool) in
+            _streamGeneration &+= 1
+            let task = _streamTask
+            if task == nil {
                 _activeStreamID = nil
-                let task = _streamTask
-                _streamTask = nil
-                return task
+                return (nil, true)
+            }
+            // Keep `_isGenerating == true` and `_activeStreamID` intact until the cancelling task
+            // finishes and calls `finalizeGenerationMetrics()`, preserving coordinator drain protection.
+            return (task, false)
+        }
+        if shouldClearImmediately {
+            withMutation(keyPath: \.isGenerating) {
+                withStateLock {
+                    if _activeStreamID == nil {
+                        _isGenerating = false
+                    }
+                }
             }
         }
         taskToCancel?.cancel()
@@ -542,7 +552,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
         func next() async throws -> String? {
             if iterator == nil, Task.isCancelled {
-                return nil
+                throw CancellationError()
             }
             var iter: AsyncThrowingStream<String, Error>.AsyncIterator
             if let existing = iterator {
@@ -588,7 +598,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
             }
             registration.supersededTask?.cancel()
             guard registration.accepted else {
-                continuation.finish()
+                continuation.finish(throwing: CancellationError())
                 return
             }
 
@@ -644,7 +654,16 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                     if case .notConfigured = startCheck {
                         continuation.finish(throwing: RemoteInferenceError.notConfigured)
                     } else {
-                        continuation.finish()
+                        self.withMutation(keyPath: \.isGenerating) {
+                            self.withStateLock {
+                                if self._activeStreamID == streamID {
+                                    self._activeStreamID = nil
+                                    self._streamTask = nil
+                                    self._isGenerating = false
+                                }
+                            }
+                        }
+                        continuation.finish(throwing: CancellationError())
                     }
                     return
                 }
@@ -662,9 +681,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                                 guard self._activeStreamID == streamID else { return }
                                 self._activeStreamID = nil
                                 self._streamTask = nil
-                                if self._streamGeneration == streamGeneration {
-                                    self._isGenerating = false
-                                }
+                                self._isGenerating = false
                                 self._stats.ttftMs = ttftMs ?? 0
                                 self._stats.totalChunks = chunkCount
                                 self._stats.chunksPerSec = (elapsed > 0 && chunkCount > 0) ? Double(chunkCount) / elapsed : 0
@@ -696,7 +713,7 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                           self.isActiveStream(streamID),
                           !Task.isCancelled else {
                         finalizeGenerationMetrics()
-                        continuation.finish()
+                        continuation.finish(throwing: CancellationError())
                         return
                     }
 
@@ -710,8 +727,10 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
 
                     // SSE：每行 "data: {json}"，[DONE] 收尾。只取 choices[0].delta.content。
                     let decoder = JSONDecoder()
+                    var cancelledMidStream = false
                     for try await line in bytes.lines {
                         if Task.isCancelled || !self.isCurrentStreamGeneration(streamGeneration) || !self.isActiveStream(streamID) {
+                            cancelledMidStream = true
                             break
                         }
                         guard line.hasPrefix("data:") else { continue }
@@ -726,16 +745,25 @@ final class RemoteInferenceService: InferenceService, @unchecked Sendable {
                         chunkCount += 1
                         continuation.yield(content)
                     }
+                    let wasCancelledAfterLoop = cancelledMidStream
+                        || Task.isCancelled
+                        || !self.isCurrentStreamGeneration(streamGeneration)
+                        || !self.isActiveStream(streamID)
                     // 先完成指标与 isGenerating 状态复位，再结束流，避免调用方刚退出 for-await 读到陈旧状态。
                     finalizeGenerationMetrics()
-                    continuation.finish()
+                    if wasCancelledAfterLoop {
+                        continuation.finish(throwing: CancellationError())
+                    } else {
+                        continuation.finish()
+                    }
                 } catch {
                     let wasCancelledOrSuperseded = Task.isCancelled
+                        || error is CancellationError
                         || !self.isCurrentStreamGeneration(streamGeneration)
                         || !self.isActiveStream(streamID)
                     finalizeGenerationMetrics()
                     if wasCancelledOrSuperseded {
-                        continuation.finish()
+                        continuation.finish(throwing: CancellationError())
                     } else {
                         continuation.finish(throwing: error)
                     }

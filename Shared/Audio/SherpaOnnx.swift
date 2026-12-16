@@ -5,6 +5,11 @@
 
 import Foundation
 
+@discardableResult
+func withSherpaCStringArena<T>(_ body: () throws -> T) rethrows -> T {
+  try body()
+}
+
 struct SherpaOnnxOnlineTransducerModelConfig {}
 struct SherpaOnnxFeatureConfig {}
 struct SherpaOnnxOnlineModelConfig {}
@@ -58,16 +63,34 @@ final class SherpaOnnxOnlineRecongitionResult {
   }
 }
 
-final class SherpaOnnxRecognizer {
+final class SherpaOnnxRecognizer: @unchecked Sendable {
+  private let lock = NSLock()
   init?(config: UnsafePointer<SherpaOnnxOnlineRecognizerConfig>) {}
 
-  func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {}
-  func isReady() -> Bool { false }
-  func decode() {}
-  func getResult() -> SherpaOnnxOnlineRecongitionResult { SherpaOnnxOnlineRecongitionResult() }
-  func reset(hotwords: String = "") {}
-  func inputFinished() {}
-  func isEndpoint() -> Bool { false }
+  func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {
+    lock.withLock {}
+  }
+  func isReady() -> Bool {
+    lock.withLock { false }
+  }
+  func decode() {
+    lock.withLock {}
+  }
+  func getResult() -> SherpaOnnxOnlineRecongitionResult {
+    lock.withLock { SherpaOnnxOnlineRecongitionResult() }
+  }
+  func reset(hotwords: String? = nil) {
+    lock.withLock {}
+  }
+  func inputFinished() {
+    lock.withLock {}
+  }
+  func isEndpoint() -> Bool {
+    lock.withLock { false }
+  }
+  func transcribeUtterance(samples: [Float], sampleRate: Int = 16_000, tailPaddingSeconds: Double = 0.3) -> String {
+    lock.withLock { "" }
+  }
 }
 
 // Offline ASR (ReazonSpeech 日语) — simulator stubs。真机实现在下面的 #else 设备块。
@@ -105,7 +128,7 @@ final class SherpaOnnxOfflineRecongitionResult {
   init(text: String = "") { self.text = text }
 }
 
-final class SherpaOnnxOfflineRecognizer {
+final class SherpaOnnxOfflineRecognizer: @unchecked Sendable {
   // simulator: sherpa offline 不可用 → init 直接失败 (nil), 让日语 ASR 在模拟器上判定 unavailable,
   // 而不是「ready 却每次 decode 都空」。真机实现在下面的 #else 设备块。
   init?(config: UnsafePointer<SherpaOnnxOfflineRecognizerConfig>) { return nil }
@@ -167,16 +190,72 @@ final class SherpaOnnxOfflineTtsWrapper {
 
 import Foundation  // For NSString
 
-/// Convert a String from swift to a `const char*` so that we can pass it to
-/// the C language.
-///
-/// - Parameters:
-///   - s: The String to convert.
-/// - Returns: A pointer that can be passed to C as `const char*`
+private final class SherpaCStringArena {
+  private var allocations: [UnsafeMutablePointer<CChar>] = []
 
+  func allocate(_ s: String) -> UnsafePointer<Int8> {
+    guard let copy = strdup(s) else {
+      fatalError("Failed to allocate C string for sherpa-onnx config")
+    }
+    allocations.append(copy)
+    return UnsafePointer<Int8>(copy)
+  }
+
+  deinit {
+    for ptr in allocations {
+      free(ptr)
+    }
+  }
+}
+
+private final class SherpaCStringFallbackPool: @unchecked Sendable {
+  static let shared = SherpaCStringFallbackPool()
+  private let lock = NSLock()
+  private var interned: [String: UnsafePointer<Int8>] = [:]
+
+  func intern(_ s: String) -> UnsafePointer<Int8> {
+    lock.lock()
+    defer { lock.unlock() }
+    if let existing = interned[s] {
+      return existing
+    }
+    guard let copy = strdup(s) else {
+      fatalError("Failed to allocate fallback C string for sherpa-onnx config")
+    }
+    let ptr = UnsafePointer<Int8>(copy)
+    interned[s] = ptr
+    return ptr
+  }
+}
+
+private let sherpaArenaThreadDictionaryKey = "com.phoneclaw.sherpa.cstring.arena"
+
+/// Executes `body` with a thread-local heap C-string arena so every `toCPointer(_:)`
+/// call inside C config builders produces a stable `const char*` independent of ARC /
+/// autorelease pools, and frees all temporary strings deterministically on scope exit.
+@discardableResult
+func withSherpaCStringArena<T>(_ body: () throws -> T) rethrows -> T {
+  let dict = Thread.current.threadDictionary
+  let previous = dict[sherpaArenaThreadDictionaryKey]
+  let arena = SherpaCStringArena()
+  dict[sherpaArenaThreadDictionaryKey] = arena
+  defer {
+    if let previous {
+      dict[sherpaArenaThreadDictionaryKey] = previous
+    } else {
+      dict.removeObject(forKey: sherpaArenaThreadDictionaryKey)
+    }
+  }
+  return try body()
+}
+
+/// Convert a String from swift to a `const char*` so that we can pass it to
+/// the C language without risking dangling NSString autorelease pointers.
 func toCPointer(_ s: String) -> UnsafePointer<Int8>! {
-  let cs = (s as NSString).utf8String
-  return UnsafePointer<Int8>(cs)
+  if let arena = Thread.current.threadDictionary[sherpaArenaThreadDictionaryKey] as? SherpaCStringArena {
+    return arena.allocate(s)
+  }
+  return SherpaCStringFallbackPool.shared.intern(s)
 }
 
 /// Return an instance of SherpaOnnxOnlineTransducerModelConfig.
@@ -412,7 +491,7 @@ class SherpaOnnxOnlineRecongitionResult {
   var timestamps: [Float] { _timestamps }
 }
 
-class SherpaOnnxRecognizer {
+class SherpaOnnxRecognizer: @unchecked Sendable {
   /// A pointer to the underlying counterpart in C
   private let recognizer: OpaquePointer
   private var stream: OpaquePointer
@@ -447,25 +526,53 @@ class SherpaOnnxRecognizer {
   ///   - sampleRate: Sample rate of the input audio samples. Must match
   ///                 the one expected by the model.
   func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), samples, Int32(samples.count))
   }
 
   func isReady() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
     return SherpaOnnxIsOnlineStreamReady(recognizer, stream) != 0
   }
 
   /// If there are enough number of feature frames, it invokes the neural
   /// network computation and decoding. Otherwise, it is a no-op.
   func decode() {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxDecodeOnlineStream(recognizer, stream)
   }
 
   /// Get the decoding results so far
   func getResult() -> SherpaOnnxOnlineRecongitionResult {
+    lock.lock()
+    defer { lock.unlock() }
     guard let result = SherpaOnnxGetOnlineStreamResult(recognizer, stream) else {
       fatalError("SherpaOnnxGetOnlineStreamResult returned nil")
     }
     return SherpaOnnxOnlineRecongitionResult(result: result)
+  }
+
+  /// Atomically resets, feeds waveform + tail padding, decodes, and reads the result under `lock`.
+  func transcribeUtterance(samples: [Float], sampleRate: Int = 16_000, tailPaddingSeconds: Double = 0.3) -> String {
+    lock.lock()
+    defer { lock.unlock() }
+    SherpaOnnxOnlineStreamReset(recognizer, stream)
+    SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), samples, Int32(samples.count))
+    let padCount = max(0, Int(tailPaddingSeconds * Double(sampleRate)))
+    if padCount > 0 {
+      let tailPadding = [Float](repeating: 0, count: padCount)
+      SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), tailPadding, Int32(tailPadding.count))
+    }
+    while SherpaOnnxIsOnlineStreamReady(recognizer, stream) != 0 {
+      SherpaOnnxDecodeOnlineStream(recognizer, stream)
+    }
+    guard let result = SherpaOnnxGetOnlineStreamResult(recognizer, stream) else {
+      return ""
+    }
+    return SherpaOnnxOnlineRecongitionResult(result: result).text
   }
 
   /// Reset the recognizer, which clears the neural network model state
@@ -475,7 +582,9 @@ class SherpaOnnxRecognizer {
   /// the given hotWords appended to the default hotwords.
   func reset(hotwords: String? = nil) {
     guard let words = hotwords, !words.isEmpty else {
+      lock.lock()
       SherpaOnnxOnlineStreamReset(recognizer, stream)
+      lock.unlock()
       return
     }
 
@@ -494,11 +603,15 @@ class SherpaOnnxRecognizer {
   /// Signal that no more audio samples would be available.
   /// After this call, you cannot call acceptWaveform() any more.
   func inputFinished() {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxOnlineStreamInputFinished(stream)
   }
 
   /// Return true is an endpoint has been detected.
   func isEndpoint() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
     return SherpaOnnxOnlineStreamIsEndpoint(recognizer, stream) != 0
   }
 }
@@ -935,9 +1048,10 @@ class SherpaOnnxOfflineRecongitionResult {
   }
 }
 
-class SherpaOnnxOfflineRecognizer {
+class SherpaOnnxOfflineRecognizer: @unchecked Sendable {
   /// A pointer to the underlying counterpart in C
   private let recognizer: OpaquePointer
+  private let lock = NSLock()
 
   /// Failable: 模型文件缺失/损坏时 C API 返回 null, 传回 nil 而不是 fatalError 崩溃
   /// (跟 online SherpaOnnxRecognizer 的 init? 一致)。
@@ -961,17 +1075,29 @@ class SherpaOnnxOfflineRecognizer {
   ///   - sampleRate: Sample rate of the input audio samples. Must match
   ///                 the one expected by the model.
   func decode(samples: [Float], sampleRate: Int = 16_000) -> SherpaOnnxOfflineRecongitionResult {
-    let stream = createStream()
+    lock.lock()
+    defer { lock.unlock() }
+    guard let rawStream = SherpaOnnxCreateOfflineStream(recognizer) else {
+      fatalError("Failed to create offline stream")
+    }
+    let stream = SherpaOnnxOfflineStreamWrapper(stream: rawStream)
     stream.acceptWaveform(samples: samples, sampleRate: sampleRate)
-    decode(stream: stream)
-    return getResult(stream: stream)
+    SherpaOnnxDecodeOfflineStream(recognizer, stream.stream)
+    guard let resultPtr = SherpaOnnxGetOfflineStreamResult(stream.stream) else {
+      fatalError("Failed to get offline recognition result")
+    }
+    return SherpaOnnxOfflineRecongitionResult(result: resultPtr)
   }
 
   func setConfig(config: UnsafePointer<SherpaOnnxOfflineRecognizerConfig>) {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxOfflineRecognizerSetConfig(recognizer, config)
   }
 
   func createStream() -> SherpaOnnxOfflineStreamWrapper {
+    lock.lock()
+    defer { lock.unlock() }
     guard let stream = SherpaOnnxCreateOfflineStream(recognizer) else {
       fatalError("Failed to create offline stream")
     }
@@ -980,10 +1106,14 @@ class SherpaOnnxOfflineRecognizer {
   }
 
   func decode(stream: SherpaOnnxOfflineStreamWrapper) {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxDecodeOfflineStream(recognizer, stream.stream)
   }
 
   func getResult(stream: SherpaOnnxOfflineStreamWrapper) -> SherpaOnnxOfflineRecongitionResult {
+    lock.lock()
+    defer { lock.unlock() }
     guard let resultPtr = SherpaOnnxGetOfflineStreamResult(stream.stream) else {
       fatalError("Failed to get offline recognition result")
     }
@@ -1004,7 +1134,11 @@ class SherpaOnnxOfflineStreamWrapper {
   }
 
   func setOption(key: String, value: String) {
-    SherpaOnnxOfflineStreamSetOption(stream, toCPointer(key), toCPointer(value))
+    key.withCString { keyPtr in
+      value.withCString { valuePtr in
+        SherpaOnnxOfflineStreamSetOption(stream, keyPtr, valuePtr)
+      }
+    }
   }
 
   func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {
@@ -1238,7 +1372,9 @@ class SherpaOnnxGeneratedAudioWrapper {
   }
 
   func save(filename: String) -> Int32 {
-    return SherpaOnnxWriteWave(audio.pointee.samples, n, sampleRate, toCPointer(filename))
+    return filename.withCString { filenamePtr in
+      SherpaOnnxWriteWave(audio.pointee.samples, n, sampleRate, filenamePtr)
+    }
   }
 }
 
@@ -1384,18 +1520,36 @@ class SherpaOnnxOfflineTtsWrapper {
     callback: TtsProgressCallbackWithArg?,
     arg: UnsafeMutableRawPointer?
   ) -> SherpaOnnxGeneratedAudioWrapper? {
-    let bridge = SherpaOnnxGenerationConfigC(config)
-
-    let audio: UnsafePointer<SherpaOnnxGeneratedAudio>? =
-      withUnsafePointer(to: &bridge.cConfig) { configPtr in
-        SherpaOnnxOfflineTtsGenerateWithConfig(
-          tts,
-          toCPointer(text),
-          configPtr,
-          callback,
-          arg
-        )
+    let referenceAudio = config.referenceAudio
+    let extraJson = config.extraJsonString()
+    let audio: UnsafePointer<SherpaOnnxGeneratedAudio>? = text.withCString { textPtr in
+      config.referenceText.withCString { refTextPtr in
+        extraJson.withCString { extraPtr in
+          referenceAudio.withUnsafeBufferPointer { refAudioBuf in
+            var cConfig = SherpaOnnxGenerationConfig(
+              silence_scale: config.silenceScale,
+              speed: config.speed,
+              sid: Int32(config.sid),
+              reference_audio: refAudioBuf.count > 0 ? refAudioBuf.baseAddress : nil,
+              reference_audio_len: Int32(refAudioBuf.count),
+              reference_sample_rate: Int32(config.referenceSampleRate),
+              reference_text: refTextPtr,
+              num_steps: Int32(config.numSteps),
+              extra: extraPtr
+            )
+            return withUnsafePointer(to: &cConfig) { configPtr in
+              SherpaOnnxOfflineTtsGenerateWithConfig(
+                tts,
+                textPtr,
+                configPtr,
+                callback,
+                arg
+              )
+            }
+          }
+        }
       }
+    }
 
     return SherpaOnnxGeneratedAudioWrapper(audio: audio)
   }

@@ -146,25 +146,26 @@ class TTSService {
         //   从 2 → 4 稳定提速 30-50%, 不占额外内存 (只是多出几个线程栈).
         // lengthScale: 0.9 — keqing 原生语速偏慢 (接近朗读味), 0.9 倍语速更接近
         //   日常口语, 同时输出音频更短 → 总合成时间也缩短.
-        var config = sherpaOnnxOfflineTtsConfig(
-            model: sherpaOnnxOfflineTtsModelConfig(
-                vits: sherpaOnnxOfflineTtsVitsModelConfig(
-                    model: modelPath,
-                    lexicon: lexiconPath,
-                    tokens: tokensPath,
-                    dataDir: "",
-                    noiseScale: 0.667,
-                    noiseScaleW: 0.8,
-                    lengthScale: 0.9,
-                    dictDir: dictDir
+        guard let wrapper = withSherpaCStringArena({
+            var config = sherpaOnnxOfflineTtsConfig(
+                model: sherpaOnnxOfflineTtsModelConfig(
+                    vits: sherpaOnnxOfflineTtsVitsModelConfig(
+                        model: modelPath,
+                        lexicon: lexiconPath,
+                        tokens: tokensPath,
+                        dataDir: "",
+                        noiseScale: 0.667,
+                        noiseScaleW: 0.8,
+                        lengthScale: 0.9,
+                        dictDir: dictDir
+                    ),
+                    numThreads: 4,
+                    debug: 0
                 ),
-                numThreads: 4,
-                debug: 0
-            ),
-            ruleFsts: ruleFsts
-        )
-
-        guard let wrapper = SherpaOnnxOfflineTtsWrapper(config: &config) else {
+                ruleFsts: ruleFsts
+            )
+            return SherpaOnnxOfflineTtsWrapper(config: &config)
+        }) else {
             print("[TTS] ❌ sherpa-onnx create failed (keqing zh)")
             return false
         }
@@ -205,25 +206,26 @@ class TTSService {
         //   - dictDir = "" (中文 keqing 专用)
         //   - ruleFsts = "" (Piper 没有 number/date FST 规则)
         // lengthScale: 1.0 — libritts_r 原生语速即日常口语, 不需调整。
-        var config = sherpaOnnxOfflineTtsConfig(
-            model: sherpaOnnxOfflineTtsModelConfig(
-                vits: sherpaOnnxOfflineTtsVitsModelConfig(
-                    model: modelPath,
-                    lexicon: "",
-                    tokens: tokensPath,
-                    dataDir: dataDir,
-                    noiseScale: 0.667,
-                    noiseScaleW: 0.8,
-                    lengthScale: 1.0,
-                    dictDir: ""
+        guard let wrapper = withSherpaCStringArena({
+            var config = sherpaOnnxOfflineTtsConfig(
+                model: sherpaOnnxOfflineTtsModelConfig(
+                    vits: sherpaOnnxOfflineTtsVitsModelConfig(
+                        model: modelPath,
+                        lexicon: "",
+                        tokens: tokensPath,
+                        dataDir: dataDir,
+                        noiseScale: 0.667,
+                        noiseScaleW: 0.8,
+                        lengthScale: 1.0,
+                        dictDir: ""
+                    ),
+                    numThreads: 4,
+                    debug: 0
                 ),
-                numThreads: 4,
-                debug: 0
-            ),
-            ruleFsts: ""
-        )
-
-        guard let wrapper = SherpaOnnxOfflineTtsWrapper(config: &config) else {
+                ruleFsts: ""
+            )
+            return SherpaOnnxOfflineTtsWrapper(config: &config)
+        }) else {
             print("[TTS] ❌ sherpa-onnx create failed (Piper libritts_r-medium en)")
             return false
         }

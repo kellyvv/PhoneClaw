@@ -317,18 +317,19 @@ private func shouldFlushCallbackBuffer(
     return (now - lastFlushAt) >= callbackFlushInterval
 }
 
+@discardableResult
 private func streamWithBatchedCallbacks(
     source: AsyncThrowingStream<String, Error>,
     onToken: @escaping @MainActor @Sendable (String) -> Void,
     onComplete: @escaping @MainActor @Sendable (Result<String, Error>) -> Void
-) {
+) -> Task<Void, Never> {
     Task {
         var fullResponse = ""
         var pending = ""
         var lastFlushAt = CFAbsoluteTimeGetCurrent()
 
         func flushPending(force: Bool = false) async {
-            guard !pending.isEmpty else { return }
+            guard !pending.isEmpty, !Task.isCancelled else { return }
 
             let flushable: String
             let remainder: String
@@ -342,7 +343,7 @@ private func streamWithBatchedCallbacks(
             }
 
             pending = remainder
-            guard !flushable.isEmpty else { return }
+            guard !flushable.isEmpty, !Task.isCancelled else { return }
 
             lastFlushAt = CFAbsoluteTimeGetCurrent()
             await MainActor.run { onToken(flushable) }
@@ -350,6 +351,10 @@ private func streamWithBatchedCallbacks(
 
         do {
             for try await token in source {
+                if Task.isCancelled {
+                    await MainActor.run { onComplete(.failure(CancellationError())) }
+                    return
+                }
                 fullResponse += token
                 pending += token
 
@@ -364,11 +369,27 @@ private func streamWithBatchedCallbacks(
                 }
             }
 
+            if Task.isCancelled {
+                await MainActor.run { onComplete(.failure(CancellationError())) }
+                return
+            }
+
             await flushPending(force: true)
+            if Task.isCancelled {
+                await MainActor.run { onComplete(.failure(CancellationError())) }
+                return
+            }
             let completedResponse = fullResponse
             await MainActor.run { onComplete(.success(completedResponse)) }
         } catch {
+            // Flush already-yielded buffered tokens when the producer aborts (e.g. backend-thrown
+            // CancellationError) while this consumer Task is still alive, so user-visible partial
+            // drafts aren't dropped by the batcher. When Task.isCancelled is true, flushPending is a no-op.
             await flushPending(force: true)
+            if error is CancellationError || Task.isCancelled {
+                await MainActor.run { onComplete(.failure(CancellationError())) }
+                return
+            }
             if !fullResponse.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                isTokenLimitError(error) {
                 let completedResponse = fullResponse
@@ -386,11 +407,12 @@ public extension InferenceService {
         generate(prompt: prompt)
     }
 
+    @discardableResult
     func generate(
         prompt: String,
         onToken: @escaping @MainActor @Sendable (String) -> Void,
         onComplete: @escaping @MainActor @Sendable (Result<String, Error>) -> Void
-    ) {
+    ) -> Task<Void, Never> {
         streamWithBatchedCallbacks(
             source: generate(prompt: prompt),
             onToken: onToken,
@@ -398,12 +420,13 @@ public extension InferenceService {
         )
     }
 
+    @discardableResult
     func generate(
         prompt: String,
         runtimeToolScope: RuntimeToolScope,
         onToken: @escaping @MainActor @Sendable (String) -> Void,
         onComplete: @escaping @MainActor @Sendable (Result<String, Error>) -> Void
-    ) {
+    ) -> Task<Void, Never> {
         streamWithBatchedCallbacks(
             source: generate(prompt: prompt, runtimeToolScope: runtimeToolScope),
             onToken: onToken,
@@ -411,6 +434,7 @@ public extension InferenceService {
         )
     }
 
+    @discardableResult
     func generateMultimodal(
         images: [CIImage] = [],
         audios: [AudioInput] = [],
@@ -418,7 +442,7 @@ public extension InferenceService {
         systemPrompt: String = "",
         onToken: @escaping @MainActor @Sendable (String) -> Void,
         onComplete: @escaping @MainActor @Sendable (Result<String, Error>) -> Void
-    ) {
+    ) -> Task<Void, Never> {
         streamWithBatchedCallbacks(
             source: generateMultimodal(
                 images: images,
@@ -429,5 +453,31 @@ public extension InferenceService {
             onToken: onToken,
             onComplete: onComplete
         )
+    }
+}
+
+/// Thread-safe handle bridging structured Swift `Task` cancellation into a callback-adapter
+/// consumer `Task`, closing the cancel-before-install race window.
+final class LockedStreamTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var isCancelled = false
+
+    func set(_ newTask: Task<Void, Never>) {
+        let shouldCancelImmediately = lock.withLock { () -> Bool in
+            task = newTask
+            return isCancelled
+        }
+        if shouldCancelImmediately {
+            newTask.cancel()
+        }
+    }
+
+    func cancel() {
+        let existing = lock.withLock { () -> Task<Void, Never>? in
+            isCancelled = true
+            return task
+        }
+        existing?.cancel()
     }
 }

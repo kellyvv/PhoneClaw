@@ -544,15 +544,16 @@ extension AgentEngine {
             return .noActiveTransaction
         }
 
-        activeTurnTask?.cancel()
-        activeTurnTask = nil
-
-        // 1. Mark transaction as cancelling BEFORE inference.cancel(),
+        // 1. Mark transaction as cancelling BEFORE cancelling consumer/backend,
         //    so onComplete → finishTurn() sees .cancelling (not .streaming).
         coordinator.currentTransaction?.cancel()
 
-        // 2. Signal inference to stop producing tokens.
+        // 2. Signal inference to stop producing tokens and propagate cancellation to active tasks/consumers.
         inference.cancel()
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        activeStreamConsumerTask?.cancel()
+        activeStreamConsumerTask = nil
 
         // 3. Immediate UI cleanup — isProcessing = false is NOT via finishTurn()
         //    because the coordinator's async cancel manages the state transition.
@@ -579,15 +580,16 @@ extension AgentEngine {
     func cancelActiveGeneration() {
         guard isProcessing || isModelGenerating || inference.isGenerating || coordinator.currentTransaction != nil else { return }
 
-        activeTurnTask?.cancel()
-        activeTurnTask = nil
-
-        // 1. Mark transaction as cancelling BEFORE inference.cancel(),
+        // 1. Mark transaction as cancelling BEFORE cancelling consumer/backend,
         //    so onComplete → finishTurn() sees .cancelling (not .streaming).
         coordinator.currentTransaction?.cancel()
 
-        // 2. Signal inference to stop producing tokens.
+        // 2. Signal inference to stop producing tokens and propagate cancellation to active tasks/consumers.
         inference.cancel()
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        activeStreamConsumerTask?.cancel()
+        activeStreamConsumerTask = nil
 
         // 3. Immediate UI cleanup — isProcessing = false is NOT via finishTurn()
         //    because the coordinator's async cancel manages the state transition.

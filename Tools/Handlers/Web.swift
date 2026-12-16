@@ -150,6 +150,9 @@ enum WebTools {
     enum WebToolError: LocalizedError {
         case invalidURL
         case unsupportedURLScheme
+        case blockedPrivateAddress(String)
+        case tooManyRedirects
+        case invalidResponse
         case httpStatus(Int)
         case blocked(String)
         case emptyResponse
@@ -160,6 +163,16 @@ enum WebTools {
                 return tr("URL 无效", "Invalid URL", "URL が無効です")
             case .unsupportedURLScheme:
                 return tr("只支持 http/https URL", "Only http/https URLs are supported", "http/https の URL のみ対応しています")
+            case .blockedPrivateAddress(let host):
+                return tr(
+                    "出于安全原因，禁止访问本机或局域网地址：\(host)",
+                    "Access to local or private network addresses is blocked for security: \(host)",
+                    "セキュリティのため、ローカルまたはプライベートネットワークのアドレスへのアクセスは禁止されています：\(host)"
+                )
+            case .tooManyRedirects:
+                return tr("网页重定向次数过多", "Too many webpage redirects", "ウェブページのリダイレクト回数が多すぎます")
+            case .invalidResponse:
+                return tr("服务器未返回有效的 HTTP 响应", "Server did not return a valid HTTP response", "サーバーから有効な HTTP 応答が返されませんでした")
             case .httpStatus(let status):
                 return tr("HTTP \(status)", "HTTP \(status)", "HTTP \(status)")
             case .blocked(let provider):
@@ -395,6 +408,21 @@ enum WebTools {
                 summary: tr("只支持读取 http/https 网页。", "Only http/https webpages are supported.", "http/https のウェブページのみ読み取れます。"),
                 detail: tr("不支持的 URL scheme: \(parsedURL.scheme ?? "")", "Unsupported URL scheme: \(parsedURL.scheme ?? "")", "サポートされていない URL スキーム: \(parsedURL.scheme ?? "")"),
                 errorCode: "WEB_FETCH_UNSUPPORTED_SCHEME"
+            )
+        }
+
+        do {
+            try await validateExternalWebURLAsync(parsedURL)
+        } catch {
+            return webFailure(
+                summary: tr(
+                    "出于安全原因，不能读取本机或局域网地址。",
+                    "Local or private network URLs cannot be fetched for security.",
+                    "セキュリティのため、ローカルまたはプライベートネットワークの URL は読み取れません。"
+                ),
+                detail: error.localizedDescription,
+                errorCode: "WEB_FETCH_BLOCKED_URL",
+                extras: ["url": parsedURL.absoluteString]
             )
         }
 

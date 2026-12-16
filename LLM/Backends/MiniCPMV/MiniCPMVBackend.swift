@@ -96,6 +96,34 @@ final class MiniCPMVBackend: InferenceService {
     @ObservationIgnored private var inFlightLoadUsesMetalGPU = false
     @ObservationIgnored private var unloadRequestedDuringLoad = false
     @ObservationIgnored private var activeLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var streamGeneration: UInt64 = 0
+    @ObservationIgnored private var runtimePoisonedReason: String?
+
+    nonisolated private func beginStreamGeneration() -> UInt64 {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        streamGeneration &+= 1
+        return streamGeneration
+    }
+
+    nonisolated private func invalidateStreamGeneration() {
+        loadLifecycleLock.lock()
+        streamGeneration &+= 1
+        loadLifecycleLock.unlock()
+    }
+
+    nonisolated private func isStreamGenerationActive(_ generation: UInt64) -> Bool {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        return streamGeneration == generation
+    }
+
+    nonisolated private func runtimeAbandonedError() -> ModelBackendError? {
+        loadLifecycleLock.lock()
+        defer { loadLifecycleLock.unlock() }
+        guard let reason = runtimePoisonedReason else { return nil }
+        return .runtimeAbandoned(reason)
+    }
 
     nonisolated private func tryBeginLoadLifecycle(usesMetalGPU: Bool) -> Bool {
         loadLifecycleLock.lock()
@@ -266,6 +294,9 @@ final class MiniCPMVBackend: InferenceService {
     // MARK: - Lifecycle
 
     func load(modelID: String) async throws {
+        if let abandoned = runtimeAbandonedError() {
+            throw abandoned
+        }
         if !isLoading, loadedModelID == modelID, isLoaded { return }
         guard !isLoading, tryBeginLoadLifecycle(usesMetalGPU: isLoaded && loadedUsesGPU) else {
             throw CoordinatorError.invalidStateTransition("MiniCPMV model load is already in progress")
@@ -414,6 +445,16 @@ final class MiniCPMVBackend: InferenceService {
     }
 
     func unload() {
+        if runtimeAbandonedError() != nil {
+            isLiveMode = false
+            liveSystemPrompt = nil
+            isGenerating = false
+            isLoaded = false
+            loadedUsesGPU = false
+            loadedModelID = nil
+            prefilledSegments = []
+            return
+        }
         // 协议是 sync, 实际清理需要跑 @MainActor 上的 wrapper.cleanup。
         // 同步状态先翻掉, 后台异步执行 wrapper 清理 — 需要完整等待释放时请调 unloadAsync()。
         isLiveMode = false
@@ -437,6 +478,18 @@ final class MiniCPMVBackend: InferenceService {
     /// 真正异步卸载：排空活跃事务并等待底层 C++ 上下文 (cmtmd_free) 完全释放后再返回，
     /// 根除切换模型时新旧后端双倍权重驻留引发的 Jetsam 强杀竞态。
     func unloadAsync() async {
+        if runtimeAbandonedError() != nil {
+            await MainActor.run {
+                self.isLiveMode = false
+                self.liveSystemPrompt = nil
+                self.isGenerating = false
+                self.isLoaded = false
+                self.loadedUsesGPU = false
+                self.loadedModelID = nil
+                self.prefilledSegments = []
+            }
+            return
+        }
         isLiveMode = false
         liveSystemPrompt = nil
         await waitIfLoadingDuringUnload()
@@ -476,9 +529,45 @@ final class MiniCPMVBackend: InferenceService {
         }
     }
 
-    func cancel() {
-        isGenerating = false
+    /// Stuck-generation escape hatch: sends best-effort stop signal without awaiting a hung C++ queue,
+    /// poisons this backend so subsequent loads/generations fail fast instead of racing the stuck runtime.
+    func abandonActiveRuntime(reason: String) async {
+        let alreadyAbandoned = loadLifecycleLock.withLock { () -> Bool in
+            let wasAbandoned = runtimePoisonedReason != nil
+            if !wasAbandoned {
+                runtimePoisonedReason = reason
+            }
+            streamGeneration &+= 1
+            return wasAbandoned
+        }
+
         requestUnloadDuringLoadIfActive()
+        let previousTail = takeAndReplaceLiveTxTail(with: nil)
+        previousTail?.cancel()
+
+        await MainActor.run {
+            self.wrapper?.stopGeneration()
+            self.wrapper = nil
+            self.isLiveMode = false
+            self.liveSystemPrompt = nil
+            self.isGenerating = false
+            self.isLoaded = false
+            self.loadedUsesGPU = false
+            self.loadedModelID = nil
+            self.prefilledSegments = []
+            self.statusMessage = ModelBackendError.runtimeAbandoned(reason).localizedDescription
+        }
+        if !alreadyAbandoned {
+            onModelUnloaded?()
+        }
+    }
+
+    func cancel() {
+        invalidateStreamGeneration()
+        requestUnloadDuringLoadIfActive()
+        // Do NOT synchronously clear `isGenerating = false` while generation is active —
+        // keep `isGenerating == true` until the underlying MTMD stream terminates so
+        // `ModelRuntimeCoordinator.cancelCurrentGeneration()` properly waits for drain.
         Task { @MainActor [weak self] in
             self?.wrapper?.stopGeneration()
         }
@@ -506,6 +595,9 @@ final class MiniCPMVBackend: InferenceService {
     //   - 没有"主动遗忘老帧" — KV 满了就直接 fail prefill。OpenBMB demo 也没做。
 
     func enterLiveMode(systemPrompt: String?) async throws {
+        if let abandoned = runtimeAbandonedError() {
+            throw abandoned
+        }
         guard let w = wrapper else {
             throw ModelBackendError.modelNotLoaded
         }
@@ -657,10 +749,19 @@ final class MiniCPMVBackend: InferenceService {
     /// `translateGemmaToQwen` 拆解成 (role, content) 段, 逐段 prefill_text
     /// 喂给 mtmd_ios, 让 Qwen3.5 chat template 在底层正确包装。详见上文。
     func generate(prompt: String) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
+        let streamGen = beginStreamGeneration()
+        return AsyncThrowingStream { continuation in
             Task { @MainActor [weak self] in
                 guard let self else {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
+                if let abandoned = self.runtimeAbandonedError() {
+                    continuation.finish(throwing: abandoned)
+                    return
+                }
+                guard self.isStreamGenerationActive(streamGen) else {
+                    continuation.finish(throwing: CancellationError())
                     return
                 }
                 guard self.isLoaded, let w = self.wrapper else {
@@ -678,6 +779,10 @@ final class MiniCPMVBackend: InferenceService {
                     await w.setImageMaxSliceNumsInBackground(9)
                     _ = await w.cleanKVCacheInBackground()
                     self.prefilledSegments = []
+                    guard self.isStreamGenerationActive(streamGen) else {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
                 }
 
                 self.isGenerating = true
@@ -767,8 +872,8 @@ final class MiniCPMVBackend: InferenceService {
                         }
                         if token.isEnd {
                             state.completedSuccessfully = true
-                            continuation.finish()
                             state.c?.cancel()
+                            let wasUserCancelled = !(self?.isStreamGenerationActive(streamGen) ?? false)
                             // 算完整 perf 行所需的 elapsed (相对 startTime, 不是相对首 token)
                             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                             let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
@@ -777,24 +882,32 @@ final class MiniCPMVBackend: InferenceService {
                             let finalTtftMs = state.ttftMs ?? 0
                             let finalChunkCount = state.chunkCount
                             Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                self.isGenerating = false
-                                // 把 stats 三件套写回 (loadTimeMs / backend / peakMemoryMB
-                                // 由 load() 时填的或默认值, 这里只动 ttft / chunks / rate)
-                                self.stats.ttftMs = finalTtftMs
-                                self.stats.totalChunks = finalChunkCount
-                                self.stats.chunksPerSec = chunksPerSec
-                                PCLog.perf(
-                                    ttftMs: Int(finalTtftMs),
-                                    chunks: finalChunkCount,
-                                    chunksPerSec: chunksPerSec,
-                                    headroomMB: MemoryStats.headroomMB
-                                )
-                                // KV cache 里现在有: prefilledSegments (前缀) + 本轮新增 segments + 生成的 assistant 内容。
-                                // 把这三段拼起来作为下次 generate 的"已 prefill"基线。
-                                self.prefilledSegments = newSegments + [
-                                    PromptSegment(role: "assistant", content: state.emittedTokens)
-                                ]
+                                if let self {
+                                    self.isGenerating = false
+                                    self.stats.ttftMs = finalTtftMs
+                                    self.stats.totalChunks = finalChunkCount
+                                    self.stats.chunksPerSec = chunksPerSec
+                                    PCLog.perf(
+                                        ttftMs: Int(finalTtftMs),
+                                        chunks: finalChunkCount,
+                                        chunksPerSec: chunksPerSec,
+                                        headroomMB: MemoryStats.headroomMB
+                                    )
+                                    if wasUserCancelled {
+                                        self.prefilledSegments = [
+                                            PromptSegment(role: "__cancelled__", content: "")
+                                        ]
+                                    } else {
+                                        self.prefilledSegments = newSegments + [
+                                            PromptSegment(role: "assistant", content: state.emittedTokens)
+                                        ]
+                                    }
+                                }
+                                if wasUserCancelled {
+                                    continuation.finish(throwing: CancellationError())
+                                } else {
+                                    continuation.finish()
+                                }
                             }
                         }
                     }
@@ -803,17 +916,9 @@ final class MiniCPMVBackend: InferenceService {
                     state.c?.cancel()
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        // 自然完成时 sink 已经把 isEnd 处理完了, 这里不要再调
-                        // stopGeneration —— 它会无谓地打 "MTMDWrapper: 生成已停止"
-                        // 一行噪音 (因为 wrapper 内部把 completed → completed 当
-                        // 状态变更打印). 只有真的被外部 cancel/throw 时才需要停。
                         if !state.completedSuccessfully {
-                            self.wrapper?.stopGeneration()
+                            await self.wrapper?.stopGenerationAndWait()
                             self.isGenerating = false
-                            // 中途取消: 当前 KV cache 状态半成品 — 下次 generate
-                            // 会检测到 newSegments != prefilledSegments + assistant
-                            // → 触发 cleanKVCache + 全量重 prefill, 自动恢复。
-                            // 标记为 stale: 下次必走 full re-prefill 路径 (前缀肯定不匹配)
                             self.prefilledSegments = [
                                 PromptSegment(role: "__cancelled__", content: "")
                             ]
@@ -837,20 +942,30 @@ final class MiniCPMVBackend: InferenceService {
                         _ = await w.cleanKVCacheInBackground()
                         self.prefilledSegments = []
                     }
+                    guard self.isStreamGenerationActive(streamGen) else {
+                        throw CancellationError()
+                    }
 
                     for seg in newSegments[tailStart...] {
+                        guard self.isStreamGenerationActive(streamGen) else {
+                            throw CancellationError()
+                        }
                         try await w.addTextInBackground(seg.content, role: seg.role)
+                    }
+                    guard self.isStreamGenerationActive(streamGen) else {
+                        throw CancellationError()
                     }
 
                     try await w.startGeneration()
                 } catch {
-                    continuation.finish(throwing: error)
+                    state.completedSuccessfully = true
                     state.c?.cancel()
                     self.isGenerating = false
-                    // 出错后 KV 状态未知, 强制下次重置
+                    // 出错/取消后 KV 状态未知, 强制下次重置
                     self.prefilledSegments = [
-                        PromptSegment(role: "__error__", content: "")
+                        PromptSegment(role: error is CancellationError ? "__cancelled__" : "__error__", content: "")
                     ]
+                    continuation.finish(throwing: error)
                 }
             }
         }
@@ -888,6 +1003,9 @@ final class MiniCPMVBackend: InferenceService {
         prompt: String,
         systemPrompt: String
     ) -> AsyncThrowingStream<String, Error> {
+        if let abandoned = runtimeAbandonedError() {
+            return AsyncThrowingStream { $0.finish(throwing: abandoned) }
+        }
         if !audios.isEmpty {
             PCLog.debug("[MiniCPMV] generateMultimodal: ignoring \(audios.count) audio input(s) — v4.6 has no audio encoder")
         }
@@ -924,10 +1042,19 @@ final class MiniCPMVBackend: InferenceService {
         userPrompt: String,
         images: [CIImage]
     ) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
+        let streamGen = beginStreamGeneration()
+        return AsyncThrowingStream { continuation in
             Task { @MainActor [weak self] in
                 guard let self else {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
+                if let abandoned = self.runtimeAbandonedError() {
+                    continuation.finish(throwing: abandoned)
+                    return
+                }
+                guard self.isStreamGenerationActive(streamGen) else {
+                    continuation.finish(throwing: CancellationError())
                     return
                 }
                 guard self.isLoaded, let w = self.wrapper else {
@@ -1007,8 +1134,8 @@ final class MiniCPMVBackend: InferenceService {
                         }
                         if token.isEnd {
                             state.completedSuccessfully = true
-                            continuation.finish()
                             state.c?.cancel()
+                            let wasUserCancelled = !(self?.isStreamGenerationActive(streamGen) ?? false)
                             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                             let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
                                 ? Double(state.chunkCount) / elapsed
@@ -1017,22 +1144,27 @@ final class MiniCPMVBackend: InferenceService {
                             let finalChunkCount = state.chunkCount
                             let tempFilesCopy = state.tempFiles
                             Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                self.isGenerating = false
-                                self.stats.ttftMs = finalTtftMs
-                                self.stats.totalChunks = finalChunkCount
-                                self.stats.chunksPerSec = chunksPerSec
-                                PCLog.perf(
-                                    ttftMs: Int(finalTtftMs),
-                                    chunks: finalChunkCount,
-                                    chunksPerSec: chunksPerSec,
-                                    headroomMB: MemoryStats.headroomMB
-                                )
-                                // 多模态结束 → 下一轮纯文本必走 full re-prefill
-                                self.prefilledSegments = [
-                                    PromptSegment(role: "__multimodal__", content: "")
-                                ]
+                                if let self {
+                                    self.isGenerating = false
+                                    self.stats.ttftMs = finalTtftMs
+                                    self.stats.totalChunks = finalChunkCount
+                                    self.stats.chunksPerSec = chunksPerSec
+                                    PCLog.perf(
+                                        ttftMs: Int(finalTtftMs),
+                                        chunks: finalChunkCount,
+                                        chunksPerSec: chunksPerSec,
+                                        headroomMB: MemoryStats.headroomMB
+                                    )
+                                    self.prefilledSegments = [
+                                        PromptSegment(role: wasUserCancelled ? "__cancelled__" : "__multimodal__", content: "")
+                                    ]
+                                }
                                 Self.cleanupTempFiles(tempFilesCopy)
+                                if wasUserCancelled {
+                                    continuation.finish(throwing: CancellationError())
+                                } else {
+                                    continuation.finish()
+                                }
                             }
                         }
                     }
@@ -1046,7 +1178,7 @@ final class MiniCPMVBackend: InferenceService {
                             return
                         }
                         if !state.completedSuccessfully {
-                            self.wrapper?.stopGeneration()
+                            await self.wrapper?.stopGenerationAndWait()
                             self.isGenerating = false
                             self.prefilledSegments = [
                                 PromptSegment(role: "__cancelled__", content: "")
@@ -1060,51 +1192,67 @@ final class MiniCPMVBackend: InferenceService {
                     // 多模态: 一律 reset, 不复用 KV
                     _ = await w.cleanKVCacheInBackground()
                     self.prefilledSegments = []
+                    guard self.isStreamGenerationActive(streamGen) else {
+                        throw CancellationError()
+                    }
 
                     // 1. system (可空)
                     let trimmedSys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmedSys.isEmpty {
                         try await w.addTextInBackground(systemPrompt, role: "system")
+                        guard self.isStreamGenerationActive(streamGen) else {
+                            throw CancellationError()
+                        }
                     }
 
                     // 2. 每张图: 落 PNG → prefill → 立刻 unlink (失败也 unlink)。
-                    //    PNG 编码扔到 detached task, 别在主线程跑 CIContext.pngRepresentation
-                    //    (一张全屏截图能阻塞 100-300ms)。
                     for (idx, img) in images.enumerated() {
+                        guard self.isStreamGenerationActive(streamGen) else {
+                            throw CancellationError()
+                        }
                         let encoded: URL = try await Task.detached(priority: .userInitiated) {
                             try Self.writeCIImageToTempPNG(img, index: idx)
                         }.value
                         state.tempFiles.append(encoded)
+                        guard self.isStreamGenerationActive(streamGen) else {
+                            Self.cleanupTempFiles([encoded])
+                            state.tempFiles.removeAll { $0 == encoded }
+                            throw CancellationError()
+                        }
                         do {
                             try await w.addImageInBackground(encoded.path)
                         } catch {
-                            // 出错也清掉, 不留尾巴
                             Self.cleanupTempFiles([encoded])
                             state.tempFiles.removeAll { $0 == encoded }
                             throw error
                         }
-                        // 单张 prefill 完就可以删 — 文件只在 cmtmd_prefill_image 同步调用内被读
                         Self.cleanupTempFiles([encoded])
                         state.tempFiles.removeAll { $0 == encoded }
                     }
 
-                    // 3. user text (即使 prompt 为空也提交一个 user turn, 否则 startGeneration
-                    //    会因为 hasContent==false 报错; 给个占位空 user 让模型自由作答)
+                    guard self.isStreamGenerationActive(streamGen) else {
+                        throw CancellationError()
+                    }
+                    // 3. user text
                     try await w.addTextInBackground(
                         userPrompt.isEmpty ? "请描述。" : userPrompt,
                         role: "user"
                     )
+                    guard self.isStreamGenerationActive(streamGen) else {
+                        throw CancellationError()
+                    }
 
                     // 4. start
                     try await w.startGeneration()
                 } catch {
-                    continuation.finish(throwing: error)
+                    state.completedSuccessfully = true
                     state.c?.cancel()
                     self.isGenerating = false
                     self.prefilledSegments = [
-                        PromptSegment(role: "__error__", content: "")
+                        PromptSegment(role: error is CancellationError ? "__cancelled__" : "__error__", content: "")
                     ]
                     Self.cleanupTempFiles(state.tempFiles)
+                    continuation.finish(throwing: error)
                 }
             }
         }
@@ -1198,6 +1346,9 @@ final class MiniCPMVBackend: InferenceService {
         images: [CIImage],
         audios: [AudioInput]
     ) -> AsyncThrowingStream<String, Error> {
+        if let abandoned = runtimeAbandonedError() {
+            return AsyncThrowingStream { $0.finish(throwing: abandoned) }
+        }
         if !audios.isEmpty {
             PCLog.debug("[MiniCPMV] generateLive: ignoring \(audios.count) audio input(s) — v4.6 has no audio encoder")
         }
@@ -1217,11 +1368,16 @@ final class MiniCPMVBackend: InferenceService {
         userPrompt: String,
         frames: [CIImage]
     ) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
+        let streamGen = beginStreamGeneration()
+        return AsyncThrowingStream { continuation in
             enqueueLiveTxTail { previousTail in
                 Task { @MainActor [weak self] in
                     guard let self else {
-                        continuation.finish()
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    if let abandoned = self.runtimeAbandonedError() {
+                        continuation.finish(throwing: abandoned)
                         return
                     }
                     if let previousTail {
@@ -1232,6 +1388,7 @@ final class MiniCPMVBackend: InferenceService {
                     await self.runLiveTransactionBody(
                         userPrompt: userPrompt,
                         frames: frames,
+                        streamGen: streamGen,
                         continuation: continuation
                     )
                 }
@@ -1239,21 +1396,19 @@ final class MiniCPMVBackend: InferenceService {
         }
     }
 
-    /// 单笔 Live 事务主体。在 @MainActor 上跑, 全程 await 直到下列任一路径完成:
-    ///   1. sink 看到 token.isEnd → 正常完成
-    ///   2. continuation.onTermination → consumer (LiveModeEngine) 主动取消
-    ///   3. Task.isCancelled → 被下一笔 generateLive drain
-    ///
-    /// 三条路径都通过 `signalDone()` 汇合到末尾的 `for await _ in doneStream`,
-    /// 让函数能确切地 return —— 这是上游 gate 实现 "等前一笔 body 完整退出" 的前提。
     @MainActor
     private func runLiveTransactionBody(
         userPrompt: String,
         frames: [CIImage],
+        streamGen: UInt64,
         continuation: AsyncThrowingStream<String, Error>.Continuation
     ) async {
-        if Task.isCancelled {
-            continuation.finish()
+        if let abandoned = runtimeAbandonedError() {
+            continuation.finish(throwing: abandoned)
+            return
+        }
+        if Task.isCancelled || !isStreamGenerationActive(streamGen) {
+            continuation.finish(throwing: CancellationError())
             return
         }
         guard isLoaded, let w = wrapper else {
@@ -1376,8 +1531,8 @@ final class MiniCPMVBackend: InferenceService {
                 }
                 if token.isEnd {
                     state.completedSuccessfully = true
-                    continuation.finish()
                     state.c?.cancel()
+                    let wasUserCancelled = !(self?.isStreamGenerationActive(streamGen) ?? false)
                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                     let chunksPerSec: Double = (elapsed > 0 && state.chunkCount > 0)
                         ? Double(state.chunkCount) / elapsed
@@ -1386,23 +1541,24 @@ final class MiniCPMVBackend: InferenceService {
                     let finalChunkCount = state.chunkCount
                     let tempFilesCopy = state.tempFiles
                     Task { @MainActor [weak self] in
-                        guard let self else {
-                            state.signalDone()
-                            return
+                        if let self {
+                            self.isGenerating = false
+                            self.stats.ttftMs = finalTtftMs
+                            self.stats.totalChunks = finalChunkCount
+                            self.stats.chunksPerSec = chunksPerSec
+                            PCLog.perf(
+                                ttftMs: Int(finalTtftMs),
+                                chunks: finalChunkCount,
+                                chunksPerSec: chunksPerSec,
+                                headroomMB: MemoryStats.headroomMB
+                            )
                         }
-                        self.isGenerating = false
-                        self.stats.ttftMs = finalTtftMs
-                        self.stats.totalChunks = finalChunkCount
-                        self.stats.chunksPerSec = chunksPerSec
-                        PCLog.perf(
-                            ttftMs: Int(finalTtftMs),
-                            chunks: finalChunkCount,
-                            chunksPerSec: chunksPerSec,
-                            headroomMB: MemoryStats.headroomMB
-                        )
-                        // Live 不 stamp prefilledSegments — 维持 isLiveMode=true 下
-                        // 文本 KV tracker 不参与, 退出 Live 时 exitLiveMode 统一清。
                         Self.cleanupTempFiles(tempFilesCopy)
+                        if wasUserCancelled {
+                            continuation.finish(throwing: CancellationError())
+                        } else {
+                            continuation.finish()
+                        }
                         state.signalDone()
                     }
                 }

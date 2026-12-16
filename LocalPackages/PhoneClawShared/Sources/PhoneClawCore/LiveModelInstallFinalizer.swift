@@ -28,6 +28,7 @@ public enum LiveModelInstallFinalizer {
         let parent = finalDirectory.deletingLastPathComponent()
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        excludeFromBackup(parent)
 
         let backupDirectory = parent.appendingPathComponent(
             ".\(finalDirectory.lastPathComponent).old-\(UUID().uuidString)",
@@ -42,6 +43,7 @@ public enum LiveModelInstallFinalizer {
 
         do {
             try fileManager.moveItem(at: stagingDirectory, to: finalDirectory)
+            excludeFromBackup(finalDirectory)
             if hasBackup {
                 try? fileManager.removeItem(at: backupDirectory)
             }
@@ -51,6 +53,13 @@ public enum LiveModelInstallFinalizer {
             }
             throw error
         }
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
     }
 
     private static func directoryContainsNonEmptyFile(_ directory: URL) -> Bool {

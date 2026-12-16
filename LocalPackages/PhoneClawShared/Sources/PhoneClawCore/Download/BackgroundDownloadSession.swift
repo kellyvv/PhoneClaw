@@ -585,6 +585,7 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
         try DownloadPathSecurity.assertContained(context.partialFileURL, within: workspace, label: context.relativePath)
         if context.rangeOffset > 0, !context.usesResumeData {
             guard let statusCode else {
+                try? FileManager.default.removeItem(at: location)
                 throw DownloadFailure.invalidResponse("Missing HTTP status for cold range rehydration")
             }
             if statusCode == 200 {
@@ -604,6 +605,7 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 try? FileManager.default.removeItem(at: location)
             } else {
                 if statusCode != 206 {
+                    try? FileManager.default.removeItem(at: location)
                     throw DownloadFailure.httpStatus(statusCode)
                 }
                 guard FileManager.default.fileExists(atPath: context.partialFileURL.path) else {
@@ -623,6 +625,14 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 }
             }
         } else {
+            guard let statusCode else {
+                try? FileManager.default.removeItem(at: location)
+                throw DownloadFailure.invalidResponse("Missing HTTP status for cold download rehydration")
+            }
+            guard (200..<300).contains(statusCode) else {
+                try? FileManager.default.removeItem(at: location)
+                throw DownloadFailure.httpStatus(statusCode)
+            }
             if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: location) {
                 try? FileManager.default.removeItem(at: location)
                 try? FileManager.default.removeItem(at: context.partialFileURL)

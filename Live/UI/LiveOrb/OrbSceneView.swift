@@ -46,6 +46,26 @@ struct OrbSceneView: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(webView: webView)
+    }
+
+    private final class DisplayLinkProxy: NSObject {
+        weak var target: Coordinator?
+
+        init(target: Coordinator) {
+            self.target = target
+        }
+
+        @objc func handleTick(_ link: CADisplayLink) {
+            guard let target else {
+                link.invalidate()
+                return
+            }
+            target.tick()
+        }
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
         weak var inputAnalyser: OrbAudioAnalyser?
         weak var outputAnalyser: OrbAudioAnalyser?
@@ -56,6 +76,10 @@ struct OrbSceneView: UIViewRepresentable {
         private let schemeHandler = OrbBundleSchemeHandler()
         private var displayLink: CADisplayLink?
         private var isReady = false
+
+        var hasActiveDisplayLinkForTesting: Bool {
+            displayLink != nil
+        }
 
         func makeWebView() -> WKWebView {
             let configuration = WKWebViewConfiguration()
@@ -79,12 +103,24 @@ struct OrbSceneView: UIViewRepresentable {
             isReady = false
             webView.loadHTMLString(OrbWebSource.html, baseURL: URL(string: "orb://bundle/"))
 
-            if displayLink == nil {
-                let displayLink = CADisplayLink(target: self, selector: #selector(tick))
-                displayLink.preferredFramesPerSecond = 30
-                displayLink.add(to: .main, forMode: .common)
-                self.displayLink = displayLink
+            displayLink?.invalidate()
+            let proxy = DisplayLinkProxy(target: self)
+            let displayLink = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick(_:)))
+            displayLink.preferredFramesPerSecond = 30
+            displayLink.add(to: .main, forMode: .common)
+            self.displayLink = displayLink
+        }
+
+        func teardown(webView: WKWebView? = nil) {
+            displayLink?.invalidate()
+            displayLink = nil
+            isReady = false
+            if let targetWebView = webView ?? self.webView {
+                targetWebView.stopLoading()
+                targetWebView.navigationDelegate = nil
+                targetWebView.configuration.userContentController.removeScriptMessageHandler(forName: "orbLog")
             }
+            self.webView = nil
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -104,7 +140,7 @@ struct OrbSceneView: UIViewRepresentable {
             webView.evaluateJavaScript(script, completionHandler: nil)
         }
 
-        @objc private func tick() {
+        fileprivate func tick() {
             guard isReady, let webView else { return }
 
             let input  = inputAnalyser?.snapshot3()  ?? (b0: 0, b1: 0, b2: 0, version: 0)

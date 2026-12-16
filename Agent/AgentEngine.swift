@@ -127,6 +127,12 @@ class AgentEngine {
     var previousPromptShape: PromptShape?
     var previousSessionGroup: SessionGroup?
     var recentImageFollowUpContexts: [RecentImageFollowUpContext] = []
+    /// Explicit one-shot confirmation context for `confirmation == .always` destructive tools (e.g. `contacts-delete`).
+    @ObservationIgnored var pendingDestructiveConfirmation: PendingDestructiveConfirmation?
+    /// Tracks the active callback-adapter stream consumer task for main text/multimodal streaming so cancellation propagates immediately.
+    @ObservationIgnored var activeStreamConsumerTask: Task<Void, Never>?
+    /// Observes backend drain completion when a cancelling stream's consumer exits before `inference.isGenerating` becomes `false`.
+    @ObservationIgnored var cancelDrainObserverTask: Task<Void, Never>?
 
     // MARK: - Computed Properties
 

@@ -752,17 +752,23 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
         }
         XCTAssertFalse(service.isLoaded)
 
-        // 4) generate 后立即 cancel() 不挂起且不发起陈旧请求
+        // 4) generate 后立即 cancel() 不挂起、不发起陈旧请求，且以 CancellationError 终止（不按静默 .success 误报）
         hostAHealthy.value = true
         try await service.load(modelID: "remote::mac-a::ollama/qwen3:8b")
         let countBeforeCancelledStream = hostARequestCount.value
         let stream = service.generate(prompt: "<|turn>user\nhi<turn|>\n<|turn>model\n")
         service.cancel()
         var cancelledChunks: [String] = []
-        for try await chunk in stream {
-            cancelledChunks.append(chunk)
+        var preStartCancelError: Error?
+        do {
+            for try await chunk in stream {
+                cancelledChunks.append(chunk)
+            }
+        } catch {
+            preStartCancelError = error
         }
         XCTAssertTrue(cancelledChunks.isEmpty)
+        XCTAssertTrue(preStartCancelError is CancellationError, "Pre-start cancelled stream must throw CancellationError")
         XCTAssertFalse(service.isGenerating)
         XCTAssertEqual(hostARequestCount.value, countBeforeCancelledStream)
     }
@@ -925,13 +931,17 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
         // 2) 中途流式生成时并发触发 unloadAsync() + cancel()：unloadAsync 返回后 isLoaded 必须为 false 且 statusMessage 清空
         let stream = service1.generate(prompt: "<|turn>user\nhi<turn|>\n<|turn>model\n")
         let receivedFirst = AsyncSignal()
-        let consumerTask = Task { () -> [String] in
+        let consumerTask = Task { () -> (chunks: [String], error: Error?) in
             var chunks: [String] = []
-            for try await chunk in stream {
-                chunks.append(chunk)
-                receivedFirst.signal()
+            do {
+                for try await chunk in stream {
+                    chunks.append(chunk)
+                    receivedFirst.signal()
+                }
+                return (chunks, nil)
+            } catch {
+                return (chunks, error)
             }
-            return chunks
         }
         await streamStarted.wait()
         await receivedFirst.wait()
@@ -948,8 +958,12 @@ final class RuntimeCoordinatorAndInstallSecurityTests: XCTestCase {
         XCTAssertTrue(didCancelStream, "unloadAsync must terminate the active streaming HTTP request")
         allowStreamRelease.signal()
         await unloadTask.value
-        let received = try await consumerTask.value
-        XCTAssertEqual(received, ["chunk-1"])
+        let outcome = await consumerTask.value
+        XCTAssertEqual(outcome.chunks, ["chunk-1"])
+        XCTAssertTrue(
+            outcome.error is CancellationError,
+            "Aborted stream during unloadAsync()+cancel() must throw CancellationError rather than finishing silently"
+        )
         XCTAssertFalse(service1.isLoaded, "cancel() interleaved with unloadAsync() must never leave isLoaded == true")
         XCTAssertFalse(service1.isLoading)
         XCTAssertFalse(service1.isGenerating)

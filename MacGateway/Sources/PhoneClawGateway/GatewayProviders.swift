@@ -172,7 +172,41 @@ struct OpenAICompatibleProvider: GatewayProvider {
         guard (200..<300).contains(http.statusCode) else {
             throw GatewayProviderError.httpStatus(http.statusCode)
         }
-        for try await line in bytes.lines { yield(line + "\n") }
+        var lineBytes: [UInt8] = []
+        lineBytes.reserveCapacity(1024)
+        var overflowDecoder = StreamingUTF8Decoder()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            lineBytes.append(byte)
+            if byte == 0x0A { // '\n': preserve exact LF/CRLF and empty SSE frame-separator lines
+                let flushed = overflowDecoder.decode(Data(lineBytes))
+                let tail = overflowDecoder.finish()
+                lineBytes.removeAll(keepingCapacity: true)
+                let combined = flushed + tail
+                if !combined.isEmpty {
+                    yield(combined)
+                }
+            } else if lineBytes.count >= 65_536 {
+                let flushed = overflowDecoder.decode(Data(lineBytes))
+                lineBytes.removeAll(keepingCapacity: true)
+                if !flushed.isEmpty {
+                    yield(flushed)
+                }
+            }
+        }
+        if !lineBytes.isEmpty {
+            let flushed = overflowDecoder.decode(Data(lineBytes))
+            let tail = overflowDecoder.finish()
+            let combined = flushed + tail
+            if !combined.isEmpty {
+                yield(combined)
+            }
+        } else {
+            let tail = overflowDecoder.finish()
+            if !tail.isEmpty {
+                yield(tail)
+            }
+        }
     }
 
     func prepare(model: String) async throws -> GatewayModelPrepareResult {
@@ -423,7 +457,7 @@ struct LocalCLIProvider: GatewayProvider {
     let advertisedModels: [String]
 
     func health() async -> GatewayProviderHealth {
-        guard let resolved = Self.resolveExecutable(command) else {
+        guard let resolved = await Self.resolveExecutable(command) else {
             return GatewayProviderHealth(
                 reachable: false,
                 models: [],
@@ -438,13 +472,13 @@ struct LocalCLIProvider: GatewayProvider {
     }
 
     func chat(model: String, body: Data, yield: @Sendable @escaping (String) -> Void) async throws {
-        guard let resolved = Self.resolveExecutable(command) else {
+        guard let resolved = await Self.resolveExecutable(command) else {
             throw GatewayProviderError.unsupportedCLI("\(mode.displayName) command not found.")
         }
         let prompt = GatewayBody.lastUserContent(body) ?? ""
         switch mode {
         case .codex:
-            let output = try Self.runCodexStreaming(resolved, prompt: prompt, model: model) { chunk in
+            let output = try await Self.runCodexStreaming(resolved, prompt: prompt, model: model) { chunk in
                 sendSSEDelta(chunk, yield: yield)
             }
             if output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -453,7 +487,7 @@ struct LocalCLIProvider: GatewayProvider {
             yield("data: [DONE]\n")
             yield("\n")
         case .antigravity:
-            let output = try Self.runAntigravity(
+            let output = try await Self.runAntigravity(
                 resolved,
                 prompt: prompt,
                 model: model
@@ -534,7 +568,7 @@ struct LocalCLIProvider: GatewayProvider {
         return nil
     }
 
-    private static func resolveExecutable(_ command: String) -> String? {
+    private static func resolveExecutable(_ command: String) async -> String? {
         let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
         if clean.contains("/") {
@@ -547,7 +581,7 @@ struct LocalCLIProvider: GatewayProvider {
                 }
             }
         }
-        if let shellPath = try? runExecutable("/bin/zsh", arguments: ["-lc", "command -v \(shellQuote(clean))"], timeout: 2)
+        if let shellPath = try? await runExecutable("/bin/zsh", arguments: ["-lc", "command -v \(shellQuote(clean))"], timeout: 2)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: "\n")
             .first
@@ -604,12 +638,34 @@ struct LocalCLIProvider: GatewayProvider {
         ]
     }
 
-    private static func runCodex(_ path: String, prompt: String, model: String) throws -> String {
+    static func validatedCLIModelArgument(
+        _ model: String,
+        defaultAlias: String,
+        allowDisplaySpacesAndParens: Bool = false
+    ) throws -> String? {
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanModel.isEmpty || cleanModel == defaultAlias {
+            return nil
+        }
+        guard !cleanModel.hasPrefix("-") else {
+            throw GatewayProviderError.unsupportedCLI("Invalid CLI model identifier: leading '-' is disallowed.")
+        }
+        let allowedChars = allowDisplaySpacesAndParens
+            ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@+- ()"
+            : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@+-"
+        let allowed = CharacterSet(charactersIn: allowedChars)
+        guard cleanModel.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw GatewayProviderError.unsupportedCLI("Invalid CLI model identifier: contains disallowed characters.")
+        }
+        return cleanModel
+    }
+
+    private static func runCodex(_ path: String, prompt: String, model: String) async throws -> String {
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoneclaw-codex-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: outputURL) }
 
-        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedModel = try validatedCLIModelArgument(model, defaultAlias: "codex")
         var arguments = [
             "exec",
             "--skip-git-repo-check",
@@ -618,12 +674,13 @@ struct LocalCLIProvider: GatewayProvider {
             "--color", "never",
             "--output-last-message", outputURL.path,
         ]
-        if !cleanModel.isEmpty, cleanModel != "codex" {
-            arguments += ["--model", cleanModel]
+        if let validatedModel {
+            arguments += ["--model", validatedModel]
         }
+        arguments.append("--")
         arguments.append(prompt)
 
-        let stdout = try runExecutable(
+        let stdout = try await runExecutable(
             path,
             arguments: arguments,
             timeout: 300
@@ -646,12 +703,12 @@ struct LocalCLIProvider: GatewayProvider {
         prompt: String,
         model: String,
         onText: @Sendable @escaping (String) -> Void
-    ) throws -> String {
+    ) async throws -> String {
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoneclaw-codex-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: outputURL) }
 
-        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedModel = try validatedCLIModelArgument(model, defaultAlias: "codex")
         var arguments = [
             "exec",
             "--json",
@@ -661,119 +718,119 @@ struct LocalCLIProvider: GatewayProvider {
             "--color", "never",
             "--output-last-message", outputURL.path,
         ]
-        if !cleanModel.isEmpty, cleanModel != "codex" {
-            arguments += ["--model", cleanModel]
+        if let validatedModel {
+            arguments += ["--model", validatedModel]
         }
+        arguments.append("--")
         arguments.append(prompt)
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.standardInput = FileHandle(forReadingAtPath: "/dev/null")
+        final class StreamParseState: @unchecked Sendable {
+            let lock = NSLock()
+            var stdoutDecoder = StreamingUTF8Decoder()
+            var stderrDecoder = StreamingUTF8Decoder()
+            var lineBuffer = ""
+            var capturedError = ""
+            var emittedText = ""
+            var finalText = ""
 
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        let lock = NSLock()
-        var lineBuffer = ""
-        var capturedOutput = ""
-        var capturedError = ""
-        var emittedText = ""
-        var finalText = ""
-
-        func consumeStdout(_ text: String) -> [String] {
-            lock.lock()
-            capturedOutput += text
-            lineBuffer += text
-            let parts = lineBuffer.components(separatedBy: .newlines)
-            lineBuffer = parts.last ?? ""
-            var chunks: [String] = []
-            for line in parts.dropLast() {
-                chunks += parseCodexJSONLine(line, emittedText: &emittedText, finalText: &finalText)
+            func consumeStdoutBytes(_ data: Data) -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                let text = stdoutDecoder.decode(data)
+                guard !text.isEmpty else { return [] }
+                lineBuffer += text
+                let parts = lineBuffer.components(separatedBy: .newlines)
+                lineBuffer = parts.last ?? ""
+                var chunks: [String] = []
+                for line in parts.dropLast() {
+                    chunks += LocalCLIProvider.parseCodexJSONLine(line, emittedText: &emittedText, finalText: &finalText)
+                }
+                return chunks
             }
-            lock.unlock()
-            return chunks
-        }
 
-        func consumeRemainingStdout() -> [String] {
-            lock.lock()
-            let remaining = lineBuffer
-            lineBuffer = ""
-            var chunks: [String] = []
-            if !remaining.isEmpty {
-                chunks += parseCodexJSONLine(remaining, emittedText: &emittedText, finalText: &finalText)
+            func consumeStderrBytes(_ data: Data) {
+                lock.lock()
+                let text = stderrDecoder.decode(data)
+                if !text.isEmpty {
+                    capturedError += text
+                }
+                lock.unlock()
             }
-            lock.unlock()
-            return chunks
-        }
 
-        outputPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            for chunk in consumeStdout(text) where !chunk.isEmpty {
-                onText(chunk)
+            func finishAll() -> (chunks: [String], stderr: String, finalText: String, emittedText: String) {
+                lock.lock()
+                defer { lock.unlock() }
+                let trailingStdout = stdoutDecoder.finish()
+                if !trailingStdout.isEmpty {
+                    lineBuffer += trailingStdout
+                }
+                let trailingStderr = stderrDecoder.finish()
+                if !trailingStderr.isEmpty {
+                    capturedError += trailingStderr
+                }
+                let parts = lineBuffer.components(separatedBy: .newlines)
+                lineBuffer = ""
+                var chunks: [String] = []
+                for line in parts where !line.isEmpty {
+                    chunks += LocalCLIProvider.parseCodexJSONLine(line, emittedText: &emittedText, finalText: &finalText)
+                }
+                return (chunks, capturedError, finalText, emittedText)
             }
         }
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            lock.lock()
-            capturedError += text
-            lock.unlock()
-        }
 
-        let semaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in semaphore.signal() }
-        try process.run()
+        let parseState = StreamParseState()
+        let terminationStatus = try await runProcessAsync(
+            path: path,
+            arguments: arguments,
+            timeout: 300,
+            onStdout: { data in
+                for chunk in parseState.consumeStdoutBytes(data) where !chunk.isEmpty {
+                    onText(chunk)
+                }
+            },
+            onStderr: { data in
+                parseState.consumeStderrBytes(data)
+            }
+        )
 
-        if semaphore.wait(timeout: .now() + 300) == .timedOut {
-            outputPipe.fileHandleForReading.readabilityHandler = nil
-            errorPipe.fileHandleForReading.readabilityHandler = nil
-            process.terminate()
-            throw GatewayProviderError.timeout
-        }
-
-        outputPipe.fileHandleForReading.readabilityHandler = nil
-        errorPipe.fileHandleForReading.readabilityHandler = nil
-        for chunk in consumeRemainingStdout() where !chunk.isEmpty {
+        let drained = parseState.finishAll()
+        for chunk in drained.chunks where !chunk.isEmpty {
             onText(chunk)
         }
 
-        lock.lock()
-        let stderr = capturedError
-        let parsedFinal = finalText
-        let parsedEmitted = emittedText
-        lock.unlock()
-
-        guard process.terminationStatus == 0 else {
-            throw GatewayProviderError.unsupportedCLI(stderr.isEmpty ? "CLI exited with \(process.terminationStatus)." : stderr)
+        guard terminationStatus == 0 else {
+            throw GatewayProviderError.unsupportedCLI(
+                drained.stderr.isEmpty ? "CLI exited with \(terminationStatus)." : drained.stderr
+            )
         }
 
         let fileFinal = (try? String(contentsOf: outputURL, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let resolvedFinal = fileFinal.isEmpty ? parsedFinal.trimmingCharacters(in: .whitespacesAndNewlines) : fileFinal
+        let resolvedFinal = fileFinal.isEmpty ? drained.finalText.trimmingCharacters(in: .whitespacesAndNewlines) : fileFinal
         if !resolvedFinal.isEmpty {
-            if parsedEmitted.isEmpty {
+            if drained.emittedText.isEmpty {
                 onText(resolvedFinal)
-            } else if resolvedFinal.hasPrefix(parsedEmitted) {
-                let suffix = String(resolvedFinal.dropFirst(parsedEmitted.count))
+            } else if resolvedFinal.hasPrefix(drained.emittedText) {
+                let suffix = String(resolvedFinal.dropFirst(drained.emittedText.count))
                 if !suffix.isEmpty { onText(suffix) }
             }
             return resolvedFinal
         }
 
-        let diagnostic = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let diagnostic = drained.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         if diagnostic.isEmpty {
             throw GatewayProviderError.unsupportedCLI("Codex CLI returned no final message.")
         }
         throw GatewayProviderError.unsupportedCLI(diagnostic)
     }
 
-    private static func runAntigravity(_ path: String, prompt: String, model: String) throws -> String {
-        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelArgs = (!cleanModel.isEmpty && cleanModel != "antigravity") ? ["--model", cleanModel] : []
+    private static func runAntigravity(_ path: String, prompt: String, model: String) async throws -> String {
+        let validatedModel = try validatedCLIModelArgument(
+            model,
+            defaultAlias: "antigravity",
+            allowDisplaySpacesAndParens: true
+        )
+        let modelArgs = validatedModel.map { ["--model", $0] } ?? []
         let baseAttempts = [
             ["--prompt", prompt],
             ["-p", prompt],
@@ -785,13 +842,16 @@ struct LocalCLIProvider: GatewayProvider {
 
         var diagnostics: [String] = []
         for arguments in attempts {
+            try Task.checkCancellation()
             do {
-                let output = try runExecutable(path, arguments: arguments, timeout: 300)
+                let output = try await runExecutable(path, arguments: arguments, timeout: 300)
                 let cleaned = cleanCLIOutput(output)
                 if !cleaned.isEmpty {
                     return cleaned
                 }
                 diagnostics.append("agy \(arguments.joined(separator: " ")) returned no output")
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 diagnostics.append(error.localizedDescription)
             }
@@ -855,61 +915,257 @@ struct LocalCLIProvider: GatewayProvider {
         return nil
     }
 
-    private static func runExecutable(_ path: String, arguments: [String], timeout: TimeInterval) throws -> String {
+    private static func runExecutable(_ path: String, arguments: [String], timeout: TimeInterval) async throws -> String {
+        let maxCaptureBytes = 1_000_000
+        final class CaptureState: @unchecked Sendable {
+            let lock = NSLock()
+            var outputData = Data()
+            var errorData = Data()
+
+            func appendOutput(_ data: Data, cap: Int) {
+                guard !data.isEmpty else { return }
+                lock.lock()
+                if outputData.count < cap {
+                    outputData.append(data.prefix(cap - outputData.count))
+                }
+                lock.unlock()
+            }
+
+            func appendError(_ data: Data, cap: Int) {
+                guard !data.isEmpty else { return }
+                lock.lock()
+                if errorData.count < cap {
+                    errorData.append(data.prefix(cap - errorData.count))
+                }
+                lock.unlock()
+            }
+
+            func snapshot() -> (Data, Data) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (outputData, errorData)
+            }
+        }
+
+        let capture = CaptureState()
+        let terminationStatus = try await runProcessAsync(
+            path: path,
+            arguments: arguments,
+            timeout: timeout,
+            onStdout: { capture.appendOutput($0, cap: maxCaptureBytes) },
+            onStderr: { capture.appendError($0, cap: maxCaptureBytes) }
+        )
+
+        let (capturedOutput, capturedError) = capture.snapshot()
+        let output = String(decoding: StreamingUTF8Decoder.trimmingIncompleteTrailingUTF8(capturedOutput), as: UTF8.self)
+        let error = String(decoding: StreamingUTF8Decoder.trimmingIncompleteTrailingUTF8(capturedError), as: UTF8.self)
+        guard terminationStatus == 0 else {
+            throw GatewayProviderError.unsupportedCLI(error.isEmpty ? "CLI exited with \(terminationStatus)." : error)
+        }
+        return output
+    }
+
+    /// Runs an external CLI subprocess asynchronously without blocking Swift's cooperative thread pool.
+    /// Guarantees EOF handler teardown (zero 100% CPU busy-loop), full stdout/stderr pipe drain on exit
+    /// (zero tail truncation), bounded timeout, and immediate termination on Swift Task cancellation.
+    private static func runProcessAsync(
+        path: String,
+        arguments: [String],
+        timeout: TimeInterval,
+        onStdout: @Sendable @escaping (Data) -> Void,
+        onStderr: @Sendable @escaping (Data) -> Void
+    ) async throws -> Int32 {
+        try Task.checkCancellation()
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.standardInput = FileHandle(forReadingAtPath: "/dev/null")
+
         let outputPipe = Pipe()
         let errorPipe = Pipe()
         process.standardOutput = outputPipe
         process.standardError = errorPipe
 
-        let outputLock = NSLock()
-        var outputData = Data()
-        var errorData = Data()
-        func append(_ data: Data, to target: inout Data) {
-            guard !data.isEmpty else { return }
-            outputLock.lock()
-            if target.count < 1_000_000 {
-                target.append(data.prefix(1_000_000 - target.count))
+        final class ProcessRunController: @unchecked Sendable {
+            private let condition = NSCondition()
+            private var resumed = false
+            private var cancelled = false
+            private var stdoutEOF = false
+            private var stderrEOF = false
+            private var continuation: CheckedContinuation<Int32, Error>?
+            private var timeoutWorkItem: DispatchWorkItem?
+            let process: Process
+            let stdoutRead: FileHandle
+            let stderrRead: FileHandle
+
+            init(process: Process, stdoutRead: FileHandle, stderrRead: FileHandle) {
+                self.process = process
+                self.stdoutRead = stdoutRead
+                self.stderrRead = stderrRead
             }
-            outputLock.unlock()
-        }
-        outputPipe.fileHandleForReading.readabilityHandler = { handle in
-            var target = Data()
-            target.append(handle.availableData)
-            append(target, to: &outputData)
-        }
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            var target = Data()
-            target.append(handle.availableData)
-            append(target, to: &errorData)
+
+            func installContinuation(_ cont: CheckedContinuation<Int32, Error>) -> Bool {
+                condition.lock()
+                defer { condition.unlock() }
+                if cancelled || resumed {
+                    resumed = true
+                    return false
+                }
+                continuation = cont
+                return true
+            }
+
+            func scheduleTimeout(seconds: TimeInterval) {
+                let item = DispatchWorkItem { [weak self] in
+                    self?.timeoutAndTerminate()
+                }
+                condition.lock()
+                let shouldSchedule = !resumed && !cancelled
+                if shouldSchedule {
+                    timeoutWorkItem = item
+                }
+                condition.unlock()
+                if shouldSchedule {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: item)
+                }
+            }
+
+            func markStdoutEOF() {
+                condition.lock()
+                let wasEOF = stdoutEOF
+                stdoutEOF = true
+                condition.broadcast()
+                condition.unlock()
+                if !wasEOF {
+                    stdoutRead.readabilityHandler = nil
+                }
+            }
+
+            func markStderrEOF() {
+                condition.lock()
+                let wasEOF = stderrEOF
+                stderrEOF = true
+                condition.broadcast()
+                condition.unlock()
+                if !wasEOF {
+                    stderrRead.readabilityHandler = nil
+                }
+            }
+
+            func waitForPipesEOF(timeout: TimeInterval) {
+                let deadline = Date().addingTimeInterval(timeout)
+                condition.lock()
+                while !(stdoutEOF && stderrEOF) && !cancelled && !resumed {
+                    if !condition.wait(until: deadline) {
+                        break
+                    }
+                }
+                condition.unlock()
+            }
+
+            func finish(with result: Result<Int32, Error>) {
+                condition.lock()
+                guard !resumed else {
+                    condition.unlock()
+                    return
+                }
+                resumed = true
+                let cont = continuation
+                continuation = nil
+                let timer = timeoutWorkItem
+                timeoutWorkItem = nil
+                condition.broadcast()
+                condition.unlock()
+
+                timer?.cancel()
+                stdoutRead.readabilityHandler = nil
+                stderrRead.readabilityHandler = nil
+                cont?.resume(with: result)
+            }
+
+            func cancelAndTerminate() {
+                condition.lock()
+                cancelled = true
+                condition.broadcast()
+                condition.unlock()
+                if process.isRunning {
+                    process.terminate()
+                }
+                finish(with: .failure(CancellationError()))
+            }
+
+            func timeoutAndTerminate() {
+                if process.isRunning {
+                    process.terminate()
+                }
+                finish(with: .failure(GatewayProviderError.timeout))
+            }
         }
 
-        let semaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in semaphore.signal() }
-        try process.run()
+        let controller = ProcessRunController(
+            process: process,
+            stdoutRead: outputPipe.fileHandleForReading,
+            stderrRead: errorPipe.fileHandleForReading
+        )
 
-        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
-            outputPipe.fileHandleForReading.readabilityHandler = nil
-            errorPipe.fileHandleForReading.readabilityHandler = nil
-            process.terminate()
-            throw GatewayProviderError.timeout
-        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
+                guard controller.installContinuation(continuation) else {
+                    try? outputPipe.fileHandleForReading.close()
+                    try? outputPipe.fileHandleForWriting.close()
+                    try? errorPipe.fileHandleForReading.close()
+                    try? errorPipe.fileHandleForWriting.close()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
 
-        outputPipe.fileHandleForReading.readabilityHandler = nil
-        errorPipe.fileHandleForReading.readabilityHandler = nil
-        outputLock.lock()
-        let capturedOutput = outputData
-        let capturedError = errorData
-        outputLock.unlock()
-        let output = String(data: capturedOutput, encoding: .utf8) ?? ""
-        let error = String(data: capturedError, encoding: .utf8) ?? ""
-        guard process.terminationStatus == 0 else {
-            throw GatewayProviderError.unsupportedCLI(error.isEmpty ? "CLI exited with \(process.terminationStatus)." : error)
+                outputPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        controller.markStdoutEOF()
+                    } else {
+                        onStdout(data)
+                    }
+                }
+                errorPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        controller.markStderrEOF()
+                    } else {
+                        onStderr(data)
+                    }
+                }
+
+                controller.scheduleTimeout(seconds: timeout)
+
+                process.terminationHandler = { terminated in
+                    // Wait briefly on a background queue for stdout/stderr readabilityHandler EOF
+                    // so buffered tail bytes are fully drained before resuming.
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        controller.waitForPipesEOF(timeout: 0.5)
+                        controller.markStdoutEOF()
+                        controller.markStderrEOF()
+                        controller.finish(with: .success(terminated.terminationStatus))
+                    }
+                }
+
+                do {
+                    try process.run()
+                    // Close parent copies of write ends immediately so EOF is delivered as soon as the child exits.
+                    try? outputPipe.fileHandleForWriting.close()
+                    try? errorPipe.fileHandleForWriting.close()
+                } catch {
+                    try? outputPipe.fileHandleForWriting.close()
+                    try? errorPipe.fileHandleForWriting.close()
+                    controller.markStdoutEOF()
+                    controller.markStderrEOF()
+                    controller.finish(with: .failure(error))
+                }
+            }
+        } onCancel: {
+            controller.cancelAndTerminate()
         }
-        return output
     }
 
     private static func shellQuote(_ text: String) -> String {
@@ -965,4 +1221,71 @@ private func providerJSONString(_ object: Any) -> String {
         return "{\"error\":\"JSON encoding failed\"}"
     }
     return string
+}
+
+/// Incremental UTF-8 decoder that buffers trailing incomplete multi-byte sequences across chunk boundaries.
+struct StreamingUTF8Decoder {
+    private var pending = Data()
+
+    mutating func decode(_ chunk: Data) -> String {
+        guard !chunk.isEmpty else { return "" }
+        pending.append(chunk)
+        let splitCount = Self.completeUTF8PrefixLength(of: pending)
+        guard splitCount > 0 else { return "" }
+        let complete = pending.prefix(splitCount)
+        pending.removeFirst(splitCount)
+        return String(decoding: complete, as: UTF8.self)
+    }
+
+    mutating func finish() -> String {
+        guard !pending.isEmpty else { return "" }
+        let tail = pending
+        pending.removeAll(keepingCapacity: false)
+        return String(decoding: tail, as: UTF8.self)
+    }
+
+    static func trimmingIncompleteTrailingUTF8(_ data: Data) -> Data {
+        let validLen = completeUTF8PrefixLength(of: data)
+        return validLen == data.count ? data : data.prefix(validLen)
+    }
+
+    /// Returns the number of leading bytes that do not end mid-way through a multi-byte UTF-8 sequence.
+    static func completeUTF8PrefixLength(of data: Data) -> Int {
+        let count = data.count
+        guard count > 0 else { return 0 }
+
+        // Scan back at most 3 bytes to check if the tail starts a multi-byte UTF-8 sequence
+        // whose expected byte length exceeds the remaining bytes in `data`.
+        let maxInspect = min(3, count)
+        for back in 1...maxInspect {
+            let idx = count - back
+            let byte = data[data.startIndex + idx]
+            // Continuation byte: 10xxxxxx -> keep scanning backward to find the lead byte
+            if (byte & 0xC0) == 0x80 {
+                continue
+            }
+            // ASCII byte: 0xxxxxxx -> complete
+            if byte < 0x80 {
+                return count
+            }
+            // Multi-byte lead byte: determine expected UTF-8 sequence length
+            let expectedLength: Int
+            if (byte & 0xE0) == 0xC0 {
+                expectedLength = 2
+            } else if (byte & 0xF0) == 0xE0 {
+                expectedLength = 3
+            } else if (byte & 0xF8) == 0xF0 {
+                expectedLength = 4
+            } else {
+                // Invalid lead byte: don't hold forever
+                return count
+            }
+            let available = count - idx
+            if available < expectedLength {
+                return idx
+            }
+            return count
+        }
+        return count
+    }
 }

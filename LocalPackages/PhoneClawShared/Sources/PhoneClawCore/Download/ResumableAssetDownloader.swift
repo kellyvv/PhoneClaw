@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -32,6 +33,7 @@ public actor ResumableAssetDownloader {
         try validateAssetSecurity(asset)
 
         try fileManager.createDirectory(at: asset.destinationDirectory, withIntermediateDirectories: true)
+        excludeFromBackup(asset.destinationDirectory)
         var manifest = try await readManifestOrRestart(assetID: asset.id)
             ?? freshManifest(for: asset, now: Date())
         try await preflightDiskSpace(for: asset, manifest: manifest)
@@ -45,7 +47,12 @@ public actor ResumableAssetDownloader {
                 in: asset.destinationDirectory,
                 relativePath: file.relativePath
             )
-            if isCompletedDestinationFileUsable(finalURL, expectedSize: file.expectedSize) {
+            if isCompletedDestinationFileUsable(
+                finalURL,
+                expectedSize: file.expectedSize,
+                expectedSHA256: file.expectedSHA256
+            ) {
+                excludeFromBackup(finalURL)
                 completedFiles += 1
                 completedBytes += fileSize(finalURL)
                 continue
@@ -143,6 +150,7 @@ public actor ResumableAssetDownloader {
             previousSource = source
 
             do {
+                let isLastSource = (attempt == sources.count - 1)
                 let plan = try await resumePlan(
                     assetID: asset.id,
                     file: file,
@@ -158,19 +166,47 @@ public actor ResumableAssetDownloader {
                     }
                 }
 
-                let result = try await transfer(
-                    file: file,
-                    asset: asset,
-                    source: source,
-                    partialURL: partialURL,
-                    initialOffset: plan.restart ? 0 : plan.offset,
-                    metadata: plan.metadata,
-                    manifest: currentManifest,
-                    completedFiles: completedFiles,
-                    completedBytes: completedBytes,
-                    totalBytes: totalBytes,
-                    allowsResumeData: !plan.restart
-                )
+                let result: (manifest: DownloadManifest, bytesWritten: Int64, expectedBytes: Int64?, metadata: DownloadFileMetadata?)
+                do {
+                    result = try await transfer(
+                        file: file,
+                        asset: asset,
+                        source: source,
+                        partialURL: partialURL,
+                        initialOffset: plan.restart ? 0 : plan.offset,
+                        metadata: plan.metadata,
+                        manifest: currentManifest,
+                        completedFiles: completedFiles,
+                        completedBytes: completedBytes,
+                        totalBytes: totalBytes,
+                        allowsResumeData: !plan.restart,
+                        acceptFull200OnRangeRequest: isLastSource
+                    )
+                } catch let failure as DownloadFailure where failure.isRecoverableRangeRestartFailure {
+                    // Stale partial caused HTTP 416 or 206 Range/ETag TOCTOU mismatch:
+                    // purge corrupted partial/resumeData and retry once cleanly from byte 0 on this source.
+                    currentManifest = await resetCorruptedPartialArtifacts(
+                        asset: asset,
+                        file: file,
+                        partialURL: partialURL,
+                        manifest: currentManifest,
+                        selectedSourceLabel: source.label
+                    )
+                    result = try await transfer(
+                        file: file,
+                        asset: asset,
+                        source: source,
+                        partialURL: partialURL,
+                        initialOffset: 0,
+                        metadata: plan.metadata,
+                        manifest: currentManifest,
+                        completedFiles: completedFiles,
+                        completedBytes: completedBytes,
+                        totalBytes: totalBytes,
+                        allowsResumeData: false,
+                        acceptFull200OnRangeRequest: true
+                    )
+                }
                 currentManifest = result.manifest
 
                 if let magicViolation = DownloadPathSecurity.nativeExecutableMagicViolation(inFileAt: partialURL) {
@@ -186,9 +222,35 @@ public actor ResumableAssetDownloader {
                     )
                 }
 
+                let verifiedSHA256 = try await verifyExpectedSHA256IfRequired(
+                    file: file,
+                    at: partialURL
+                ) {
+                    currentManifest = await resetCorruptedPartialArtifacts(
+                        asset: asset,
+                        file: file,
+                        partialURL: partialURL,
+                        manifest: currentManifest,
+                        selectedSourceLabel: source.label
+                    )
+                }
+
                 try DownloadPathSecurity.assertContained(finalURL, within: asset.destinationDirectory, label: file.relativePath)
-                try? fileManager.removeItem(at: finalURL)
-                try fileManager.moveItem(at: partialURL, to: finalURL)
+                try replaceItemAtomically(at: finalURL, with: partialURL)
+                excludeFromBackup(finalURL.deletingLastPathComponent())
+                excludeFromBackup(finalURL)
+
+                let finalMetadata: DownloadFileMetadata? = result.metadata.map { meta in
+                    DownloadFileMetadata(
+                        sourceURL: meta.sourceURL,
+                        sourceHost: meta.sourceHost,
+                        etag: meta.etag,
+                        contentLength: meta.contentLength,
+                        lastModified: meta.lastModified,
+                        checksumSHA256: verifiedSHA256 ?? meta.checksumSHA256,
+                        updatedAt: meta.updatedAt
+                    )
+                }
 
                 currentManifest = updatedManifest(
                     currentManifest,
@@ -199,7 +261,7 @@ public actor ResumableAssetDownloader {
                         downloadedBytes: result.bytesWritten,
                         expectedBytes: result.expectedBytes,
                         selectedSourceLabel: source.label,
-                        metadata: result.metadata
+                        metadata: finalMetadata
                     )
                 )
                 try await manifestStore.writeManifest(currentManifest, for: asset.id)
@@ -269,7 +331,8 @@ public actor ResumableAssetDownloader {
         completedFiles: Int,
         completedBytes: Int64,
         totalBytes: Int64?,
-        allowsResumeData: Bool = true
+        allowsResumeData: Bool = true,
+        acceptFull200OnRangeRequest: Bool = false
     ) async throws -> (
         manifest: DownloadManifest,
         bytesWritten: Int64,
@@ -416,10 +479,6 @@ public actor ResumableAssetDownloader {
             try? fileManager.removeItem(at: temporaryFileURL)
         }
 
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            throw DownloadFailure.httpStatus(httpResponse.statusCode)
-        }
-
         if offset > 0, !usingResumeData, httpResponse.statusCode == 416 {
             throw DownloadFailure.validatorMismatch(
                 expected: "valid byte range from \(offset)",
@@ -428,21 +487,29 @@ public actor ResumableAssetDownloader {
             )
         }
 
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw DownloadFailure.httpStatus(httpResponse.statusCode)
+        }
+
+        let serverReturnedFullBodyForRangeRequest = offset > 0 && !usingResumeData && httpResponse.statusCode == 200
         if offset > 0, !usingResumeData, httpResponse.statusCode != 206 {
-            throw DownloadFailure.validatorMismatch(
-                expected: "206 Partial Content",
-                actual: "HTTP \(httpResponse.statusCode)",
-                field: "Range"
-            )
+            if !(serverReturnedFullBodyForRangeRequest && acceptFull200OnRangeRequest) {
+                throw DownloadFailure.validatorMismatch(
+                    expected: "206 Partial Content",
+                    actual: "HTTP \(httpResponse.statusCode)",
+                    field: "Range"
+                )
+            }
         }
 
         // resumeData 模式下我们不知道 URLSession 实际用的 offset, Content-Length
         // 是剩余字节数而非整文件长度; 必须 requireContentRangeForTotalLength
         // 把 contentLength 限定为只能来自 Content-Range total。
+        let effectiveOffsetForMetadata: Int64 = (usingResumeData || serverReturnedFullBodyForRangeRequest) ? 0 : offset
         let responseMetadata = makeMetadata(
             from: httpResponse,
             source: source,
-            offset: usingResumeData ? 0 : offset,
+            offset: effectiveOffsetForMetadata,
             requireContentRangeForTotalLength: usingResumeData
         )
 
@@ -457,7 +524,24 @@ public actor ResumableAssetDownloader {
         // 这个值不参与硬校验。
         let expectedBytes = serverAuthoritativeBytes ?? tracker.expectedBytes ?? file.expectedSize
 
-        if offset > 0, !usingResumeData {
+        if offset > 0, !usingResumeData, !serverReturnedFullBodyForRangeRequest {
+            if let contentRange = header("Content-Range", from: httpResponse),
+               let bounds = parseContentRangeBounds(contentRange),
+               bounds.start != offset {
+                throw DownloadFailure.validatorMismatch(
+                    expected: "bytes \(offset)-...",
+                    actual: contentRange,
+                    field: "Content-Range"
+                )
+            }
+            if let storedMeta = metadata,
+               !validatorsCompatibleForRangeAppend(stored: storedMeta, current: responseMetadata) {
+                throw DownloadFailure.validatorMismatch(
+                    expected: storedMeta.etag ?? storedMeta.lastModified ?? storedMeta.checksumSHA256 ?? "matching validator",
+                    actual: responseMetadata.etag ?? responseMetadata.lastModified ?? responseMetadata.checksumSHA256 ?? "mismatched validator",
+                    field: "Range-Validator"
+                )
+            }
             try appendDownloadedFile(temporaryFileURL, to: partialURL)
         } else {
             try? fileManager.removeItem(at: partialURL)
@@ -592,18 +676,8 @@ public actor ResumableAssetDownloader {
 
         guard let storedMetadata = entry.metadata else {
             if let headMetadata {
-                // 之前没有存过 server-authoritative metadata, 不能拿 entry.expectedBytes
-                // (可能是常量) 跟当前 HEAD Content-Length 做严格相等比较 — 那是
-                // v1.3.2 之前那个 "下完了又重新下载" bug 的 resume 路径双胞胎。
-                // 信任 HEAD 给出的 Content-Length 作为新基线, 只保留越界保护:
-                // 如果服务器现在说文件比我们已下载的字节还小, 肯定是远端换了文件,
-                // restart 比 Range 请求 416 死循环安全。
                 if let currentLength = headMetadata.contentLength, currentLength < existingBytes {
-                    throw DownloadFailure.validatorMismatch(
-                        expected: ">= \(existingBytes)",
-                        actual: "\(currentLength)",
-                        field: "Content-Length"
-                    )
+                    return (0, headMetadata, true)
                 }
                 return (existingBytes, headMetadata, false)
             }
@@ -619,35 +693,10 @@ public actor ResumableAssetDownloader {
             return (existingBytes, storedMetadata.sourceURL == source.url ? storedMetadata : nil, false)
         }
 
-        // storedMetadata != nil && headMetadata != nil && validators 不匹配:
-        // 远端可能换了文件 (ETag/Last-Modified/contentLength 跟之前不同)。
-        //
-        // 原来这里用 `currentLength == file.expectedSize` 做仲裁 — 拿写死的
-        // 常量当权威, 跟 v1.3.2 修的主 bug 同源思路。HF 上游重传或常量滞后
-        // 时这里仍会 throw → 删 partial → 重下死循环。
-        //
-        // 新策略: 服务器 HEAD 永远是最新的权威 — 只要它给出的 contentLength
-        // 容得下我们手上已经下了 existingBytes 的 partial, 就接受它作为新基线
-        // (validators 不匹配可能仅仅是 HF 改了 ETag 但内容前缀完全一致, Range
-        // 续传通常仍能成功; 即便失败也只是这一段重试)。
-        // 如果连 HEAD 的 contentLength 都装不下 existingBytes (远端文件确实变小了),
-        // restart 比 throw 强 — 用户至少能从 0 重新跑通, 而不是卡死在 mismatch。
-        if let currentLength = headMetadata?.contentLength {
-            if currentLength >= existingBytes {
-                return (existingBytes, headMetadata, false)
-            }
-            // HEAD 的 contentLength < existingBytes: 远端文件比 partial 还小, 必须重来。
-            return (0, headMetadata, true)
-        }
-
-        // HEAD 没给 contentLength: 既无法验证 partial 是否还能用, 也不知道远端实际
-        // 多大。保守起见 restart, 不要让 mismatch 把人卡死。
+        // storedMetadata != nil && headMetadata != nil && !validatorsMatch(...):
+        // The remote object's strong validator (ETag / checksum / Last-Modified / Content-Length) changed.
+        // Never concatenate an older partial prefix with a newer version's suffix — restart cleanly from byte 0.
         return (0, headMetadata, true)
-        //
-        // 历史: 这里曾经 throw validatorMismatch(expected: stored.etag/lastModified,
-        // actual: head.etag/lastModified, field: "metadata"), 但这等于"ETag 一变
-        // 就让用户卡死", 体感很糟。如果将来确实需要给强校验场景区分 "可接受换源" vs
-        // "必须人工介入", 应该走更细的策略类而不是直接 throw。
     }
 
     private func finalizeRecoveredPartialIfComplete(
@@ -679,9 +728,33 @@ public actor ResumableAssetDownloader {
                 "DownloadAsset[\(asset.id)] rejected rehydrated native executable content in '\(file.relativePath)': \(magicViolation)"
             )
         }
+        let verifiedSHA256 = try await verifyExpectedSHA256IfRequired(
+            file: file,
+            at: partialURL
+        ) {
+            _ = await resetCorruptedPartialArtifacts(
+                asset: asset,
+                file: file,
+                partialURL: partialURL,
+                manifest: manifest,
+                selectedSourceLabel: entry?.selectedSourceLabel
+            )
+        }
         try DownloadPathSecurity.assertContained(finalURL, within: asset.destinationDirectory, label: file.relativePath)
-        try? fileManager.removeItem(at: finalURL)
-        try fileManager.moveItem(at: partialURL, to: finalURL)
+        try replaceItemAtomically(at: finalURL, with: partialURL)
+        excludeFromBackup(finalURL.deletingLastPathComponent())
+        excludeFromBackup(finalURL)
+        let recoveredMetadata: DownloadFileMetadata? = entry?.metadata.map { meta in
+            DownloadFileMetadata(
+                sourceURL: meta.sourceURL,
+                sourceHost: meta.sourceHost,
+                etag: meta.etag,
+                contentLength: meta.contentLength,
+                lastModified: meta.lastModified,
+                checksumSHA256: verifiedSHA256 ?? meta.checksumSHA256,
+                updatedAt: meta.updatedAt
+            )
+        }
         let updated = updatedManifest(
             manifest,
             asset: asset,
@@ -691,7 +764,7 @@ public actor ResumableAssetDownloader {
                 downloadedBytes: partialBytes,
                 expectedBytes: expectedBytes,
                 selectedSourceLabel: entry?.selectedSourceLabel,
-                metadata: entry?.metadata
+                metadata: recoveredMetadata
             )
         )
         try await manifestStore.writeManifest(updated, for: asset.id)
@@ -743,26 +816,65 @@ public actor ResumableAssetDownloader {
         return makeMetadata(from: httpResponse, source: source, offset: 0)
     }
 
-    private func validatorsMatch(stored: DownloadFileMetadata, current: DownloadFileMetadata) -> Bool {
+    private func validatorsCompatibleForRangeAppend(
+        stored: DownloadFileMetadata,
+        current: DownloadFileMetadata
+    ) -> Bool {
         if let storedChecksum = stored.checksumSHA256,
            let currentChecksum = current.checksumSHA256,
-           storedChecksum == currentChecksum {
-            return true
+           storedChecksum.caseInsensitiveCompare(currentChecksum) != .orderedSame {
+            return false
         }
-        if let storedETag = stored.etag, let currentETag = current.etag, storedETag == currentETag {
-            return true
+        if let storedETag = stored.etag,
+           let currentETag = current.etag,
+           storedETag != currentETag {
+            return false
         }
         if let storedLength = stored.contentLength,
            let currentLength = current.contentLength,
-           storedLength == currentLength {
-            return true
+           storedLength != currentLength {
+            return false
         }
         if let storedModified = stored.lastModified,
            let currentModified = current.lastModified,
-           storedModified == currentModified {
+           storedModified != currentModified {
+            return false
+        }
+        return true
+    }
+
+    private func validatorsMatch(stored: DownloadFileMetadata, current: DownloadFileMetadata) -> Bool {
+        var comparedAnyValidator = false
+
+        if let storedChecksum = stored.checksumSHA256,
+           let currentChecksum = current.checksumSHA256 {
+            comparedAnyValidator = true
+            guard storedChecksum.caseInsensitiveCompare(currentChecksum) == .orderedSame else {
+                return false
+            }
             return true
         }
-        return false
+        if let storedETag = stored.etag, let currentETag = current.etag {
+            comparedAnyValidator = true
+            guard storedETag == currentETag else {
+                return false
+            }
+        }
+        if let storedLength = stored.contentLength,
+           let currentLength = current.contentLength {
+            comparedAnyValidator = true
+            guard storedLength == currentLength else {
+                return false
+            }
+        }
+        if let storedModified = stored.lastModified,
+           let currentModified = current.lastModified {
+            comparedAnyValidator = true
+            guard storedModified == currentModified else {
+                return false
+            }
+        }
+        return comparedAnyValidator
     }
 
     /// 把 HTTP 响应转换为 DownloadFileMetadata。
@@ -798,13 +910,18 @@ public actor ResumableAssetDownloader {
             ? contentRangeTotal
             : (contentRangeTotal ?? responseLength.map { offset + $0 })
 
+        let headerChecksum = normalizedHexSHA256(
+            header("X-Amz-Checksum-SHA256", from: response)
+                ?? header("X-Checksum-SHA256", from: response)
+        )
+
         return DownloadFileMetadata(
             sourceURL: source.url,
             sourceHost: source.url.host,
             etag: header("ETag", from: response),
             contentLength: totalLength,
             lastModified: header("Last-Modified", from: response),
-            checksumSHA256: nil,
+            checksumSHA256: headerChecksum,
             updatedAt: Date()
         )
     }
@@ -814,6 +931,25 @@ public actor ResumableAssetDownloader {
         let suffix = value[value.index(after: slashIndex)...]
         guard suffix != "*" else { return nil }
         return Int64(suffix)
+    }
+
+    private func parseContentRangeBounds(_ value: String) -> (start: Int64, end: Int64, total: Int64?)? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let rest = trimmed.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        guard let slashIdx = rest.firstIndex(of: "/") else { return nil }
+        let rangePart = rest[..<slashIdx]
+        let totalPart = rest[rest.index(after: slashIdx)...]
+        let endpoints = rangePart.split(separator: "-", maxSplits: 1)
+        guard endpoints.count == 2,
+              let start = Int64(endpoints[0].trimmingCharacters(in: .whitespaces)),
+              let end = Int64(endpoints[1].trimmingCharacters(in: .whitespaces)),
+              start >= 0,
+              end >= start else {
+            return nil
+        }
+        let total: Int64? = totalPart == "*" ? nil : Int64(totalPart.trimmingCharacters(in: .whitespaces))
+        return (start, end, total)
     }
 
     private func header(_ name: String, from response: HTTPURLResponse) -> String? {
@@ -892,14 +1028,115 @@ public actor ResumableAssetDownloader {
         }
     }
 
-    private func isCompletedDestinationFileUsable(_ finalURL: URL, expectedSize: Int64?) -> Bool {
+    private func isCompletedDestinationFileUsable(
+        _ finalURL: URL,
+        expectedSize: Int64?,
+        expectedSHA256: String? = nil
+    ) -> Bool {
         guard fileManager.fileExists(atPath: finalURL.path) else { return false }
         let size = fileSize(finalURL)
         if let expectedSize {
-            return size >= expectedSize * 9 / 10
+            guard size >= expectedSize * 9 / 10 else { return false }
+        } else {
+            guard size > 0 else { return false }
         }
-        return size > 0
+        if let rawExpected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !rawExpected.isEmpty {
+            guard let expectedHash = normalizedHexSHA256(rawExpected),
+                  let actualHash = try? streamingSHA256Hex(ofFileAt: finalURL),
+                  actualHash == expectedHash else {
+                return false
+            }
+        }
+        return true
     }
+
+    private func verifyExpectedSHA256IfRequired(
+        file: DownloadFile,
+        at fileURL: URL,
+        onMismatch: () async -> Void
+    ) async throws -> String? {
+        guard let rawExpected = file.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawExpected.isEmpty else {
+            return nil
+        }
+        guard let expectedHash = normalizedHexSHA256(rawExpected) else {
+            await onMismatch()
+            throw DownloadFailure.validatorMismatch(
+                expected: "64-character hex SHA-256",
+                actual: rawExpected,
+                field: "sha256"
+            )
+        }
+        let actualHash = try streamingSHA256Hex(ofFileAt: fileURL)
+        guard actualHash == expectedHash else {
+            await onMismatch()
+            throw DownloadFailure.validatorMismatch(
+                expected: expectedHash,
+                actual: actualHash,
+                field: "sha256"
+            )
+        }
+        return actualHash
+    }
+
+    private func normalizedHexSHA256(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count == 64,
+              trimmed.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func streamingSHA256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func replaceItemAtomically(at destinationURL: URL, with sourceURL: URL) throws {
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            _ = try fileManager.replaceItemAt(
+                destinationURL,
+                withItemAt: sourceURL,
+                backupItemName: nil,
+                options: []
+            )
+        } else {
+            try fileManager.moveItem(at: sourceURL, to: destinationURL)
+        }
+    }
+
+    private func excludeFromBackup(_ url: URL) {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
+    }
+}
+
+private extension DownloadFailure {
+    var isRecoverableRangeRestartFailure: Bool {
+        if case let .validatorMismatch(_, actual, field) = self {
+            if field == "Range" && actual == "HTTP 416" {
+                return true
+            }
+            if field == "Content-Range" || field == "Range-Validator" {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+extension ResumableAssetDownloader {
 
     /// 计算资产下载所需的峰值可用磁盘空间（包含 Range 续传期间临时文件与已有 `.part` 分片追加合并前的瞬时双倍剩余空间开销）。
     public func estimatedRequiredDiskBytes(for asset: DownloadAsset) async throws -> Int64 {
@@ -926,7 +1163,11 @@ public actor ResumableAssetDownloader {
                 in: asset.destinationDirectory,
                 relativePath: file.relativePath
             )
-            if isCompletedDestinationFileUsable(finalURL, expectedSize: expected) {
+            if isCompletedDestinationFileUsable(
+                finalURL,
+                expectedSize: expected,
+                expectedSHA256: file.expectedSHA256
+            ) {
                 continue
             }
 

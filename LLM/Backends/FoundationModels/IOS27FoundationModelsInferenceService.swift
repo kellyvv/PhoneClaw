@@ -33,9 +33,12 @@ final class FoundationModelsInferenceService: InferenceService {
         )
     }
 
+    @ObservationIgnored private let stateLock = NSLock()
     @ObservationIgnored private var session: LanguageModelSession?
     @ObservationIgnored private var liveSession: LanguageModelSession?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var activeStreamID: UUID?
+    @ObservationIgnored private var cancelledStreamIDs: Set<UUID> = []
     @ObservationIgnored private var loadedModelID: String?
     @ObservationIgnored private var liveSystemPrompt: String?
     @ObservationIgnored private var profileSessionCache: [String: LanguageModelSession] = [:]
@@ -71,8 +74,16 @@ final class FoundationModelsInferenceService: InferenceService {
     }
 
     func unload() {
-        streamTask?.cancel()
-        streamTask = nil
+        let existingTask = stateLock.withLock { () -> Task<Void, Never>? in
+            if let activeID = activeStreamID {
+                cancelledStreamIDs.insert(activeID)
+            }
+            let task = streamTask
+            streamTask = nil
+            activeStreamID = nil
+            return task
+        }
+        existingTask?.cancel()
         session = nil
         liveSession = nil
         profileSessionCache.removeAll(keepingCapacity: false)
@@ -83,9 +94,24 @@ final class FoundationModelsInferenceService: InferenceService {
     }
 
     func cancel() {
-        streamTask?.cancel()
-        streamTask = nil
-        isGenerating = false
+        let (existingTask, shouldClearImmediately) = stateLock.withLock { () -> (Task<Void, Never>?, Bool) in
+            if let activeID = activeStreamID {
+                cancelledStreamIDs.insert(activeID)
+            }
+            let task = streamTask
+            if task == nil {
+                activeStreamID = nil
+                return (nil, true)
+            }
+            return (task, false)
+        }
+        existingTask?.cancel()
+        // Only clear `isGenerating` immediately if no stream task is actively running;
+        // otherwise let the exiting stream task clear `isGenerating = false` right before finishing
+        // so `ModelRuntimeCoordinator` observes `needsStreamWait == true` until drain completes.
+        if shouldClearImmediately {
+            isGenerating = false
+        }
     }
 
     func enterLiveMode(systemPrompt: String?) async throws {
@@ -196,10 +222,23 @@ final class FoundationModelsInferenceService: InferenceService {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
         }
 
+        let streamID = UUID()
+        let supersededTask = stateLock.withLock { () -> Task<Void, Never>? in
+            if let previousID = activeStreamID {
+                cancelledStreamIDs.insert(previousID)
+            }
+            let previousTask = streamTask
+            activeStreamID = streamID
+            streamTask = nil
+            return previousTask
+        }
+        supersededTask?.cancel()
+        isGenerating = true
+
         return AsyncThrowingStream { continuation in
             let task = Task { [weak self] in
                 guard let self else {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
                     return
                 }
 
@@ -207,56 +246,109 @@ final class FoundationModelsInferenceService: InferenceService {
                 var firstChunkTime: Double?
                 var chunkCount = 0
                 var emitted = ""
+                var terminalError: Error?
+                var wasCancelled = false
 
-                self.isGenerating = true
+                func isStreamCancelledLocked() -> Bool {
+                    self.stateLock.withLock {
+                        self.cancelledStreamIDs.contains(streamID) || self.activeStreamID != streamID
+                    }
+                }
+
                 nativeToolBridge?.attach(continuation)
                 do {
-                    let stream = sourceSession.streamResponse(
-                        to: prompt,
-                        options: GenerationOptions(
-                            samplingMode: samplingMode,
-                            temperature: Double(self.samplingTemperature),
-                            maximumResponseTokens: self.maxOutputTokens,
-                            toolCallingMode: toolCallingMode
-                        ),
-                        contextOptions: ContextOptions(includeSchemaInPrompt: false),
-                        metadata: [
-                            "phoneclaw_component": "inference_service",
-                            "phoneclaw_backend": "foundation_models"
-                        ]
-                    )
+                    if Task.isCancelled || isStreamCancelledLocked() {
+                        wasCancelled = true
+                    } else {
+                        let stream = sourceSession.streamResponse(
+                            to: prompt,
+                            options: GenerationOptions(
+                                samplingMode: samplingMode,
+                                temperature: Double(self.samplingTemperature),
+                                maximumResponseTokens: self.maxOutputTokens,
+                                toolCallingMode: toolCallingMode
+                            ),
+                            contextOptions: ContextOptions(includeSchemaInPrompt: false),
+                            metadata: [
+                                "phoneclaw_component": "inference_service",
+                                "phoneclaw_backend": "foundation_models"
+                            ]
+                        )
 
-                    for try await snapshot in stream {
-                        if Task.isCancelled { break }
-                        let next = snapshot.content
-                        guard next.hasPrefix(emitted) else {
-                            // Consumers expect append-only deltas, so do not replay a revised snapshot.
+                        for try await snapshot in stream {
+                            if Task.isCancelled || isStreamCancelledLocked() {
+                                wasCancelled = true
+                                break
+                            }
+                            let next = snapshot.content
+                            guard next.hasPrefix(emitted) else {
+                                // Consumers expect append-only deltas, so do not replay a revised snapshot.
+                                emitted = next
+                                continue
+                            }
+                            let suffix = String(next.dropFirst(emitted.count))
                             emitted = next
-                            continue
+                            guard !suffix.isEmpty else { continue }
+                            if firstChunkTime == nil {
+                                firstChunkTime = (CFAbsoluteTimeGetCurrent() - start) * 1000
+                            }
+                            chunkCount += 1
+                            continuation.yield(suffix)
                         }
-                        let suffix = String(next.dropFirst(emitted.count))
-                        emitted = next
-                        guard !suffix.isEmpty else { continue }
-                        if firstChunkTime == nil {
-                            firstChunkTime = (CFAbsoluteTimeGetCurrent() - start) * 1000
-                        }
-                        chunkCount += 1
-                        continuation.yield(suffix)
                     }
-                    continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    if Task.isCancelled || error is CancellationError || isStreamCancelledLocked() {
+                        wasCancelled = true
+                    } else {
+                        terminalError = error
+                    }
                 }
 
                 let elapsed = CFAbsoluteTimeGetCurrent() - start
                 nativeToolBridge?.detach()
-                self.isGenerating = false
+                let (wasMarkedCancelled, ownsActiveStream) = self.stateLock.withLock { () -> (Bool, Bool) in
+                    let removedCancel = self.cancelledStreamIDs.remove(streamID) != nil
+                    let isOwner = self.activeStreamID == streamID
+                    if isOwner {
+                        self.activeStreamID = nil
+                        self.streamTask = nil
+                    }
+                    return (removedCancel, isOwner)
+                }
+                let cancelledFlag = wasCancelled || Task.isCancelled || wasMarkedCancelled
+                if ownsActiveStream {
+                    self.isGenerating = false
+                }
                 self.stats.ttftMs = firstChunkTime ?? 0
                 self.stats.totalChunks = chunkCount
                 self.stats.chunksPerSec = (elapsed > 0 && chunkCount > 0) ? Double(chunkCount) / elapsed : 0
+
+                if cancelledFlag {
+                    continuation.finish(throwing: CancellationError())
+                } else if let terminalError {
+                    continuation.finish(throwing: terminalError)
+                } else {
+                    continuation.finish()
+                }
             }
-            streamTask = task
-            continuation.onTermination = { _ in task.cancel() }
+            let shouldCancelImmediately = stateLock.withLock { () -> Bool in
+                if activeStreamID == streamID && !cancelledStreamIDs.contains(streamID) {
+                    streamTask = task
+                    return false
+                }
+                return true
+            }
+            if shouldCancelImmediately {
+                task.cancel()
+            }
+            continuation.onTermination = { [weak self] termination in
+                if case .cancelled = termination {
+                    self?.stateLock.withLock {
+                        _ = self?.cancelledStreamIDs.insert(streamID)
+                    }
+                }
+                task.cancel()
+            }
         }
     }
 
