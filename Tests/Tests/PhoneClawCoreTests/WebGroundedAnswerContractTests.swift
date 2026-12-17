@@ -303,9 +303,12 @@ final class WebGroundedAnswerContractTests: XCTestCase {
         let extracted = WebSourceFilter.sourceURLs(fromToolResultDetail: detailJSON, now: referenceNow)
         XCTAssertEqual(extracted, ["https://tech.example.com/articles/2026-04-20-release"])
 
-        // 概念分词自动去除停用词
+        // 概念分词自动去除停用词（含联网搜索指令前缀，避免把“联网”当成正文必含概念误杀真实网页）
         let concepts = WebQueryConcepts.significantConcepts(for: "帮我查一下今天的黄金价格")
         XCTAssertGreaterThanOrEqual(WebQueryConcepts.relevanceCoverage("国际黄金价格上涨", concepts: concepts), 1)
+        let webCommandConcepts = WebQueryConcepts.significantConcepts(for: "联网搜索旗舰耳机官方价格是多少")
+        XCTAssertFalse(webCommandConcepts.flatMap { $0 }.contains("联网"))
+        XCTAssertTrue(WebQueryConcepts.contentMatchesConcepts("旗舰耳机官方价格公布，国行旗舰耳机官方价格定价 ¥2499。", concepts: webCommandConcepts))
     }
 
     // MARK: - 4. 搜索提供方熔断器（虚拟时钟）
@@ -344,6 +347,14 @@ final class WebGroundedAnswerContractTests: XCTestCase {
         await breaker.recordSuccess(provider: "bing-rss")
         let afterSuccessSecondFailure = await breaker.recordFailure(provider: "bing-rss", error: timeoutError, now: t0.addingTimeInterval(1))
         XCTAssertNil(afterSuccessSecondFailure)
+
+        // reset() 清空全部冷却与失败计数
+        _ = await breaker.recordFailure(provider: "bing-rss", error: timeoutError, now: t0.addingTimeInterval(2))
+        let trippedBeforeReset = await breaker.skipReason(for: "bing-rss", now: t0.addingTimeInterval(3))
+        XCTAssertNotNil(trippedBeforeReset)
+        await breaker.reset()
+        let reasonAfterReset = await breaker.skipReason(for: "bing-rss", now: t0.addingTimeInterval(3))
+        XCTAssertNil(reasonAfterReset)
     }
 
     // MARK: - 5. 兜底结构化回复生成

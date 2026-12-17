@@ -64,31 +64,125 @@ extension AgentEngine {
     /// 认为用户在对同一个 skill 的多轮对话中做 follow-up, 继续路由到那个 skill。
     /// 这样 "明天下午14点的" 这种纯补全消息也能命中上一轮的 calendar skill,
     /// 避免落到 light 路径丢失 skill 能力。
+    private func textExcludingQuotedPayloads(_ text: String) -> String {
+        let chars = Array(text)
+        let count = chars.count
+        var output = ""
+        output.reserveCapacity(count)
+
+        func isASCIILetter(_ ch: Character) -> Bool {
+            guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+                return false
+            }
+            return (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)
+        }
+
+        func closingDelimiter(for open: Character, at index: Int) -> Character? {
+            switch open {
+            case "\"":
+                return "\""
+            case "“":
+                return "”"
+            case "‘":
+                return "’"
+            case "「":
+                return "」"
+            case "『":
+                return "』"
+            case "'":
+                // 跳过英语缩写里的撇号（例如 what's / don't），仅识别独立的单引号起始符。
+                let prevIsLetter = index > 0 && isASCIILetter(chars[index - 1])
+                let nextIsLetter = (index + 1) < count && isASCIILetter(chars[index + 1])
+                if prevIsLetter && nextIsLetter {
+                    return nil
+                }
+                return "'"
+            default:
+                return nil
+            }
+        }
+
+        var i = 0
+        while i < count {
+            let ch = chars[i]
+            if let close = closingDelimiter(for: ch, at: i) {
+                var j = i + 1
+                var depth = 1
+                var matchedCloseIndex: Int?
+                while j < count {
+                    let cur = chars[j]
+                    if cur == "\\" && (ch == "\"" || ch == "'") && (j + 1) < count {
+                        j += 2
+                        continue
+                    }
+                    if ch != close && cur == ch {
+                        depth += 1
+                    } else if cur == close {
+                        if close == "'" {
+                            let prevIsLetter = j > 0 && isASCIILetter(chars[j - 1])
+                            let nextIsLetter = (j + 1) < count && isASCIILetter(chars[j + 1])
+                            if prevIsLetter && nextIsLetter {
+                                j += 1
+                                continue
+                            }
+                        }
+                        depth -= 1
+                        if depth == 0 {
+                            matchedCloseIndex = j
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if let endIdx = matchedCloseIndex {
+                    output.append(" ")
+                    i = endIdx + 1
+                    continue
+                }
+            }
+            output.append(ch)
+            i += 1
+        }
+        return output
+    }
+
+    private func definitionMatches(_ definition: SkillDefinition, in normalizedText: String) -> Bool {
+        let skillId = definition.id
+        let lowercasedNames = [
+            skillId.lowercased(),
+            definition.metadata.displayName.lowercased(),
+            definition.metadata.name.lowercased()
+        ]
+        if lowercasedNames.contains(where: { containsAsWord($0, in: normalizedText) }) {
+            return true
+        }
+        return definition.metadata.triggers.contains { trigger in
+            let normalizedTrigger = trigger.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            return !normalizedTrigger.isEmpty && containsAsWord(normalizedTrigger, in: normalizedText)
+        } || definition.metadata.allowedTools.contains { toolName in
+            containsAsWord(toolName.lowercased(), in: normalizedText)
+        }
+    }
+
     func matchedSkillIds(for userQuestion: String, allowSticky: Bool = true) -> [String] {
         let normalizedQuestion = userQuestion.lowercased()
         guard !normalizedQuestion.isEmpty else { return [] }
 
-        var matched: [String] = []
-        for definition in skillRegistry.enabledDefinitions() {
-            let skillId = definition.id
-            let lowercasedNames = [
-                skillId.lowercased(),
-                definition.metadata.displayName.lowercased(),
-                definition.metadata.name.lowercased()
-            ]
+        let definitions = skillRegistry.enabledDefinitions()
+        let outsideQuotes = textExcludingQuotedPayloads(normalizedQuestion)
+        let outsideMatches = definitions.compactMap { definition in
+            definitionMatches(definition, in: outsideQuotes) ? definition.id : nil
+        }
 
-            var isMatch = lowercasedNames.contains { containsAsWord($0, in: normalizedQuestion) }
-            if !isMatch {
-                isMatch = definition.metadata.triggers.contains { trigger in
-                    let normalizedTrigger = trigger.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                    return !normalizedTrigger.isEmpty && containsAsWord(normalizedTrigger, in: normalizedQuestion)
-                } || definition.metadata.allowedTools.contains { toolName in
-                    containsAsWord(toolName.lowercased(), in: normalizedQuestion)
-                }
-            }
-
-            if isMatch {
-                matched.append(skillId)
+        // 若引号外已明确命中至少一个技能（例如 `Translate "开会" to English`、`把‘删除张总’翻译成英文`、
+        // `把“明天开会”复制到剪贴板`、`提醒我明天上午9点“给张总打电话”`），则引号内属于被变换或写入的字面负载，
+        // 不应误触发其他技能并劫持进多技能 Planner；仅当引号外无任何技能命中（如整句被粘贴在引号内）时才回退全文匹配。
+        var matched: [String]
+        if !outsideMatches.isEmpty {
+            matched = outsideMatches
+        } else {
+            matched = definitions.compactMap { definition in
+                definitionMatches(definition, in: normalizedQuestion) ? definition.id : nil
             }
         }
 

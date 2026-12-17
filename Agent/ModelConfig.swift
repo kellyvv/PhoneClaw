@@ -23,22 +23,28 @@ class ModelConfig {
     var topK = 64
     var topP = 0.95
     var temperature = 1.0
-    var enableThinking = UserDefaults.standard.bool(forKey: enableThinkingDefaultsKey)
-    var selectedModelID = UserDefaults.standard.string(forKey: selectedModelDefaultsKey)
-        ?? ModelDescriptor.defaultModel.id
+    var enableThinking: Bool
+    var selectedModelID: String
     /// 推理后端偏好: `"gpu"` (Metal, 默认) 或 `"cpu"`. 只 LiteRT 后端有意义;
     /// MLX / 其他后端忽略。切换后会 reload 引擎 (~3-7s), 具体 UX 见 ConfigurationsView。
-    var preferredBackend: String = ModelConfig.resolvePreferredBackend()
+    var preferredBackend: String
     /// Gemma 4 MTP speculative decoding 开关。仅 LiteRT + Gemma 4 (.litertlm 含
     /// mtp_drafter section) 上有效。开启后 drafter 占 ~300-400 MB pinned RAM。
     /// 当前 V1 sampler 仅在 sequence_size=1 路径正确，sequence_size>1 时会跑诊断
     /// dump (一次性，stderr) 帮助定位 verifier logits 实际 layout。默认关闭。
-    var enableSpeculativeDecoding: Bool = UserDefaults.standard.bool(forKey: enableSpeculativeDecodingDefaultsKey)
+    var enableSpeculativeDecoding: Bool
     /// System prompt — 由 AgentEngine.loadSystemPrompt() 从 SYSPROMPT.md 注入，不在代码里硬编码。
     var systemPrompt = ""
 
-    private static func resolvePreferredBackend() -> String {
-        let defaults = UserDefaults.standard
+    init(userDefaults: UserDefaults = .standard) {
+        self.enableThinking = userDefaults.bool(forKey: Self.enableThinkingDefaultsKey)
+        self.selectedModelID = userDefaults.string(forKey: Self.selectedModelDefaultsKey)
+            ?? ModelDescriptor.defaultModel.id
+        self.preferredBackend = Self.resolvePreferredBackend(using: userDefaults)
+        self.enableSpeculativeDecoding = userDefaults.bool(forKey: Self.enableSpeculativeDecodingDefaultsKey)
+    }
+
+    private static func resolvePreferredBackend(using defaults: UserDefaults = .standard) -> String {
         let stored = normalizedPreferredBackend(
             defaults.string(forKey: preferredBackendDefaultsKey)
         )

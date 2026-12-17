@@ -11,6 +11,7 @@ extension ConfigurationsView {
             VStack(alignment: .leading, spacing: 30) {
                 systemPromptSection
                 navRow(tr("技能", "Skills", "スキル"), icon: "puzzlepiece.extension") { showSkillsManager = true }
+                    .accessibilityIdentifier("pc.settings.skillsRow")
             }
             .padding(.horizontal, 22)
             .padding(.top, 18)
@@ -36,6 +37,7 @@ extension ConfigurationsView {
             VStack(alignment: .leading, spacing: 30) {
                 languageSection
                 navRow(tr("隐私政策", "Privacy Policy", "プライバシー"), icon: "hand.raised") { showPrivacyPolicy = true }
+                    .accessibilityIdentifier("pc.settings.privacyRow")
                 aboutRow
             }
             .padding(.horizontal, 22)

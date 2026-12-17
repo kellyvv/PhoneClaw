@@ -167,6 +167,7 @@ extension ContentView {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("pc.starter.\(action.id)")
             }
         }
         .padding(.horizontal, Theme.inputPadH + 10)
@@ -241,6 +242,7 @@ extension ContentView {
                 .strokeBorder(Theme.border.opacity(0.62), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.10), radius: 18, x: 0, y: 8)
+        .accessibilityIdentifier("pc.composer.attachmentTray")
     }
 
     private func attachmentTrayButton(
@@ -305,6 +307,7 @@ extension ContentView {
                     .animation(.easeInOut(duration: 0.18), value: showAttachmentTray)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("pc.composer.attachButton")
             #if canImport(PhotosUI)
             .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
             #endif
@@ -381,6 +384,7 @@ extension ContentView {
                 .foregroundStyle(Theme.textPrimary)
                 .focused($isInputFocused)
                 .onSubmit { submitComposer() }
+                .accessibilityIdentifier("pc.composer.textField")
             #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -450,6 +454,7 @@ extension ContentView {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("pc.composer.modeToggle")
         .animation(.easeInOut(duration: 0.15), value: isVoiceInputMode)
         .animation(.easeInOut(duration: 0.15), value: liveVoiceModelsReady)
     }
@@ -472,6 +477,7 @@ extension ContentView {
                 .background(style.bgColor, in: Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("pc.composer.trailingButton")
         .animation(.easeInOut(duration: 0.15), value: hasComposedInput)
         .animation(.easeInOut(duration: 0.15), value: canCancelGeneration)
         .animation(.easeInOut(duration: 0.15), value: canEnterLiveMode)
@@ -553,12 +559,14 @@ extension ContentView {
                     .onEnded { _ in
                         guard isHoldRecording else { return }
                         isHoldRecording = false
+                        let expectedSessionID = engine.sessionStore.currentSessionID
                         Task {
-                            _ = await holdStartTask?.value
+                            let started = await holdStartTask?.value ?? false
                             holdStartTask = nil
+                            guard started else { return }
                             guard let snapshot = audioCapture.stopCapture() else { return }
                             _ = audioCapture.consumeLatestSnapshot()
-                            guard snapshot.duration >= 0.45 else {
+                            guard ComposerVoicePolicy.isLongEnough(duration: snapshot.duration) else {
                                 print("[UI] Hold-to-talk: recording too short (\(String(format: "%.2f", snapshot.duration))s), skipping ASR")
                                 return
                             }
@@ -571,13 +579,15 @@ extension ContentView {
                                     sampleRate: Int(snapshot.sampleRate)
                                 )
                             }.value
-                            let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let blankMarkers: Set<String> = [
-                                "", "[BLANK_AUDIO]", "(silence)", "(no speech)",
-                                "[音乐]", "[Music]", "[ Music ]", "(Music)"
-                            ]
-                            guard !blankMarkers.contains(trimmed) else {
-                                print("[UI] Hold-to-talk: silent / no-speech audio (\"\(trimmed)\"), ignoring")
+                            // 异步转写返回前若用户已切回文字模式、切会话或进入 LiveMode/LiveLand，严禁越界误发消息。
+                            guard isVoiceInputMode,
+                                  !modeCoordinator.showLiveMode,
+                                  !modeCoordinator.showLiveLand,
+                                  engine.sessionStore.currentSessionID == expectedSessionID else {
+                                return
+                            }
+                            guard let trimmed = ComposerVoicePolicy.usableHoldToTalkTranscript(from: transcript) else {
+                                print("[UI] Hold-to-talk: silent / no-speech audio (\"\(transcript)\"), ignoring")
                                 return
                             }
                             print("[UI] Hold-to-talk ASR transcript: \"\(trimmed)\"")
@@ -621,7 +631,7 @@ extension ContentView {
                                         )
 
                                     Button {
-                                        selectedImages.remove(at: index)
+                                        _ = ComposerVoicePolicy.removeImageSafely(at: index, from: &selectedImages)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.system(size: 18))
@@ -823,64 +833,23 @@ extension ContentView {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            guard url.startAccessingSecurityScopedResource() else {
-                print("[UI] File import: cannot access \(url.lastPathComponent)")
-                return
-            }
-            defer { url.stopAccessingSecurityScopedResource() }
-
-            let filename = url.lastPathComponent
-            let ext = url.pathExtension.lowercased()
-
-            if ["wav", "mp3", "m4a", "aac", "caf", "flac", "ogg"].contains(ext) {
-                do {
-                    let snapshot = try AudioCaptureService.decodeAudioFile(url: url)
+            fileImportTask?.cancel()
+            fileImportTask = Task { @MainActor in
+                let outcome = await ComposerFileImporter.importFile(at: url, requiresSecurityScope: true)
+                guard !Task.isCancelled else { return }
+                switch outcome {
+                case .audio(let snapshot, let filename):
                     importedAudioSnapshot = snapshot
                     importedAudioFilename = filename
                     print("[UI] Audio file decoded: \(filename) → \(snapshot.pcm.count) samples @ \(Int(snapshot.sampleRate))Hz, \(String(format: "%.1f", snapshot.duration))s")
-                } catch {
-                    inputText += (inputText.isEmpty ? "" : "\n") + tr("[附件: \(filename) — 音频解码失败]", "[Attachment: \(filename) — audio decode failed]", "[添付: \(filename) — 音声のデコードに失敗]")
-                    print("[UI] Failed to decode audio file: \(error)")
-                }
-            } else if ext == "pdf" {
-                if let pdfDoc = PDFDocument(url: url) {
-                    let pageCount = pdfDoc.pageCount
-                    var pdfText = ""
-                    for pageIndex in 0..<pageCount {
-                        if let pageString = pdfDoc.page(at: pageIndex)?.string {
-                            pdfText += pageString
-                            pdfText += "\n"
-                        }
+                case .appendedText(let text):
+                    inputText += (inputText.isEmpty ? "" : "\n") + text
+                case .failed(let notice, let fallbackText):
+                    if let fallbackText, !fallbackText.isEmpty {
+                        inputText += (inputText.isEmpty ? "" : "\n") + fallbackText
                     }
-                    let trimmed = pdfText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        inputText += (inputText.isEmpty ? "" : "\n") + tr("[附件: \(filename) — PDF 无法提取文字]", "[Attachment: \(filename) — couldn't extract text from PDF]", "[添付: \(filename) — PDF からテキストを抽出できません]")
-                    } else {
-                        let maxChars = 4000
-                        let content = trimmed.count > maxChars
-                            ? String(trimmed.prefix(maxChars)) + tr("\n...(已截断)", "\n...(truncated)", "\n...(省略)")
-                            : trimmed
-                        inputText += (inputText.isEmpty ? "" : "\n") + tr("以下是 \(filename) 的内容:\n\(content)", "Contents of \(filename):\n\(content)", "\(filename) の内容:\n\(content)")
-                    }
-                    print("[UI] PDF imported: \(filename) (\(pageCount) pages)")
-                } else {
-                    inputText += (inputText.isEmpty ? "" : "\n") + tr("[附件: \(filename) — PDF 打开失败]", "[Attachment: \(filename) — couldn't open PDF]", "[添付: \(filename) — PDF を開けません]")
+                    showTransientTopNotice(notice, symbolName: "exclamationmark.circle", isWarning: true)
                 }
-            } else if ["txt", "md", "json", "csv", "xml", "html", "swift", "py", "js"].contains(ext) {
-                do {
-                    let content = try String(contentsOf: url, encoding: .utf8)
-                    let maxChars = 4000
-                    let trimmed = content.count > maxChars
-                        ? String(content.prefix(maxChars)) + tr("\n...(已截断)", "\n...(truncated)", "\n...(省略)")
-                        : content
-                    inputText += (inputText.isEmpty ? "" : "\n") + tr("以下是 \(filename) 的内容:\n\(trimmed)", "Contents of \(filename):\n\(trimmed)", "\(filename) の内容:\n\(trimmed)")
-                    print("[UI] Text file imported: \(filename)")
-                } catch {
-                    print("[UI] Failed to read text file: \(error)")
-                }
-            } else {
-                inputText += (inputText.isEmpty ? "" : "\n") + tr("[附件: \(filename)]", "[Attachment: \(filename)]", "[添付: \(filename)]")
-                print("[UI] Unknown file type imported: \(filename)")
             }
 
         case .failure(let error):

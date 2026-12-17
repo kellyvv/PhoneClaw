@@ -104,6 +104,7 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
 
         lastErrorMessage = nil
         decodedSnapshot = nil
+        NotificationCenter.default.post(name: .phoneClawStopChatAudioPlayback, object: nil)
 
         // 录音文件路径
         let tempDir = FileManager.default.temporaryDirectory
@@ -216,10 +217,42 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
 
     // MARK: - 音频文件解码器
 
-    /// 解码任意音频文件为 16kHz 单声道 Float32 PCM
-    nonisolated static func decodeAudioFile(url: URL) throws -> AudioCaptureSnapshot {
+    /// 解码任意音频文件为 16kHz 单声道 Float32 PCM（带时长上限与单次供给哨兵，防 OOM/除零/重复循环）。
+    nonisolated static func decodeAudioFile(
+        url: URL,
+        maxDurationSeconds: TimeInterval = 600
+    ) throws -> AudioCaptureSnapshot {
         let file = try AVAudioFile(forReading: url)
         let srcFormat = file.processingFormat
+        guard srcFormat.sampleRate > 0 else {
+            throw NSError(
+                domain: "AudioDecode",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid source sample rate"]
+            )
+        }
+        guard file.length > 0 else {
+            throw NSError(
+                domain: "AudioDecode",
+                code: -11,
+                userInfo: [NSLocalizedDescriptionKey: "Audio file contains no frames"]
+            )
+        }
+        let estimatedDuration = Double(file.length) / srcFormat.sampleRate
+        guard estimatedDuration.isFinite, estimatedDuration <= maxDurationSeconds else {
+            throw NSError(
+                domain: "AudioDecode",
+                code: -12,
+                userInfo: [NSLocalizedDescriptionKey: "Audio duration exceeds maximum limit (\(Int(maxDurationSeconds))s)"]
+            )
+        }
+        guard file.length <= Int64(AVAudioFrameCount.max) else {
+            throw NSError(
+                domain: "AudioDecode",
+                code: -13,
+                userInfo: [NSLocalizedDescriptionKey: "Audio frame count overflow"]
+            )
+        }
         let frameCount = AVAudioFrameCount(file.length)
 
         let targetSR: Double = 16_000
@@ -233,46 +266,113 @@ final class AudioCaptureService: NSObject, @preconcurrency AVAudioRecorderDelega
                           userInfo: [NSLocalizedDescriptionKey: "Cannot create target format"])
         }
 
-        guard let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: frameCount) else {
-            throw NSError(domain: "AudioDecode", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "Cannot create source buffer"])
-        }
-        try file.read(into: srcBuffer)
-
         guard let converter = AVAudioConverter(from: srcFormat, to: targetFormat) else {
             throw NSError(domain: "AudioDecode", code: -3,
                           userInfo: [NSLocalizedDescriptionKey: "Cannot create converter"])
         }
+
+        // 流式分块解码与重采样：无论源文件采样率/声道数多高，源缓冲区峰值均控制在 ~2 MB 以内，杜绝长音频整文件连续分配 OOM。
+        let chunkFrames: AVAudioFrameCount = min(frameCount, 65_536)
+        guard let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkFrames) else {
+            throw NSError(domain: "AudioDecode", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "Cannot create source buffer"])
+        }
         let ratio = targetSR / srcFormat.sampleRate
-        let outputFrameCount = AVAudioFrameCount(Double(frameCount) * ratio)
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputFrameCount) else {
+        let outChunkCapacity = max(
+            AVAudioFrameCount(1024),
+            AVAudioFrameCount((Double(chunkFrames) * ratio).rounded(.up)) + 64
+        )
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outChunkCapacity) else {
             throw NSError(domain: "AudioDecode", code: -4,
                           userInfo: [NSLocalizedDescriptionKey: "Cannot create output buffer"])
         }
 
-        var error: NSError?
-        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
-            outStatus.pointee = .haveData
-            return srcBuffer
-        }
-        if let error { throw error }
-        guard status != .error else {
-            throw NSError(domain: "AudioDecode", code: -5,
-                          userInfo: [NSLocalizedDescriptionKey: "Conversion failed"])
+        let maxAllowedOutputSamples = Int((maxDurationSeconds * targetSR).rounded(.up)) + Int(targetSR)
+        let estimatedOutputSamples = min(
+            maxAllowedOutputSamples,
+            max(0, Int((Double(file.length) * ratio).rounded(.up)))
+        )
+        var samples: [Float] = []
+        samples.reserveCapacity(estimatedOutputSamples)
+
+        var reachedEOF = false
+        var readError: Error?
+
+        while true {
+            let positionBefore = file.framePosition
+            outBuffer.frameLength = 0
+            var convertError: NSError?
+            let status = converter.convert(to: outBuffer, error: &convertError) { _, outStatus in
+                if reachedEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                let remainingFrames = file.length - file.framePosition
+                guard remainingFrames > 0 else {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                let framesToRead = min(chunkFrames, AVAudioFrameCount(min(remainingFrames, Int64(AVAudioFrameCount.max))))
+                srcBuffer.frameLength = 0
+                do {
+                    try file.read(into: srcBuffer, frameCount: framesToRead)
+                } catch {
+                    readError = error
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                if srcBuffer.frameLength == 0 {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return srcBuffer
+            }
+
+            if let readError { throw readError }
+            if let convertError { throw convertError }
+            guard status != .error else {
+                throw NSError(domain: "AudioDecode", code: -5,
+                              userInfo: [NSLocalizedDescriptionKey: "Conversion failed"])
+            }
+
+            if outBuffer.frameLength > 0 {
+                guard let channelData = outBuffer.floatChannelData else {
+                    throw NSError(domain: "AudioDecode", code: -6,
+                                  userInfo: [NSLocalizedDescriptionKey: "No channel data"])
+                }
+                let count = Int(outBuffer.frameLength)
+                if samples.count + count > maxAllowedOutputSamples {
+                    throw NSError(
+                        domain: "AudioDecode",
+                        code: -12,
+                        userInfo: [NSLocalizedDescriptionKey: "Audio duration exceeds maximum limit (\(Int(maxDurationSeconds))s)"]
+                    )
+                }
+                samples.append(contentsOf: UnsafeBufferPointer(start: channelData[0], count: count))
+            }
+
+            if status == .endOfStream
+                || status == .inputRanDry
+                || (reachedEOF && outBuffer.frameLength == 0)
+                || (outBuffer.frameLength == 0 && file.framePosition == positionBefore) {
+                break
+            }
         }
 
-        guard let channelData = outBuffer.floatChannelData else {
-            throw NSError(domain: "AudioDecode", code: -6,
-                          userInfo: [NSLocalizedDescriptionKey: "No channel data"])
+        guard !samples.isEmpty else {
+            throw NSError(domain: "AudioDecode", code: -14,
+                          userInfo: [NSLocalizedDescriptionKey: "Read 0 audio frames"])
         }
-        let count = Int(outBuffer.frameLength)
-        let samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
 
         return AudioCaptureSnapshot(
             pcm: samples,
             sampleRate: targetSR,
             channelCount: 1,
-            duration: Double(count) / targetSR
+            duration: Double(samples.count) / targetSR
         )
     }
 

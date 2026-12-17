@@ -84,6 +84,27 @@ enum ContactsTools {
         ))
     }
 
+    // MARK: - Testing Hook
+
+    #if os(iOS)
+    /// Thin store override for simulator white-box tests (never enabled in production).
+    struct StoreOverride: @unchecked Sendable {
+        var contactsByPhone: (_ phone: String) throws -> [CNContact]
+        var contactsByIdentifier: (_ identifier: String) throws -> [CNContact]
+        var allContacts: () throws -> [CNContact]
+        var addContact: (_ contact: CNMutableContact) throws -> Void
+        var updateContact: (_ contact: CNMutableContact) throws -> Void
+        var deleteContact: (_ contact: CNContact) throws -> Void
+    }
+
+    private static let storeOverrideLock = NSLock()
+    private static var _storeOverride: StoreOverride?
+    static var storeOverride: StoreOverride? {
+        get { storeOverrideLock.withLock { _storeOverride } }
+        set { storeOverrideLock.withLock { _storeOverride = newValue } }
+    }
+    #endif
+
     // MARK: - Private Helpers
 
     private static func contactKeysToFetch() -> [CNKeyDescriptor] {
@@ -104,6 +125,12 @@ enum ContactsTools {
         let trimmed = phone.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
+        #if os(iOS)
+        if let override = storeOverride {
+            return try override.contactsByPhone(trimmed).first
+        }
+        #endif
+
         let predicate = CNContact.predicateForContacts(
             matching: CNPhoneNumber(stringValue: trimmed)
         )
@@ -114,6 +141,11 @@ enum ContactsTools {
     }
 
     private static func allContacts() throws -> [CNContact] {
+        #if os(iOS)
+        if let override = storeOverride {
+            return try override.allContacts()
+        }
+        #endif
         var contacts: [CNContact] = []
         let request = CNContactFetchRequest(keysToFetch: contactKeysToFetch())
         request.sortOrder = .userDefault
@@ -288,10 +320,21 @@ enum ContactsTools {
 
         let candidates: [CNContact]
         if let identifier, !identifier.isEmpty {
+            #if os(iOS)
+            if let override = storeOverride {
+                candidates = try override.contactsByIdentifier(identifier)
+            } else {
+                candidates = try SystemStores.contacts.unifiedContacts(
+                    matching: CNContact.predicateForContacts(withIdentifiers: [identifier]),
+                    keysToFetch: contactKeysToFetch()
+                )
+            }
+            #else
             candidates = try SystemStores.contacts.unifiedContacts(
                 matching: CNContact.predicateForContacts(withIdentifiers: [identifier]),
                 keysToFetch: contactKeysToFetch()
             )
+            #endif
         } else {
             candidates = try allContacts()
         }
@@ -480,13 +523,21 @@ enum ContactsTools {
             mutableContact.note = notes
         }
 
-        let saveRequest = CNSaveRequest()
-        if existingContact != nil {
-            saveRequest.update(mutableContact)
+        if let override = storeOverride {
+            if existingContact != nil {
+                try override.updateContact(mutableContact)
+            } else {
+                try override.addContact(mutableContact)
+            }
         } else {
-            saveRequest.add(mutableContact, toContainerWithIdentifier: nil)
+            let saveRequest = CNSaveRequest()
+            if existingContact != nil {
+                saveRequest.update(mutableContact)
+            } else {
+                saveRequest.add(mutableContact, toContainerWithIdentifier: nil)
+            }
+            try SystemStores.contacts.execute(saveRequest)
         }
-        try SystemStores.contacts.execute(saveRequest)
 
         let summary: String = {
             if action == "updated" {
@@ -770,10 +821,14 @@ enum ContactsTools {
         }
 
         let contact = matches[0]
-        let saveRequest = CNSaveRequest()
-        let mutableContact = contact.mutableCopy() as! CNMutableContact
-        saveRequest.delete(mutableContact)
-        try SystemStores.contacts.execute(saveRequest)
+        if let override = storeOverride {
+            try override.deleteContact(contact)
+        } else {
+            let saveRequest = CNSaveRequest()
+            let mutableContact = contact.mutableCopy() as! CNMutableContact
+            saveRequest.delete(mutableContact)
+            try SystemStores.contacts.execute(saveRequest)
+        }
 
         let contactName = formattedContactName(contact)
         let summary = tr(

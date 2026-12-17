@@ -265,7 +265,7 @@ extension AgentEngine {
         inference.samplingTopP = Float(config.topP)
         inference.samplingTemperature = Float(config.temperature)
         inference.maxOutputTokens = config.maxTokens
-        UserDefaults.standard.set(
+        userDefaults.set(
             config.enableThinking,
             forKey: ModelConfig.enableThinkingDefaultsKey
         )
@@ -273,7 +273,7 @@ extension AgentEngine {
 
     @discardableResult
     func applyModelSelection() -> Bool {
-        UserDefaults.standard.set(
+        userDefaults.set(
             config.selectedModelID,
             forKey: ModelConfig.selectedModelDefaultsKey
         )
@@ -396,7 +396,7 @@ extension AgentEngine {
         }
 
         config.selectedModelID = resolvedModelID
-        UserDefaults.standard.set(
+        userDefaults.set(
             resolvedModelID,
             forKey: ModelConfig.selectedModelDefaultsKey
         )
@@ -404,9 +404,64 @@ extension AgentEngine {
         return true
     }
 
+    enum ModelSwitchOutcome: Equatable {
+        case unchanged
+        case started
+        case rejected(message: String)
+    }
+
+    /// 原子切换模型并触发重载：同步拦截（未安装/内存风险）与异步加载失败均自动回滚 selectedModelID，
+    /// 杜绝 UI 选中态与真实运行模型分裂（修复 P1-35）。
     @discardableResult
-    func reloadModel() -> Bool {
-        reconcileSelectedModelIfUnavailable(refreshInstallStates: true)
+    func selectAndReloadModel(modelID: String) -> ModelSwitchOutcome {
+        let previousModelID = config.selectedModelID
+        let previousCatalogID = catalog.selectedModel.id
+        if modelID == previousModelID {
+            let activeMatches = coordinator.sessionState.activeModelID == modelID && isModelLoaded
+            if activeMatches {
+                return .unchanged
+            }
+            if !shouldLoadRuntimeModel(modelID) {
+                return .unchanged
+            }
+        }
+
+        if let risk = modelLoadRiskMessage(for: modelID) {
+            return .rejected(message: risk)
+        }
+        guard modelCanLoad(modelID) else {
+            return .rejected(
+                message: tr(
+                    "当前模型暂时无法加载",
+                    "This model cannot be loaded right now",
+                    "現在このモデルを読み込めません"
+                )
+            )
+        }
+
+        config.selectedModelID = modelID
+        let didStartReload = reloadModel(rollbackModelIDOnFailure: previousModelID)
+        guard didStartReload else {
+            let failureReason = modelLoadRiskMessage(for: modelID) ?? tr(
+                "当前模型暂时无法加载",
+                "This model cannot be loaded right now",
+                "現在このモデルを読み込めません"
+            )
+            config.selectedModelID = previousModelID
+            _ = catalog.select(modelID: previousCatalogID)
+            return .rejected(message: failureReason)
+        }
+        return .started
+    }
+
+    @discardableResult
+    func reloadModel(rollbackModelIDOnFailure: String? = nil) -> Bool {
+        let requestedModelID = config.selectedModelID
+        if rollbackModelIDOnFailure == nil {
+            reconcileSelectedModelIfUnavailable(refreshInstallStates: true)
+        } else {
+            installer.refreshInstallStates()
+        }
         let selectedModelID = config.selectedModelID
         let backend = config.preferredBackend
         let speculative = config.enableSpeculativeDecoding
@@ -416,15 +471,47 @@ extension AgentEngine {
             } else {
                 log("[Model] reload skipped: \(selectedModelID) is not installed")
             }
+            if let rollback = rollbackModelIDOnFailure, rollback != selectedModelID {
+                config.selectedModelID = rollback
+                _ = catalog.select(modelID: rollback)
+            }
             return false
         }
         if let risk = modelLoadRiskMessage(for: selectedModelID) {
             log("[Model] reload skipped: \(risk)")
+            if let rollback = rollbackModelIDOnFailure, rollback != selectedModelID {
+                config.selectedModelID = rollback
+                _ = catalog.select(modelID: rollback)
+            }
             return false
         }
-        Task { [weak self] in
-            guard let self else { return }
+        if rollbackModelIDOnFailure != nil && selectedModelID != requestedModelID {
+            if let rollback = rollbackModelIDOnFailure {
+                config.selectedModelID = rollback
+                _ = catalog.select(modelID: rollback)
+            }
+            return false
+        }
+
+        modelReloadGeneration &+= 1
+        let generation = modelReloadGeneration
+        let pendingStartupTask = startupTask
+        let previousReloadTask = activeModelReloadTask
+        let reloadTask = Task { [weak self] in
+            if let pendingStartupTask {
+                await pendingStartupTask.value
+            }
+            if let previousReloadTask {
+                await previousReloadTask.value
+            }
+            guard let self, self.modelReloadGeneration == generation else { return }
+            if self.hasActiveGeneration {
+                _ = await self.cancelActiveGenerationAndWait()
+            }
+            guard self.modelReloadGeneration == generation else { return }
             self.isProcessing = false
+            let priorLoadedModelID = self.coordinator.sessionState.activeModelID
+            let priorLoadedBackend = self.coordinator.activePrimaryBackend ?? backend
             // MTP 偏好需要在 coordinator.load() 之前同步 — coordinator 内部不管 MTP,
             // 但 inference.load() 读取这个设置来构造 engine.
             self.inference.setEnableSpeculativeDecoding(speculative)
@@ -435,25 +522,53 @@ extension AgentEngine {
                     modelID: selectedModelID,
                     backend: backend
                 )
+                guard self.modelReloadGeneration == generation else { return }
                 _ = self.catalog.select(modelID: selectedModelID)
                 // 只在运行时真实加载成功后持久化，避免内存类拒绝或 load throw
                 // 静默改写用户下次启动的模型选择。
-                UserDefaults.standard.set(
+                self.userDefaults.set(
                     selectedModelID,
                     forKey: ModelConfig.selectedModelDefaultsKey
                 )
-                UserDefaults.standard.set(
+                self.userDefaults.set(
                     backend,
                     forKey: ModelConfig.preferredBackendDefaultsKey
                 )
-                UserDefaults.standard.set(
+                self.userDefaults.set(
                     speculative,
                     forKey: ModelConfig.enableSpeculativeDecodingDefaultsKey
                 )
             } catch {
                 log("[Model] reload failed: \(error.localizedDescription)")
+                if self.modelReloadGeneration == generation,
+                   let rollback = rollbackModelIDOnFailure,
+                   rollback != selectedModelID {
+                    self.config.selectedModelID = rollback
+                    _ = self.catalog.select(modelID: rollback)
+                    // coordinator.load() 在尝试加载新模型前已卸载旧模型；若旧模型原本处于已加载状态，
+                    // 必须真正恢复加载回 .ready，防止 UI 显示回滚选中但运行时永久卡在 .failed。
+                    if priorLoadedModelID == rollback,
+                       self.modelCanLoad(rollback),
+                       !self.isModelLoaded {
+                        do {
+                            try await self.coordinator.load(
+                                modelID: rollback,
+                                backend: priorLoadedBackend
+                            )
+                            if self.modelReloadGeneration == generation {
+                                _ = self.catalog.select(modelID: rollback)
+                            }
+                        } catch {
+                            log("[Model] rollback reload of \(rollback) failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
+            if self.modelReloadGeneration == generation {
+                self.activeModelReloadTask = nil
             }
         }
+        activeModelReloadTask = reloadTask
         return true
     }
 
@@ -538,18 +653,37 @@ extension AgentEngine {
         startNewSession()
     }
 
+    var hasActiveTransaction: Bool {
+        guard let txn = coordinator.currentTransaction else { return false }
+        return !txn.isTerminal
+    }
+
+    var hasActiveGeneration: Bool {
+        isProcessing || isModelGenerating || inference.isGenerating || hasActiveTransaction
+    }
+
     @discardableResult
     func cancelActiveGenerationAndWait() async -> ModelRuntimeCoordinator.CancelGenerationResult {
-        guard isProcessing || isModelGenerating || inference.isGenerating || coordinator.currentTransaction != nil else {
+        guard hasActiveGeneration else {
             return .noActiveTransaction
         }
 
         // 1. Mark transaction as cancelling BEFORE cancelling consumer/backend,
         //    so onComplete → finishTurn() sees .cancelling (not .streaming).
-        coordinator.currentTransaction?.cancel()
+        let coordinatorWillCancelBackend: Bool
+        if let txn = coordinator.currentTransaction, !txn.isTerminal {
+            txn.cancel()
+            coordinatorWillCancelBackend = txn.didBeginStreaming && inference.isGenerating
+        } else {
+            coordinatorWillCancelBackend = false
+        }
 
         // 2. Signal inference to stop producing tokens and propagate cancellation to active tasks/consumers.
-        inference.cancel()
+        //    若 coordinator.cancelCurrentGeneration() 将在同一 MainActor 回合内同步触发 backend.cancel()，
+        //    则不再重复调用一次 inference.cancel()。
+        if !coordinatorWillCancelBackend {
+            inference.cancel()
+        }
         activeTurnTask?.cancel()
         activeTurnTask = nil
         activeStreamConsumerTask?.cancel()
@@ -578,13 +712,15 @@ extension AgentEngine {
     }
 
     func cancelActiveGeneration() {
-        guard isProcessing || isModelGenerating || inference.isGenerating || coordinator.currentTransaction != nil else { return }
+        guard hasActiveGeneration else { return }
 
         // 1. Mark transaction as cancelling BEFORE cancelling consumer/backend,
         //    so onComplete → finishTurn() sees .cancelling (not .streaming).
-        coordinator.currentTransaction?.cancel()
+        if let txn = coordinator.currentTransaction, !txn.isTerminal {
+            txn.cancel()
+        }
 
-        // 2. Signal inference to stop producing tokens and propagate cancellation to active tasks/consumers.
+        // 2. Signal inference to stop producing tokens immediately before async coordinator cleanup.
         inference.cancel()
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -618,65 +754,85 @@ extension AgentEngine {
         log("[Agent] Generation cancelled")
     }
 
-    func startNewSession() {
-        sessionStore.flushPendingSave(messages: messagesForPersistence())
-        if isProcessing || inference.isGenerating {
-            cancelActiveGeneration()
+    /// 串行收敛旧生成事务后再回退多模态/重置 KV，防止会话切换绕过 ModelRuntimeCoordinator 并发改写 KV（修复 P1-14）。
+    private func resetRuntimeContextForSessionTransition(expectedSessionID: UUID) {
+        let needsCancelDrain = hasActiveGeneration
+        if needsCancelDrain {
+            if let txn = coordinator.currentTransaction, !txn.isTerminal {
+                txn.cancel()
+            }
+            inference.cancel()
+            activeTurnTask?.cancel()
+            activeTurnTask = nil
+            activeStreamConsumerTask?.cancel()
+            activeStreamConsumerTask = nil
+            isProcessing = false
         }
+        let cancelledTurnContext = activeTurnContext
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if needsCancelDrain {
+                let result = await self.coordinator.cancelCurrentGeneration()
+                if cancelledTurnContext == nil
+                    || self.activeTurnContext?.transactionID == cancelledTurnContext?.transactionID {
+                    self.activeTurnContext = nil
+                }
+                guard result.canStartNewRuntime else { return }
+            }
+            guard self.sessionStore.currentSessionID == expectedSessionID,
+                  !self.hasActiveGeneration else {
+                return
+            }
+            // 若上一个会话发过图/音频导致 sticky 到 multimodal，新/切会话默认回 text-only 释放显存。
+            await self.inference.revertToTextOnly()
+            guard self.sessionStore.currentSessionID == expectedSessionID,
+                  !self.hasActiveGeneration else {
+                return
+            }
+            await self.inference.resetKVSession()
+        }
+    }
+
+    func startNewSession() {
+        flushPendingStreamingMessageContentUpdates()
+        sessionStore.flushPendingSave(messages: messagesForPersistence())
         resetPromptPipelineState()
         clearRecentImageFollowUpContexts()
         _ = sessionStore.newSession()
+        let nextSessionID = sessionStore.currentSessionID
         messages = []
-        // Reset KV cache for new conversation.
-        // 若 engine 带了多模态 encoder (上一个会话发过图/音频导致 sticky
-        // 到 multimodal), 新对话默认回到 text-only — 释放 ~800 MB.
-        // 下次发图再走 lazy reload 回来.
-        Task { [inference] in
-            await inference.revertToTextOnly()
-            await inference.resetKVSession()
-        }
+        resetRuntimeContextForSessionTransition(expectedSessionID: nextSessionID)
     }
 
     func loadSession(id: UUID) {
         guard id != sessionStore.currentSessionID || messages.isEmpty else { return }
+        flushPendingStreamingMessageContentUpdates()
         sessionStore.flushPendingSave(messages: messagesForPersistence())
-        if isProcessing || inference.isGenerating {
-            cancelActiveGeneration()
-        }
         guard let restoredMessages = sessionStore.switchToSession(id: id) else { return }
+        let nextSessionID = sessionStore.currentSessionID
         resetPromptPipelineState()
         clearRecentImageFollowUpContexts()
         messages = restoredMessages
-        // Reset KV cache — loaded session has no cached context.
-        // 切到其他会话时也顺便回 text-only — 被切出来的会话之前可能 sticky
-        // 在 multimodal, 现在进的会话有没有图待定, 先释放 800 MB, 进来若发图再升级.
-        Task { [inference] in
-            await inference.revertToTextOnly()
-            await inference.resetKVSession()
-        }
+        resetRuntimeContextForSessionTransition(expectedSessionID: nextSessionID)
     }
 
     func deleteSession(id: UUID) {
         let deletingCurrentSession = id == sessionStore.currentSessionID
         if deletingCurrentSession {
+            flushPendingStreamingMessageContentUpdates()
             sessionStore.flushPendingSave(messages: messagesForPersistence())
-            if isProcessing || inference.isGenerating || coordinator.currentTransaction != nil {
-                cancelActiveGeneration()
-            }
         }
         if let switchResult = sessionStore.deleteSession(id: id) {
-            // Deleted the current session — need to switch
+            let nextSessionID = sessionStore.currentSessionID
             resetPromptPipelineState()
             clearRecentImageFollowUpContexts()
             messages = switchResult
-            Task { [inference] in
-                await inference.revertToTextOnly()
-                await inference.resetKVSession()
-            }
+            resetRuntimeContextForSessionTransition(expectedSessionID: nextSessionID)
         }
     }
 
     func flushPendingSessionSave() {
+        flushPendingStreamingMessageContentUpdates()
         sessionStore.flushPendingSave(messages: messagesForPersistence())
     }
 

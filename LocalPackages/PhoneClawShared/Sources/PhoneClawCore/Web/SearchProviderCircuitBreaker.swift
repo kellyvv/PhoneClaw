@@ -36,6 +36,10 @@ public actor SearchProviderCircuitBreaker {
         states[provider] = nil
     }
 
+    public func reset() {
+        states.removeAll()
+    }
+
     public func recordFailure(provider: String, error: Error, now: Date = Date()) -> String? {
         guard Self.isTimeout(error) else { return nil }
         var state = states[provider] ?? State()

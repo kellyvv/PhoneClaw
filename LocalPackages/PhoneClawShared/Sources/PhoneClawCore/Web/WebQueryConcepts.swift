@@ -5,9 +5,11 @@ import Foundation
 public enum WebQueryConcepts {
 
     private static let stopPhrases: [String] = [
+        "联网搜索", "上网搜索", "网页搜索", "搜索网页", "网上查", "网上搜", "上网查", "联网", "上网", "网上",
         "帮我", "请问", "查一下", "搜一下", "搜索", "查询", "一下",
         "今天", "今日", "现在", "当前", "最近", "最新", "多少", "如何", "怎么样", "怎样",
         "的是", "的吗", "是吗", "是", "吗", "呢", "么",
+        "search the web", "search the internet", "search online", "online search", "web search",
         "the", "and", "for", "with", "to", "from", "what", "whats", "what's", "today", "current", "latest",
         "search", "look", "lookup", "find", "are", "is", "was", "were", "about", "please"
     ]

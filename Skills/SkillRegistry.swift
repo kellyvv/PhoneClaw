@@ -6,6 +6,36 @@ import PhoneClawCore
 // 对称 ToolRegistry。持有 [id: SkillDefinition], 提供注册制 API。
 // 解析和 bundle 读取由无状态的 SkillLoader (SkillLoader.swift) 提供。
 
+enum SkillSaveError: LocalizedError, Equatable {
+    case invalidSkillID(String)
+    case invalidFormat
+    case unknownAllowedTools([String])
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSkillID(let id):
+            return tr(
+                "无效的技能标识：\(id)",
+                "Invalid skill identifier: \(id)",
+                "無効なスキル識別子です：\(id)"
+            )
+        case .invalidFormat:
+            return tr(
+                "SKILL.md 格式无效：缺少合法的 YAML Frontmatter 或名称。",
+                "Invalid SKILL.md format: missing valid YAML frontmatter or name.",
+                "SKILL.md の形式が無効です。有効な YAML フロントマターまたは名前がありません。"
+            )
+        case .unknownAllowedTools(let tools):
+            let joined = tools.joined(separator: ", ")
+            return tr(
+                "包含未注册的工具名：\(joined)",
+                "Contains unregistered tool name(s): \(joined)",
+                "未登録のツール名が含まれています：\(joined)"
+            )
+        }
+    }
+}
+
 class SkillRegistry {
     static let disabledSkillIDsDefaultsKey = DisabledSkillDefaultsStore.defaultDisabledSkillIDsKey
     static let enabledSkillIDsDefaultsKey = DisabledSkillDefaultsStore.defaultEnabledSkillIDsKey
@@ -18,6 +48,7 @@ class SkillRegistry {
     let overridesDirectory: URL
 
     private var disabledSkillStore: DisabledSkillDefaultsStore
+    private let toolExists: (String) -> Bool
 
     /// Registry: skill id -> SkillDefinition (唯一事实源)
     private var skills: [String: SkillDefinition] = [:]
@@ -25,7 +56,8 @@ class SkillRegistry {
     init(
         userDefaults: UserDefaults = .standard,
         overridesDirectory: URL? = nil,
-        registerBuiltIns: Bool = true
+        registerBuiltIns: Bool = true,
+        toolExists: @escaping (String) -> Bool = { ToolRegistry.shared.hasToolNamed($0) }
     ) {
         self.disabledSkillStore = DisabledSkillDefaultsStore(
             userDefaults: userDefaults,
@@ -33,6 +65,7 @@ class SkillRegistry {
             aliases: Self.skillAliases,
             enabledDefaultsKey: Self.enabledSkillIDsDefaultsKey
         )
+        self.toolExists = toolExists
 
         if let overridesDirectory {
             self.overridesDirectory = overridesDirectory
@@ -72,17 +105,71 @@ class SkillRegistry {
         return skills[id]?.body
     }
 
-    /// 用户保存 SKILL.md。写到 override 目录, 重新 parse 并通过 register(_:) 按唯一事实源规则更新。
-    func saveSkill(skillId: String, content: String) throws {
-        let canonicalID = canonicalSkillId(for: skillId)
-        let dir = overridesDirectory.appendingPathComponent(canonicalID, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("SKILL.md")
-        try content.write(to: file, atomically: true, encoding: .utf8)
-
-        if let def = SkillLoader.parseDefinition(id: canonicalID, content: content, filePath: file) {
-            register(def)
+    /// 按当前界面语言隔离 override 文件名，避免在中文下保存覆盖后切英文/日文继续被中文文件劫持。
+    static func overrideFilename(for language: AppLanguage = LanguageService.shared.current.resolved) -> String {
+        switch language {
+        case .ja:
+            return "SKILL.ja.md"
+        case .en:
+            return "SKILL.en.md"
+        default:
+            return "SKILL.md"
         }
+    }
+
+    func overrideFileURL(
+        for skillId: String,
+        language: AppLanguage = LanguageService.shared.current.resolved
+    ) -> URL {
+        let canonicalID = canonicalSkillId(for: skillId)
+        return overridesDirectory
+            .appendingPathComponent(canonicalID, isDirectory: true)
+            .appendingPathComponent(Self.overrideFilename(for: language))
+    }
+
+    /// 用户保存 SKILL.md：先完整解析并校验 frontmatter 与 allowed-tools，通过后再原子落盘并注册。
+    func saveSkill(
+        skillId: String,
+        content: String,
+        language: AppLanguage = LanguageService.shared.current.resolved
+    ) throws {
+        let canonicalID = canonicalSkillId(for: skillId).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !canonicalID.isEmpty,
+              !canonicalID.contains("/"),
+              !canonicalID.contains("\\"),
+              !canonicalID.contains(".."),
+              canonicalID != "." else {
+            throw SkillSaveError.invalidSkillID(skillId)
+        }
+
+        let dir = overridesDirectory.appendingPathComponent(canonicalID, isDirectory: true)
+        let file = dir.appendingPathComponent(Self.overrideFilename(for: language))
+
+        // 1. 落盘前严格校验：必须具备合法 YAML Frontmatter、显式非空 name，且 allowed-tools 类型合法，绝不污染磁盘
+        guard let frontmatter = SkillLoader.parseFrontmatter(content),
+              let explicitName = frontmatter["name"] as? String,
+              !explicitName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SkillSaveError.invalidFormat
+        }
+        if let rawAllowedTools = frontmatter["allowed-tools"], !(rawAllowedTools is NSNull) {
+            guard rawAllowedTools is [String] else {
+                throw SkillSaveError.invalidFormat
+            }
+        }
+        guard let parsed = SkillLoader.parseDefinition(id: canonicalID, content: content, filePath: file) else {
+            throw SkillSaveError.invalidFormat
+        }
+
+        // 2. 校验 allowed-tools 均存在于工具注册表
+        let unknownTools = parsed.metadata.allowedTools.filter { !toolExists($0) }
+        if !unknownTools.isEmpty {
+            throw SkillSaveError.unknownAllowedTools(unknownTools)
+        }
+
+        // 3. 校验全部通过后才原子落盘并注册
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try content.write(to: file, atomically: true, encoding: .utf8)
+        register(parsed)
     }
 
     /// 重载所有 (清空 registry 并重新注册，启用态自动沿用唯一事实源计算)
@@ -148,12 +235,13 @@ class SkillRegistry {
 
     // MARK: - Built-in 注册 (从 bundle)
 
-    /// 注册一个内置 skill: 优先用户 override, 否则从 bundle 加载。
+    /// 注册一个内置 skill: 优先当前语言对应的用户 override, 否则从 bundle 加载对应语言版本。
     private func registerBuiltIn(id: String) {
-        // 1. 优先 override
+        let resolvedLanguage = LanguageService.shared.current.resolved
+        // 1. 优先当前语言的 override，绝不拿中文 override 劫持英文/日文界面
         let overrideFile = overridesDirectory
             .appendingPathComponent(id, isDirectory: true)
-            .appendingPathComponent("SKILL.md")
+            .appendingPathComponent(Self.overrideFilename(for: resolvedLanguage))
 
         if FileManager.default.fileExists(atPath: overrideFile.path),
            let def = SkillLoader.loadFromFile(id: id, url: overrideFile) {

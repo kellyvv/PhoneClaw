@@ -139,12 +139,14 @@ struct ConfigurationsView: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("pc.settings.close")
 
             Spacer()
 
             Text(tr("设置", "Settings", "設定"))
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(SettingsStyle.muted)
+                .accessibilityIdentifier("pc.settings.title")
 
             Spacer()
 
@@ -174,6 +176,7 @@ struct ConfigurationsView: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("pc.settings.tab.\(tag)")
     }
 
     // MARK: - 加载与保存应用

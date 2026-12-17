@@ -352,16 +352,18 @@ struct RemoteMacSettingsView: View {
 
     private func select(_ model: ModelDescriptor) {
         print("[RemoteMac] 用户选择远程模型 → \(model.id)")
-        engine.config.selectedModelID = model.id
-        // 真正切换:reloadModel 会持久化 + reconcile + coordinator.load(选中模型)。
-        // 光 applyModelSelection 只设选择不加载 → 运行中的模型不会变 (之前的 bug)。
-        engine.reloadModel()
-        // 选中哪个模型由行尾的勾表示;状态条只确认「切好了、回聊天用」。
-        status = tr(
-            "已切换,回聊天即可用",
-            "Switched — ready in chat",
-            "切替完了。チャットで利用可能"
-        )
-        statusOK = true
+        switch engine.selectAndReloadModel(modelID: model.id) {
+        case .unchanged, .started:
+            // 选中哪个模型由行尾的勾表示;状态条只确认「切好了、回聊天用」。
+            status = tr(
+                "已切换,回聊天即可用",
+                "Switched — ready in chat",
+                "切替完了。チャットで利用可能"
+            )
+            statusOK = true
+        case .rejected(let message):
+            status = message
+            statusOK = false
+        }
     }
 }

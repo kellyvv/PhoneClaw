@@ -93,7 +93,8 @@ class AgentEngine {
     var messagesRevision = 0
     var isProcessing = false
     var didSetup = false
-    var config = ModelConfig()
+    var config: ModelConfig
+    let userDefaults: UserDefaults
 
     @ObservationIgnored private var pendingStreamingContentByMessageID: [UUID: String] = [:]
     @ObservationIgnored private var streamingUIFlushTask: Task<Void, Never>?
@@ -101,13 +102,15 @@ class AgentEngine {
     @ObservationIgnored var activeTurnContext: GenerationTurnContext?
     @ObservationIgnored var activeTurnTask: Task<Void, Never>?
     @ObservationIgnored var startupTask: Task<Void, Never>?
+    @ObservationIgnored var modelReloadGeneration: UInt64 = 0
+    @ObservationIgnored var activeModelReloadTask: Task<Void, Never>?
     @ObservationIgnored var isLiveLandTurnActive = false
     @ObservationIgnored var activityEventSink: ((AgentActivityEvent) async -> Void)?
     @ObservationIgnored var toolCallTraceSink: ((RuntimeToolCall) async -> Void)?
 
     // MARK: - Skill System
 
-    let skillRegistry = SkillRegistry()
+    let skillRegistry: SkillRegistry
     let toolRegistry = ToolRegistry.shared
     let toolResultCanonicalizer: ToolResultCanonicalizer
     var skillEntries: [SkillEntry] = []
@@ -213,6 +216,7 @@ class AgentEngine {
             return liveLandSystemMessages(modelIssue)
         }
 
+        let targetSessionID = sessionStore.currentSessionID
         let startIndex = messages.count
 
         isLiveLandTurnActive = true
@@ -224,6 +228,10 @@ class AgentEngine {
         await processInput(text)
         await waitForLiveLandCommandCompletion()
         flushPendingStreamingMessageContentUpdates()
+        // 防止在 LiveLand 异步执行期间用户切到其他会话后错切另一个会话的消息返回。
+        guard sessionStore.currentSessionID == targetSessionID else {
+            return []
+        }
         let safeStart = min(startIndex, messages.count)
         return Array(messages.dropFirst(safeStart))
     }
@@ -307,7 +315,7 @@ class AgentEngine {
         }
 
         log("[LiveLand] main Agent turn timed out after \(Int(timeout))s")
-        cancelActiveGeneration()
+        _ = await cancelActiveGenerationAndWait()
     }
 
     func publishSkillActivityEvent(
@@ -510,8 +518,13 @@ class AgentEngine {
         catalog: ModelCatalog? = nil,
         installer: ModelInstaller? = nil,
         lan: LANConnectionManager? = nil,
-        sessionStore: ChatSessionStore? = nil
+        sessionStore: ChatSessionStore? = nil,
+        skillRegistry: SkillRegistry? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
+        self.userDefaults = userDefaults
+        self.config = ModelConfig(userDefaults: userDefaults)
+        self.skillRegistry = skillRegistry ?? SkillRegistry(userDefaults: userDefaults)
         // LiteRT 是 iOS-only (xcframework 没有 macOS slice)。Mac harness / CLI
         // 编译时 LiteRTLMSwift 不在作用域, 相应的 LiteRTCatalog / LiteRTBackend /
         // LiteRTModelStore 也被 SwiftPM target 配置 exclude。

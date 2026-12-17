@@ -27,6 +27,7 @@
 		D4B000000000000000001011 /* MarkdownBlockParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4B000000000000000002011 /* MarkdownBlockParser.swift */; };
 		D4B000000000000000001012 /* AssistantRichTextRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4B000000000000000002012 /* AssistantRichTextRenderer.swift */; };
 		D4B000000000000000001013 /* ThinkingAndSkillCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4B000000000000000002013 /* ThinkingAndSkillCards.swift */; };
+		D4B000000000000000001014 /* AppLifecycleCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4B000000000000000002014 /* AppLifecycleCoordinator.swift */; };
 		20B8C55E032BA07B3E640E80 /* Skills.swift in Sources */ = {isa = PBXBuildFile; fileRef = 571908036E6DCED1D58C1E9E /* Skills.swift */; };
 		23D41FD1E095FCDDC5BE04EF /* LiveOutputParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1933DF0A8083223AD681A973 /* LiveOutputParser.swift */; };
 		41D5F6BA01C2365F10D7C4EA /* LiveSkillCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83C97FEEC133F40BDEFBD9AE /* LiveSkillCall.swift */; };
@@ -125,6 +126,13 @@
 			remoteGlobalIDString = DC4DB8CD35E6335C6F8AC3D7;
 			remoteInfo = PhoneClaw;
 		};
+		FE2000000000000000000008 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3FB79357A07D44E17582311F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = DC4DB8CD35E6335C6F8AC3D7;
+			remoteInfo = PhoneClaw;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -184,6 +192,7 @@
 		D4B000000000000000002011 /* MarkdownBlockParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownBlockParser.swift; sourceTree = "<group>"; };
 		D4B000000000000000002012 /* AssistantRichTextRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantRichTextRenderer.swift; sourceTree = "<group>"; };
 		D4B000000000000000002013 /* ThinkingAndSkillCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThinkingAndSkillCards.swift; sourceTree = "<group>"; };
+		D4B000000000000000002014 /* AppLifecycleCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLifecycleCoordinator.swift; sourceTree = "<group>"; };
 		AA2000000000000000000024 /* onnxruntime.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = onnxruntime.xcframework; path = Frameworks/onnxruntime.xcframework; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000025 /* sherpa-onnx.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = "sherpa-onnx.xcframework"; path = "Frameworks/sherpa-onnx.xcframework"; sourceTree = SOURCE_ROOT; };
 		AA2000000000000000000026 /* piper_plus.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = piper_plus.xcframework; path = Frameworks/piper_plus.xcframework; sourceTree = SOURCE_ROOT; };
@@ -245,6 +254,7 @@
 		A7C200000000000000000005 /* PhoneClawLiveActivityWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PhoneClawLiveActivityWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB7100000000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		FE1000000000000000000002 /* PhoneClawTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PhoneClawTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FE2000000000000000000002 /* PhoneClawUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PhoneClawUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -267,6 +277,11 @@
 		FE1000000000000000000003 /* PhoneClawTests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = PhoneClawTests;
+			sourceTree = "<group>";
+		};
+		FE2000000000000000000003 /* PhoneClawUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = PhoneClawUITests;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -300,6 +315,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FE2000000000000000000005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -309,6 +331,7 @@
 				D21E6B56B839A63857912FE0 /* PhoneClaw */,
 				A7C300000000000000000002 /* PhoneClawLiveActivityWidget */,
 				FE1000000000000000000003 /* PhoneClawTests */,
+				FE2000000000000000000003 /* PhoneClawUITests */,
 				D5E6F7081A2B3C4D5E6F7094 /* piz_compressed.exr */,
 				A1B2C3D4E5F607182930D004 /* OrbWebAssets */,
 				A1B2C3D4E5F607182930D002 /* PrivacyInfo.xcprivacy */,
@@ -356,6 +379,7 @@
 				408F2AE98EA54717A74FA4B1 /* PhoneClaw.app */,
 				A7C200000000000000000005 /* PhoneClawLiveActivityWidget.appex */,
 				FE1000000000000000000002 /* PhoneClawTests.xctest */,
+				FE2000000000000000000002 /* PhoneClawUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -517,6 +541,7 @@
 			isa = PBXGroup;
 			children = (
 				C3C4D5E6F7081A2B3C52D3E5 /* ChatModels.swift */,
+				D4B000000000000000002014 /* AppLifecycleCoordinator.swift */,
 				E62C3CEFC7AE63873D751E75 /* ConfigurationsView.swift */,
 				F5ED928BF14864713A9A9D16 /* ContentView.swift */,
 				D4B000000000000000002001 /* ContentView+TopBar.swift */,
@@ -669,6 +694,27 @@
 			productReference = FE1000000000000000000002 /* PhoneClawTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		FE2000000000000000000001 /* PhoneClawUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FE2000000000000000000009 /* Build configuration list for PBXNativeTarget "PhoneClawUITests" */;
+			buildPhases = (
+				FE2000000000000000000004 /* Sources */,
+				FE2000000000000000000005 /* Frameworks */,
+				FE2000000000000000000006 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				FE2000000000000000000007 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				FE2000000000000000000003 /* PhoneClawUITests */,
+			);
+			name = PhoneClawUITests;
+			productName = PhoneClawUITests;
+			productReference = FE2000000000000000000002 /* PhoneClawUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -683,6 +729,11 @@
 						ProvisioningStyle = Automatic;
 					};
 					FE1000000000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+						TestTargetID = DC4DB8CD35E6335C6F8AC3D7;
+					};
+					FE2000000000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
 						ProvisioningStyle = Automatic;
 						TestTargetID = DC4DB8CD35E6335C6F8AC3D7;
@@ -714,6 +765,7 @@
 				DC4DB8CD35E6335C6F8AC3D7 /* PhoneClaw */,
 				A7C500000000000000000001 /* PhoneClawLiveActivityWidget */,
 				FE1000000000000000000001 /* PhoneClawTests */,
+				FE2000000000000000000001 /* PhoneClawUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -741,6 +793,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		FE1000000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FE2000000000000000000006 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -819,6 +878,7 @@
 				D4B000000000000000001011 /* MarkdownBlockParser.swift in Sources */,
 				D4B000000000000000001012 /* AssistantRichTextRenderer.swift in Sources */,
 				D4B000000000000000001013 /* ThinkingAndSkillCards.swift in Sources */,
+				D4B000000000000000001014 /* AppLifecycleCoordinator.swift in Sources */,
 				21A376D4F0444A74A8F6D2EE /* IOS27FoundationModelsInferenceService.swift in Sources */,
 				7CE29873DCE243E48125BD3F /* IOS27FoundationModelsCatalog.swift in Sources */,
 				5E3245AC20D4A5365C4A84E8 /* LiveLocale.swift in Sources */,
@@ -906,6 +966,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FE2000000000000000000004 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -918,6 +985,11 @@
 			isa = PBXTargetDependency;
 			target = DC4DB8CD35E6335C6F8AC3D7 /* PhoneClaw */;
 			targetProxy = FE1000000000000000000008 /* PBXContainerItemProxy */;
+		};
+		FE2000000000000000000007 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = DC4DB8CD35E6335C6F8AC3D7 /* PhoneClaw */;
+			targetProxy = FE2000000000000000000008 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1269,6 +1341,46 @@
 			};
 			name = Release;
 		};
+		FE200000000000000000000A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 46;
+				DEVELOPMENT_TEAM = 2K4BDCCL73;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.4.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kellyvv.phoneclaw.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = PhoneClaw;
+			};
+			name = Debug;
+		};
+		FE200000000000000000000B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 46;
+				DEVELOPMENT_TEAM = 2K4BDCCL73;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.4.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kellyvv.phoneclaw.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = PhoneClaw;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1304,6 +1416,15 @@
 			buildConfigurations = (
 				FE100000000000000000000A /* Debug */,
 				FE100000000000000000000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FE2000000000000000000009 /* Build configuration list for PBXNativeTarget "PhoneClawUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FE200000000000000000000A /* Debug */,
+				FE200000000000000000000B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

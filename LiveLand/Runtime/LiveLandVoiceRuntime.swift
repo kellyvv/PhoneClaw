@@ -850,15 +850,11 @@ final class LiveLandVoiceRuntime {
     }
 
     private func cancelActiveAgentWork(agentEngine: AgentEngine?) async {
-        guard let agentEngine else { return }
-        guard agentEngine.isProcessing
-                || agentEngine.isModelGenerating
-                || agentEngine.coordinator.currentTransaction != nil else {
+        guard let agentEngine, agentEngine.hasActiveGeneration else {
             return
         }
 
-        agentEngine.cancelActiveGeneration()
-        await agentEngine.coordinator.cancelCurrentGeneration()
+        _ = await agentEngine.cancelActiveGenerationAndWait()
     }
 
     func summarize(messages: [ChatMessage]) -> LiveLandAgentResult {

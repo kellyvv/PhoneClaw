@@ -83,6 +83,7 @@ extension WebTools {
     private static var _fetchSessionConfigurationProvider: (() -> URLSessionConfiguration)?
     private static var _hostIPResolverOverride: ((String) -> [String]?)?
     private static var _allowLoopbackForTesting = false
+    private static var _circuitBreakerNowProvider: (@Sendable () -> Date)?
 
     static var fetchSessionConfigurationProvider: (() -> URLSessionConfiguration)? {
         get { testHookLock.withLock { _fetchSessionConfigurationProvider } }
@@ -97,6 +98,11 @@ extension WebTools {
     static var allowLoopbackForTesting: Bool {
         get { testHookLock.withLock { _allowLoopbackForTesting } }
         set { testHookLock.withLock { _allowLoopbackForTesting = newValue } }
+    }
+
+    static var circuitBreakerNowProvider: (@Sendable () -> Date)? {
+        get { testHookLock.withLock { _circuitBreakerNowProvider } }
+        set { testHookLock.withLock { _circuitBreakerNowProvider = newValue } }
     }
 
     static func isAllowedExternalWebURL(_ url: URL) -> Bool {

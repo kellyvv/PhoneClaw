@@ -40,6 +40,17 @@
                ReferencedContainer = "container:PhoneClaw.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "FE2000000000000000000001"
+               BuildableName = "PhoneClawUITests.xctest"
+               BlueprintName = "PhoneClawUITests"
+               ReferencedContainer = "container:PhoneClaw.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

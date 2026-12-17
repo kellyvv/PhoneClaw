@@ -40,6 +40,7 @@ struct ModelSwitcherSheet: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 18)
                     .padding(.bottom, 14)
+                    .accessibilityIdentifier("pc.modelSwitcher.title")
 
                 if isEmpty {
                     emptyHint
@@ -126,6 +127,7 @@ struct ModelSwitcherSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("pc.modelSwitcher.row.\(model.id)")
     }
 
     private func rowTitle(_ model: ModelDescriptor) -> String {
@@ -162,21 +164,12 @@ struct ModelSwitcherSheet: View {
     }
 
     private func select(_ model: ModelDescriptor) {
-        guard model.id != engine.config.selectedModelID else { dismiss(); return }
-        if let risk = engine.modelLoadRiskMessage(for: model.id) {
-            selectionMessage = risk
-            return
+        switch engine.selectAndReloadModel(modelID: model.id) {
+        case .unchanged, .started:
+            selectionMessage = nil
+            dismiss()
+        case .rejected(let message):
+            selectionMessage = message
         }
-        engine.config.selectedModelID = model.id
-        let didStartReload = engine.reloadModel()
-        guard didStartReload else {
-            selectionMessage = engine.modelLoadRiskMessage(for: model.id) ?? tr(
-                "当前模型暂时无法加载",
-                "This model cannot be loaded right now",
-                "現在このモデルを読み込めません"
-            )
-            return
-        }
-        dismiss()
     }
 }

@@ -61,6 +61,7 @@ extension ContentView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(tr("新会话", "New chat", "新しいチャット")))
+        .accessibilityIdentifier("pc.topBar.newSession")
     }
 
     private var historyStatusButton: some View {
@@ -87,6 +88,7 @@ extension ContentView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(tr("历史记录", "History", "履歴")))
+        .accessibilityIdentifier("pc.topBar.history")
     }
 
     private var thinkingModeButton: some View {
@@ -124,6 +126,7 @@ extension ContentView {
         .buttonStyle(.plain)
         .accessibilityLabel(Text(tr("思考模式", "Thinking mode", "思考モード")))
         .accessibilityValue(Text(isActive ? tr("已开启", "On", "オン") : tr("已关闭", "Off", "オフ")))
+        .accessibilityIdentifier("pc.topBar.thinking")
     }
 
     private var modelSwitchTopBarButton: some View {
@@ -154,25 +157,11 @@ extension ContentView {
         .buttonStyle(.plain)
         .accessibilityLabel(Text(tr("切换模型", "Switch model", "モデル切替")))
         .accessibilityValue(Text(hasModel ? tr("已选择模型", "Model selected", "モデル選択済み") : tr("未选择模型", "No model", "モデル未選択")))
+        .accessibilityIdentifier("pc.topBar.modelSwitch")
     }
 
     private func toggleThinkingMode() {
-        guard engine.isModelLoaded else {
-            showTransientTopNotice(modelUnavailableNoticeText)
-            return
-        }
-        guard currentModelSupportsThinking else {
-            showTransientTopNotice(tr("当前模型不支持思考模式", "Current model does not support Thinking mode", "現在のモデルは思考モードに非対応"))
-            return
-        }
-
-        engine.config.enableThinking.toggle()
-        engine.applySamplingConfig()
-        showTransientTopNotice(
-            engine.config.enableThinking ? tr("思考模式已开启", "Thinking mode on", "思考モードをオン") : tr("思考模式已关闭", "Thinking mode off", "思考モードをオフ")
-        )
-        // 切换思考开关会改变系统提示词标签，需清 KV 缓存避免复用旧前缀。
-        Task { await engine.resetKVSession() }
+        _ = modeCoordinator.toggleThinkingMode(engine: engine)
     }
 
     private var activeTopStatusHint: TopStatusHint? {
@@ -324,5 +313,6 @@ extension ContentView {
                 .allowsHitTesting(false)
         )
         .id(hint.id)
+        .accessibilityIdentifier("pc.topBar.statusHint")
     }
 }

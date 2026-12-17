@@ -109,6 +109,16 @@ enum SkillLoader {
         return parseDefinition(id: id, content: content, filePath: url)
     }
 
+    /// 仅解析 SKILL.md 的 YAML Frontmatter 字典（供保存前严格校验使用）。
+    static func parseFrontmatter(_ content: String) -> [String: Any]? {
+        SkillMarkdownParser.parseFrontmatter(
+            content,
+            frontmatterYAMLParser: { yamlString in
+                try? Yams.load(yaml: yamlString) as? [String: Any]
+            }
+        )
+    }
+
     /// 解析 SKILL.md 文本为 SkillDefinition（委托 PhoneClawCore 共享解析器 + Yams）
     static func parseDefinition(id: String, content: String, filePath: URL) -> SkillDefinition? {
         guard let parsed = SkillMarkdownParser.parse(

@@ -200,13 +200,14 @@ extension AgentEngine {
         images: [CIImage],
         turnContext: GenerationTurnContext? = nil
     ) async -> CanonicalToolResult? {
+        guard !Task.isCancelled else { return nil }
         let queries = await modelReplannedWebQueries(
             userQuestion: userQuestion,
             previousSearchDetail: searchDetail,
             images: images,
             turnContext: turnContext
         )
-        guard !queries.isEmpty else { return nil }
+        guard !Task.isCancelled, !queries.isEmpty else { return nil }
 
         do {
             let result = try await handleToolExecutionCanonical(
@@ -218,6 +219,9 @@ extension AgentEngine {
                     "max_results": 6
                 ]
             )
+            guard !Task.isCancelled, result.errorCode != "WEB_SEARCH_CANCELLED" else {
+                return nil
+            }
             log("[Agent] web-search second-pass completed queries=\(queries.count)")
             return result
         } catch {
@@ -318,17 +322,24 @@ extension AgentEngine {
             .prefix(6)
 
         for url in candidateURLs {
+            guard !Task.isCancelled else { return nil }
             do {
                 let result = try await handleToolExecutionCanonical(
                     toolName: "web-fetch",
                     args: ["url": url, "max_characters": 6000]
                 )
+                guard !Task.isCancelled, result.errorCode != "WEB_FETCH_CANCELLED" else {
+                    return nil
+                }
                 if !webFetchResultNeedsSourceFallback(result.detail, userQuestion: userQuestion) {
                     log("[Agent] web-fetch fallback source succeeded: \(url)")
                     return result
                 }
                 log("[Agent] web-fetch fallback source still insufficient: \(url)")
+            } catch is CancellationError {
+                return nil
             } catch {
+                guard !Task.isCancelled else { return nil }
                 log("[Agent] web-fetch fallback source failed: \(url) \(error.localizedDescription)")
             }
         }
@@ -346,17 +357,24 @@ extension AgentEngine {
     func automaticWebFetchFromSearchResult(_ searchDetail: String, userQuestion: String) async -> CanonicalToolResult? {
         let candidateURLs = sourceURLs(fromToolResultDetail: searchDetail).prefix(6)
         for url in candidateURLs {
+            guard !Task.isCancelled else { return nil }
             do {
                 let result = try await handleToolExecutionCanonical(
                     toolName: "web-fetch",
                     args: ["url": url, "max_characters": 6000]
                 )
+                guard !Task.isCancelled, result.errorCode != "WEB_FETCH_CANCELLED" else {
+                    return nil
+                }
                 if !webFetchResultNeedsSourceFallback(result.detail, userQuestion: userQuestion) {
                     log("[Agent] web-search needs_fetch auto-fetched source: \(url)")
                     return result
                 }
                 log("[Agent] web-search needs_fetch auto-fetch source insufficient: \(url)")
+            } catch is CancellationError {
+                return nil
             } catch {
+                guard !Task.isCancelled else { return nil }
                 log("[Agent] web-search needs_fetch auto-fetch source failed: \(url) \(error.localizedDescription)")
             }
         }

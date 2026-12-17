@@ -256,7 +256,8 @@ enum WebTools {
         }
 
         let maxResults = clampedInt(args["max_results"], defaultValue: 5, minValue: 1, maxValue: 8)
-        let fetchedAt = iso8601String(from: Date())
+        let searchNow = Date()
+        let fetchedAt = iso8601String(from: searchNow)
         let originalQuestion = {
             let question = stringArgument(args["question"])
             return question.isEmpty ? query : question
@@ -283,14 +284,24 @@ enum WebTools {
         ]
 
         var allResults: [SearchResult] = []
-        for plannedQuery in plan.queries {
+        var wasCancelled = Task.isCancelled
+        queryLoop: for plannedQuery in plan.queries {
+            if Task.isCancelled {
+                wasCancelled = true
+                break queryLoop
+            }
             for (providerName, provider) in providers {
-                if let skipReason = await providerCircuitBreaker.skipReason(for: providerName) {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break queryLoop
+                }
+                let breakerNow = circuitBreakerNowProvider?() ?? Date()
+                if let skipReason = await providerCircuitBreaker.skipReason(for: providerName, now: breakerNow) {
                     providerErrors.append("\(providerName) [\(plannedQuery)]: \(skipReason)")
                     continue
                 }
                 if providerName == "duckduckgo-html",
-                   hasEnoughFreshResults(allResults, maxResults: maxResults, window: freshnessWindow) {
+                   hasEnoughFreshResults(allResults, maxResults: maxResults, window: freshnessWindow, now: searchNow) {
                     providerErrors.append("\(providerName) [\(plannedQuery)]: skipped: enough results from RSS providers")
                     continue
                 }
@@ -302,13 +313,38 @@ enum WebTools {
                     } else {
                         allResults.append(contentsOf: results)
                     }
+                } catch is CancellationError {
+                    wasCancelled = true
+                    break queryLoop
                 } catch {
-                    if let circuitMessage = await providerCircuitBreaker.recordFailure(provider: providerName, error: error) {
+                    if Task.isCancelled {
+                        wasCancelled = true
+                        break queryLoop
+                    }
+                    let failureNow = circuitBreakerNowProvider?() ?? Date()
+                    if let circuitMessage = await providerCircuitBreaker.recordFailure(provider: providerName, error: error, now: failureNow) {
                         providerErrors.append(circuitMessage)
                     }
                     providerErrors.append("\(providerName) [\(plannedQuery)]: \(error.localizedDescription)")
                 }
             }
+        }
+
+        if wasCancelled || Task.isCancelled {
+            return webFailure(
+                summary: tr("联网搜索已取消。", "Web search was cancelled.", "ウェブ検索がキャンセルされました。"),
+                detail: tr("联网搜索任务已取消", "Web search task was cancelled", "ウェブ検索タスクがキャンセルされました"),
+                errorCode: "WEB_SEARCH_CANCELLED",
+                extras: [
+                    "query": providerQuery,
+                    "original_query": originalQuestion,
+                    "query_plan": plan.dictionary,
+                    "fetched_at": fetchedAt,
+                    "provider": "none",
+                    "provider_errors": providerErrors,
+                    "results": []
+                ]
+            )
         }
 
         let uniqueMergedResults = uniqueResults(allResults)
@@ -325,7 +361,7 @@ enum WebTools {
 
         let mergedResults = freshnessFilteredResults
             .sorted { lhs, rhs in
-                searchResultSort(lhs, rhs, query: originalQuestion)
+                searchResultSort(lhs, rhs, query: originalQuestion, now: now)
             }
             .prefix(maxResults)
             .map { $0 }
@@ -334,8 +370,25 @@ enum WebTools {
                 plan: plan,
                 fetchedAt: fetchedAt,
                 results: mergedResults,
-                window: freshnessWindow
+                window: freshnessWindow,
+                now: now
             )
+            if Task.isCancelled {
+                return webFailure(
+                    summary: tr("联网搜索已取消。", "Web search was cancelled.", "ウェブ検索がキャンセルされました。"),
+                    detail: tr("联网搜索任务已取消", "Web search task was cancelled", "ウェブ検索タスクがキャンセルされました"),
+                    errorCode: "WEB_SEARCH_CANCELLED",
+                    extras: [
+                        "query": providerQuery,
+                        "original_query": originalQuestion,
+                        "query_plan": plan.dictionary,
+                        "fetched_at": fetchedAt,
+                        "provider": "none",
+                        "provider_errors": providerErrors,
+                        "results": []
+                    ]
+                )
+            }
             return searchSuccess(
                 originalQuery: query,
                 userQuestion: originalQuestion,
@@ -346,7 +399,8 @@ enum WebTools {
                 results: mergedResults,
                 evidencePack: evidencePack,
                 window: freshnessWindow,
-                providerErrors: providerErrors
+                providerErrors: providerErrors,
+                now: now
             )
         }
 
@@ -453,6 +507,48 @@ enum WebTools {
                 ]
             )
             return CanonicalToolResult(success: true, summary: summary, detail: detail)
+        } catch is CancellationError {
+            return webFailure(
+                summary: tr("网页读取已取消。", "Webpage fetch was cancelled.", "ウェブページの読み取りがキャンセルされました。"),
+                detail: tr("网页读取任务已取消", "Webpage fetch task was cancelled", "ウェブページの読み取りタスクがキャンセルされました"),
+                errorCode: "WEB_FETCH_CANCELLED",
+                extras: ["url": parsedURL.absoluteString]
+            )
+        } catch let error as WebToolError {
+            switch error {
+            case .blockedPrivateAddress:
+                return webFailure(
+                    summary: tr(
+                        "出于安全原因，不能读取本机或局域网地址。",
+                        "Local or private network URLs cannot be fetched for security.",
+                        "セキュリティのため、ローカルまたはプライベートネットワークの URL は読み取れません。"
+                    ),
+                    detail: error.localizedDescription,
+                    errorCode: "WEB_FETCH_BLOCKED_URL",
+                    extras: ["url": parsedURL.absoluteString]
+                )
+            case .unsupportedURLScheme:
+                return webFailure(
+                    summary: tr(
+                        "只支持读取 http/https 网页。",
+                        "Only http/https webpages are supported.",
+                        "http/https のウェブページのみ読み取れます。"
+                    ),
+                    detail: error.localizedDescription,
+                    errorCode: "WEB_FETCH_UNSUPPORTED_SCHEME",
+                    extras: ["url": parsedURL.absoluteString]
+                )
+            default:
+                return webFailure(
+                    summary: tr(
+                        "网页读取失败：\(error.localizedDescription)",
+                        "Webpage fetch failed: \(error.localizedDescription)",
+                        "ウェブページの読み取りに失敗しました：\(error.localizedDescription)"
+                    ),
+                    detail: error.localizedDescription,
+                    errorCode: "WEB_FETCH_FAILED"
+                )
+            }
         } catch {
             return webFailure(
                 summary: tr(
@@ -479,9 +575,9 @@ enum WebTools {
         results: [SearchResult],
         evidencePack: WebRAGPack,
         window: WebFreshness.Window,
-        providerErrors: [String]
+        providerErrors: [String],
+        now: Date = Date()
     ) -> CanonicalToolResult {
-        let now = Date()
         let parsedDates: [Date?] = results.map {
             WebFreshness.parsePublishedDate($0.publishedAt ?? "\($0.title)\n\($0.snippet)", now: now)
         }

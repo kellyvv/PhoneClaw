@@ -106,12 +106,14 @@ class LiveAudioIO: AudioInputStreaming {
             return lifecycleGeneration
         }
         do {
+            NotificationCenter.default.post(name: .phoneClawStopChatAudioPlayback, object: nil)
             try Self.configureAndActivateAudioSession(for: configuration)
             try startEngine(expectedLifecycleGeneration: capturedGen)
             BackgroundVoiceActivityRegistry.shared.acquireSession(
                 id: voiceSessionID,
                 grantsBackgroundGPUExemption: configuration.sessionMode == .voiceChat
             )
+            NotificationCenter.default.post(name: .phoneClawStopChatAudioPlayback, object: nil)
         } catch {
             cleanupAfterFailedStart()
             throw error
@@ -128,6 +130,7 @@ class LiveAudioIO: AudioInputStreaming {
             return lifecycleGeneration
         }
         do {
+            NotificationCenter.default.post(name: .phoneClawStopChatAudioPlayback, object: nil)
             try await Self.configureAndActivateAudioSessionOffMainThread(for: configuration)
             let stillActive = lifecycleLock.withLock {
                 isStarted && lifecycleGeneration == capturedGen
@@ -141,6 +144,7 @@ class LiveAudioIO: AudioInputStreaming {
                 id: voiceSessionID,
                 grantsBackgroundGPUExemption: false
             )
+            NotificationCenter.default.post(name: .phoneClawStopChatAudioPlayback, object: nil)
         } catch {
             cleanupAfterFailedStart()
             throw error

@@ -62,10 +62,81 @@ enum HealthTools {
         return types
     }
 
-    private enum HealthQueryOutcome<Value> {
+    enum HealthQueryOutcome<Value> {
         case success(Value)
         case noData
         case failure(String)
+    }
+
+    struct DailyBucket: Sendable {
+        let startDate: Date
+        let sum: Double?
+    }
+
+    struct SleepStageEntry: Sendable {
+        let stage: String
+        let minutes: Int
+    }
+
+    struct WorkoutEntry: Sendable {
+        let type: String
+        let durationMin: Int
+        let calories: Int
+        let date: String
+    }
+
+    /// Thin query override for simulator white-box tests (never enabled in production).
+    struct QueryOverride: Sendable {
+        var quantitySum: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ start: Date, _ end: Date) async -> HealthQueryOutcome<Double>)?
+        var dailyQuantityBuckets: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ start: Date, _ predicateEnd: Date, _ enumerationEnd: Date, _ days: Int) async -> HealthQueryOutcome<[DailyBucket]>)?
+        var latestQuantity: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ hoursBack: Int) async -> HealthQueryOutcome<Double>)?
+        var mostRecentQuantity: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ daysBack: Int) async -> HealthQueryOutcome<(value: Double, date: Date)>)?
+        var sleepAnalysis: (@Sendable (_ start: Date, _ end: Date) async -> HealthQueryOutcome<[SleepStageEntry]>)?
+        var workouts: (@Sendable (_ start: Date, _ end: Date, _ limit: Int) async -> HealthQueryOutcome<[WorkoutEntry]>)?
+    }
+
+    private static var _queryOverride: QueryOverride?
+    static var queryOverride: QueryOverride? {
+        get { authOverrideLock.withLock { _queryOverride } }
+        set { authOverrideLock.withLock { _queryOverride = newValue } }
+    }
+
+    static func dailyStatisticsWindow(
+        days: Int,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (start: Date, predicateEnd: Date, enumerationEnd: Date) {
+        let dayCount = max(1, days)
+        let todayStart = calendar.startOfDay(for: now)
+        let start = calendar.date(byAdding: .day, value: -(dayCount - 1), to: todayStart) ?? todayStart
+        let nextDay = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        let endOfToday = calendar.startOfDay(for: nextDay)
+        return (start: start, predicateEnd: endOfToday, enumerationEnd: todayStart)
+    }
+
+    static func buildDailyQuantityEntries(
+        from buckets: [DailyBucket],
+        window: (start: Date, predicateEnd: Date, enumerationEnd: Date)
+    ) -> HealthQueryOutcome<[(date: String, value: Double)]> {
+        var entries: [(date: String, value: Double)] = []
+        var hasAnySample = false
+        for bucket in buckets {
+            guard bucket.startDate >= window.start,
+                  bucket.startDate < window.predicateEnd,
+                  bucket.startDate <= window.enumerationEnd else {
+                continue
+            }
+            if let value = bucket.sum {
+                hasAnySample = true
+                entries.append((date: isoDateString(bucket.startDate), value: value))
+            } else {
+                entries.append((date: isoDateString(bucket.startDate), value: 0))
+            }
+        }
+        guard hasAnySample, !entries.isEmpty else {
+            return .noData
+        }
+        return .success(entries)
     }
 
     static func register(into registry: ToolRegistry) {
@@ -775,9 +846,7 @@ enum HealthTools {
     }
 
     private static func healthReportRangeCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
-        let rawDays = (args["days"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestedDays = (args["days"] as? Int) ?? rawDays.flatMap(Int.init) ?? 7
-        let days = max(1, min(90, requestedDays))
+        let days = healthDays(from: args, defaultValue: 7, maximum: 90)
 
         if let err = await requestAllReadAuthorization() {
             return healthFailure(
@@ -1002,8 +1071,7 @@ enum HealthTools {
     }
 
     static func stepsRangeCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
-        let rawDays = (args["days"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let days = (args["days"] as? Int) ?? rawDays.flatMap(Int.init) else {
+        guard let days = explicitDays(from: args) else {
             return healthFailure(
                 summary: tr("请告诉我查询最近几天，1 到 30 天。", "Please tell me how many days to query, between 1 and 30.", "直近何日分を照会するか教えてください、1～30日。"),
                 detail: tr("缺少 days 参数 (1-30 的整数)", "Missing `days` parameter (integer 1-30)", "days パラメータがありません (1-30 の整数)"),
@@ -1080,6 +1148,9 @@ enum HealthTools {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
         }
+        if let handler = queryOverride?.quantitySum {
+            return await handler(identifier, unit, start, end)
+        }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<Double>, Never>) in
             let predicate = HKQuery.predicateForSamples(
                 withStart: start, end: end, options: .strictStartDate
@@ -1126,22 +1197,28 @@ enum HealthTools {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
         }
-        let cal = Calendar.current
-        let now = Date()
-        let dayCount = max(1, days)
-        let endOfToday = cal.startOfDay(for: cal.date(byAdding: .day, value: 1, to: now)!)
-        let start = cal.date(byAdding: .day, value: -(dayCount - 1), to: cal.startOfDay(for: now))!
+        let window = dailyStatisticsWindow(days: days)
+        if let handler = queryOverride?.dailyQuantityBuckets {
+            switch await handler(identifier, unit, window.start, window.predicateEnd, window.enumerationEnd, max(1, days)) {
+            case .success(let buckets):
+                return buildDailyQuantityEntries(from: buckets, window: window)
+            case .noData:
+                return .noData
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
         let interval = DateComponents(day: 1)
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<[(date: String, value: Double)]>, Never>) in
             let predicate = HKQuery.predicateForSamples(
-                withStart: start, end: endOfToday, options: .strictStartDate
+                withStart: window.start, end: window.predicateEnd, options: .strictStartDate
             )
             let query = HKStatisticsCollectionQuery(
                 quantityType: qType,
                 quantitySamplePredicate: predicate,
                 options: .cumulativeSum,
-                anchorDate: start,
+                anchorDate: window.start,
                 intervalComponents: interval
             )
             query.initialResultsHandler = { _, results, error in
@@ -1163,12 +1240,14 @@ enum HealthTools {
                     continuation.resume(returning: .failure(tr("Health 查询没有返回结果", "Health query returned no results", "ヘルスケアのクエリが結果を返しませんでした")))
                     return
                 }
-                var entries: [(date: String, value: Double)] = []
-                results.enumerateStatistics(from: start, to: endOfToday) { stat, _ in
-                    let val = stat.sumQuantity()?.doubleValue(for: unit) ?? 0
-                    entries.append((date: isoDateString(stat.startDate), value: val))
+                var buckets: [DailyBucket] = []
+                results.enumerateStatistics(from: window.start, to: window.enumerationEnd) { stat, _ in
+                    buckets.append(DailyBucket(
+                        startDate: stat.startDate,
+                        sum: stat.sumQuantity()?.doubleValue(for: unit)
+                    ))
                 }
-                continuation.resume(returning: .success(entries))
+                continuation.resume(returning: buildDailyQuantityEntries(from: buckets, window: window))
             }
             store.execute(query)
         }
@@ -1187,6 +1266,9 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [qType]) {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.latestQuantity {
+            return await handler(identifier, unit, hoursBack)
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<Double>, Never>) in
             let now = Date()
@@ -1237,6 +1319,9 @@ enum HealthTools {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
         }
+        if let handler = queryOverride?.mostRecentQuantity {
+            return await handler(identifier, unit, daysBack)
+        }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<(value: Double, date: Date)>, Never>) in
             let now = Date()
             let start = Calendar.current.date(byAdding: .day, value: -daysBack, to: now)!
@@ -1286,6 +1371,16 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [sleepType]) {
             PCLog.error("health_auth_failed", detail: "type=sleepAnalysis error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.sleepAnalysis {
+            switch await handler(start, end) {
+            case .success(let entries):
+                return .success(entries.map { (stage: $0.stage, minutes: $0.minutes) })
+            case .noData:
+                return .noData
+            case .failure(let error):
+                return .failure(error)
+            }
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<[(stage: String, minutes: Int)]>, Never>) in
             let predicate = HKQuery.predicateForSamples(
@@ -1361,6 +1456,16 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [workoutType]) {
             PCLog.error("health_auth_failed", detail: "type=workout error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.workouts {
+            switch await handler(start, end, limit) {
+            case .success(let entries):
+                return .success(entries.map { (type: $0.type, durationMin: $0.durationMin, calories: $0.calories, date: $0.date) })
+            case .noData:
+                return .noData
+            case .failure(let error):
+                return .failure(error)
+            }
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<[(type: String, durationMin: Int, calories: Int, date: String)]>, Never>) in
             let predicate = HKQuery.predicateForSamples(

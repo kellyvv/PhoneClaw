@@ -37,6 +37,23 @@ enum RemindersTools {
         ))
     }
 
+    // MARK: - Testing Hook
+
+    #if os(iOS)
+    /// Thin store override for simulator white-box tests (never enabled in production).
+    struct StoreOverride: Sendable {
+        var hasWritableList: @Sendable () throws -> Bool
+        var saveReminder: @Sendable (_ title: String, _ due: Date, _ dueComponents: DateComponents, _ notes: String?) throws -> String
+    }
+
+    private static let storeOverrideLock = NSLock()
+    private static var _storeOverride: StoreOverride?
+    static var storeOverride: StoreOverride? {
+        get { storeOverrideLock.withLock { _storeOverride } }
+        set { storeOverrideLock.withLock { _storeOverride = newValue } }
+    }
+    #endif
+
     // MARK: - Private Helpers
 
     private static func writableReminderCalendar() -> EKCalendar? {
@@ -236,32 +253,54 @@ enum RemindersTools {
             )
         }
 
-        guard let calendar = try ensureWritableReminderCalendar() else {
-            return reminderFailure(
-                summary: tr(
-                    "当前没有可写的提醒列表，请先在系统提醒事项 App 中启用或创建一个列表。",
-                    "No writable reminder list is available. Please enable or create one in the system Reminders app first.",
-                    "書き込み可能なリマインダーリストがありません。先に標準の「リマインダー」アプリでリストを有効化または作成してください。"
-                ),
-                detail: tr(
-                    "没有可用于新建提醒事项的可写列表，且无法自动创建提醒列表，请先在系统提醒事项 App 中启用或创建一个列表",
-                    "No writable list is available for creating reminders, and automatic list creation failed. Please enable or create a list in the system Reminders app first.",
-                    "リマインダーを作成するための書き込み可能なリストがなく、自動作成にも失敗しました。先に標準の「リマインダー」アプリでリストを有効化または作成してください。"
-                ),
-                errorCode: "REMINDERS_NO_WRITABLE_LIST"
-            )
-        }
+        let calendarItemId: String
+        if let override = storeOverride {
+            guard try override.hasWritableList() else {
+                return reminderFailure(
+                    summary: tr(
+                        "当前没有可写的提醒列表，请先在系统提醒事项 App 中启用或创建一个列表。",
+                        "No writable reminder list is available. Please enable or create one in the system Reminders app first.",
+                        "書き込み可能なリマインダーリストがありません。先に標準の「リマインダー」アプリでリストを有効化または作成してください。"
+                    ),
+                    detail: tr(
+                        "没有可用于新建提醒事项的可写列表，且无法自动创建提醒列表，请先在系统提醒事项 App 中启用或创建一个列表",
+                        "No writable list is available for creating reminders, and automatic list creation failed. Please enable or create a list in the system Reminders app first.",
+                        "リマインダーを作成するための書き込み可能なリストがなく、自動作成にも失敗しました。先に標準の「リマインダー」アプリでリストを有効化または作成してください。"
+                    ),
+                    errorCode: "REMINDERS_NO_WRITABLE_LIST"
+                )
+            }
+            let dueComponents = reminderDateComponents(from: dueDate)
+            calendarItemId = try override.saveReminder(title, dueDate, dueComponents, notes)
+        } else {
+            guard let calendar = try ensureWritableReminderCalendar() else {
+                return reminderFailure(
+                    summary: tr(
+                        "当前没有可写的提醒列表，请先在系统提醒事项 App 中启用或创建一个列表。",
+                        "No writable reminder list is available. Please enable or create one in the system Reminders app first.",
+                        "書き込み可能なリマインダーリストがありません。先に標準の「リマインダー」アプリでリストを有効化または作成してください。"
+                    ),
+                    detail: tr(
+                        "没有可用于新建提醒事项的可写列表，且无法自动创建提醒列表，请先在系统提醒事项 App 中启用或创建一个列表",
+                        "No writable list is available for creating reminders, and automatic list creation failed. Please enable or create a list in the system Reminders app first.",
+                        "リマインダーを作成するための書き込み可能なリストがなく、自動作成にも失敗しました。先に標準の「リマインダー」アプリでリストを有効化または作成してください。"
+                    ),
+                    errorCode: "REMINDERS_NO_WRITABLE_LIST"
+                )
+            }
 
-        let reminder = EKReminder(eventStore: SystemStores.event)
-        reminder.calendar = calendar
-        reminder.title = title
-        reminder.dueDateComponents = reminderDateComponents(from: dueDate)
-        reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
-        if let notes, !notes.isEmpty {
-            reminder.notes = notes
-        }
+            let reminder = EKReminder(eventStore: SystemStores.event)
+            reminder.calendar = calendar
+            reminder.title = title
+            reminder.dueDateComponents = reminderDateComponents(from: dueDate)
+            reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
+            if let notes, !notes.isEmpty {
+                reminder.notes = notes
+            }
 
-        try SystemStores.event.save(reminder, commit: true)
+            try SystemStores.event.save(reminder, commit: true)
+            calendarItemId = reminder.calendarItemIdentifier
+        }
 
         let summary = tr(
             "已设置：\(title)，\(displayDateTimeString(from: dueDate))。",
@@ -271,7 +310,7 @@ enum RemindersTools {
         let detail = successPayload(
             result: summary,
             extras: [
-                "calendarItemId": reminder.calendarItemIdentifier,
+                "calendarItemId": calendarItemId,
                 "title": title,
                 "due": iso8601String(from: dueDate),
                 "notes": notes ?? ""

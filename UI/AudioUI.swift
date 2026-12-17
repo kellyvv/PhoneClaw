@@ -1,3 +1,4 @@
+import PhoneClawCore
 import SwiftUI
 #if canImport(AVFoundation)
 import AVFoundation
@@ -65,6 +66,9 @@ struct AudioAttachmentBubble: View {
                 .strokeBorder(Theme.borderSubtle, lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.1), radius: 8, y: 3)
+        .onDisappear {
+            player.stop()
+        }
     }
 }
 
@@ -100,20 +104,125 @@ struct AudioWaveformView: View {
 // MARK: - AudioAttachmentPlayer
 
 @MainActor
+protocol AudioPlaybackDriver: AnyObject {
+    var currentTime: TimeInterval { get }
+    var duration: TimeInterval { get }
+    func prepareToPlay()
+    func play() -> Bool
+    func pause()
+    func stop()
+}
+
+@MainActor
+private final class AVAudioPlayerDriver: AudioPlaybackDriver {
+    private let underlying: AVAudioPlayer
+
+    init(data: Data, delegate: AVAudioPlayerDelegate) throws {
+        let player = try AVAudioPlayer(data: data)
+        player.delegate = delegate
+        self.underlying = player
+    }
+
+    var currentTime: TimeInterval { underlying.currentTime }
+    var duration: TimeInterval { underlying.duration }
+
+    func prepareToPlay() {
+        underlying.prepareToPlay()
+    }
+
+    func play() -> Bool {
+        underlying.play()
+    }
+
+    func pause() {
+        underlying.pause()
+    }
+
+    func stop() {
+        underlying.stop()
+    }
+}
+
+@MainActor
 final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency AVAudioPlayerDelegate {
     @Published private(set) var isPlaying = false
     @Published private(set) var progress: Double = 0
     @Published private(set) var currentTime: TimeInterval = 0
+    @Published private(set) var blockedByLiveVoiceSession = false
+    @Published private(set) var lastPlaybackError: String?
 
-    private var player: AVAudioPlayer?
+    private var player: (any AudioPlaybackDriver)?
     private var timer: Timer?
-    private var loadedClipSignature: Int?
-    private let audioSession = AVAudioSession.sharedInstance()
+    private var loadedClipData: Data?
+    private let isLiveVoiceSessionActive: () -> Bool
+    private let activatePlaybackSession: () throws -> Void
+    private let deactivatePlaybackSession: () -> Void
+    private let makeDriver: (Data, AVAudioPlayerDelegate) throws -> any AudioPlaybackDriver
+    private let notificationCenter: NotificationCenter
+    private nonisolated(unsafe) var stopObserverToken: NSObjectProtocol?
+
+    override convenience init() {
+        let audioSession = AVAudioSession.sharedInstance()
+        self.init(
+            isLiveVoiceSessionActive: { BackgroundVoiceActivityRegistry.shared.hasActiveVoiceSession },
+            activatePlaybackSession: {
+                try audioSession.setCategory(.playback, mode: .default, options: [])
+                try audioSession.setActive(true)
+            },
+            deactivatePlaybackSession: {
+                try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+            },
+            makeDriver: { data, delegate in
+                try AVAudioPlayerDriver(data: data, delegate: delegate)
+            },
+            notificationCenter: .default
+        )
+    }
+
+    init(
+        isLiveVoiceSessionActive: @escaping () -> Bool,
+        activatePlaybackSession: @escaping () throws -> Void,
+        deactivatePlaybackSession: @escaping () -> Void,
+        makeDriver: @escaping (Data, AVAudioPlayerDelegate) throws -> any AudioPlaybackDriver,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        self.isLiveVoiceSessionActive = isLiveVoiceSessionActive
+        self.activatePlaybackSession = activatePlaybackSession
+        self.deactivatePlaybackSession = deactivatePlaybackSession
+        self.makeDriver = makeDriver
+        self.notificationCenter = notificationCenter
+        super.init()
+
+        stopObserverToken = notificationCenter.addObserver(
+            forName: .phoneClawStopChatAudioPlayback,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            let sender = notification.object as AnyObject?
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, sender !== self else { return }
+                    self.stop()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, sender !== self else { return }
+                    self.stop()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let token = stopObserverToken {
+            notificationCenter.removeObserver(token)
+        }
+    }
 
     func togglePlayback(data: Data) {
-        if isPlaying {
+        if isPlaying && loadedClipData == data {
             pause()
-        } else if loadedClipSignature == data.hashValue, player != nil {
+        } else if loadedClipData == data, player != nil {
             resume()
         } else {
             play(data: data)
@@ -121,24 +230,34 @@ final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency A
     }
 
     func stop() {
+        let hadPlaybackSession = (player != nil || isPlaying)
         invalidateTimer()
         player?.stop()
         player = nil
-        loadedClipSignature = nil
+        loadedClipData = nil
         isPlaying = false
         progress = 0
         currentTime = 0
-        try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+        // 严禁在 LiveLand / LIVE 实时语音活跃期间停用全局 AVAudioSession。
+        if hadPlaybackSession && !isLiveVoiceSessionActive() {
+            deactivatePlaybackSession()
+        }
+    }
+
+    func handlePlaybackFinished() {
+        invalidateTimer()
+        player = nil
+        loadedClipData = nil
+        isPlaying = false
+        progress = 0
+        currentTime = 0
+        if !isLiveVoiceSessionActive() {
+            deactivatePlaybackSession()
+        }
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        invalidateTimer()
-        self.player = nil
-        loadedClipSignature = nil
-        isPlaying = false
-        progress = 0
-        currentTime = 0
-        try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+        handlePlaybackFinished()
     }
 
     private func pause() {
@@ -149,8 +268,31 @@ final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency A
     }
 
     private func resume() {
+        guard !isLiveVoiceSessionActive() else {
+            blockedByLiveVoiceSession = true
+            stop()
+            return
+        }
         guard let player else { return }
-        guard player.play() else { return }
+        blockedByLiveVoiceSession = false
+        lastPlaybackError = nil
+        // 先停掉同界面其他正在播放的音频气泡，再重新激活 playback 会话避免录音/其他气泡停用后无声。
+        notificationCenter.post(name: .phoneClawStopChatAudioPlayback, object: self)
+        do {
+            try activatePlaybackSession()
+        } catch {
+            print("[AudioUI] resume session activation failed: \(error.localizedDescription)")
+            lastPlaybackError = error.localizedDescription
+            isPlaying = false
+            return
+        }
+        guard player.play() else {
+            lastPlaybackError = "Audio player resume returned false"
+            if !isLiveVoiceSessionActive() {
+                deactivatePlaybackSession()
+            }
+            return
+        }
         isPlaying = true
         startProgressUpdates()
     }
@@ -167,17 +309,19 @@ final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency A
                 self?.syncProgress()
             }
         }
-        RunLoop.main.add(timer!, forMode: .common)
+        if let timer {
+            RunLoop.main.add(timer, forMode: .common)
+        }
     }
 
-    private func syncProgress() {
+    func syncProgress() {
         guard let player else {
             progress = 0
             currentTime = 0
             return
         }
         currentTime = player.currentTime
-        progress = player.duration > 0 ? player.currentTime / player.duration : 0
+        progress = player.duration > 0 ? min(max(player.currentTime / player.duration, 0), 1) : 0
     }
 
     private func formatTime(_ time: TimeInterval) -> String {
@@ -189,27 +333,43 @@ final class AudioAttachmentPlayer: NSObject, ObservableObject, @preconcurrency A
     }
 
     private func play(data: Data) {
+        // 修复 P1-31：LiveLand / LIVE 语音会话活跃时禁止抢占 AVAudioSession。
+        guard !isLiveVoiceSessionActive() else {
+            blockedByLiveVoiceSession = true
+            isPlaying = false
+            return
+        }
+        blockedByLiveVoiceSession = false
+        lastPlaybackError = nil
         stop()
+        // 停掉聊天列表中其他音频气泡，防止多条语音叠加播放及互相停用全局 AVAudioSession。
+        notificationCenter.post(name: .phoneClawStopChatAudioPlayback, object: self)
         do {
-            try audioSession.setCategory(.playback, mode: .default, options: [])
-            try audioSession.setActive(true)
-            let player = try AVAudioPlayer(data: data)
-            player.delegate = self
-            player.prepareToPlay()
-            if !player.play() {
+            try activatePlaybackSession()
+            let driver = try makeDriver(data, self)
+            driver.prepareToPlay()
+            if !driver.play() {
                 print("[AudioUI] playback failed: AVAudioPlayer returned false")
+                lastPlaybackError = "AVAudioPlayer returned false"
                 isPlaying = false
+                if !isLiveVoiceSessionActive() {
+                    deactivatePlaybackSession()
+                }
                 return
             }
-            self.player = player
-            loadedClipSignature = data.hashValue
+            self.player = driver
+            loadedClipData = data
             isPlaying = true
             progress = 0
             currentTime = 0
             startProgressUpdates()
         } catch {
             print("[AudioUI] playback failed: \(error.localizedDescription)")
+            lastPlaybackError = error.localizedDescription
             isPlaying = false
+            if !isLiveVoiceSessionActive() {
+                deactivatePlaybackSession()
+            }
         }
     }
 }
@@ -377,6 +537,9 @@ struct ComposerAudioDraftCard: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Theme.accent.opacity(0.2), lineWidth: 1)
         )
+        .onDisappear {
+            player.stop()
+        }
     }
 }
 

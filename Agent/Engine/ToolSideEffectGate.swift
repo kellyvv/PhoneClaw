@@ -145,11 +145,18 @@ enum ToolSideEffectGate {
 
         let userTemporal = rawUserTemporal.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentTemporal = modelTemporal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userResolution = TemporalSlotResolver.resolve(userTemporal)
+        let currentResolution = TemporalSlotResolver.resolve(currentTemporal)
         guard !userTemporal.isEmpty,
               !currentTemporal.isEmpty,
               currentTemporal != userTemporal,
-              TemporalSlotResolver.resolve(userTemporal).status == .resolved,
-              TemporalSlotResolver.resolve(currentTemporal).status == .resolved else {
+              userResolution.status == .resolved,
+              currentResolution.status == .resolved else {
+            return arguments
+        }
+        // 严禁把模型已经结合上下文补全的具体时刻降级覆盖成无时刻的纯日期（例如多轮纠偏“不是二十九号，是三十号”）
+        if currentResolution.value?.hasExplicitTime == true,
+           userResolution.value?.hasExplicitTime == false {
             return arguments
         }
 

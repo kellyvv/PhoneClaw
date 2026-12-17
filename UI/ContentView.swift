@@ -10,8 +10,19 @@ import UIKit
 #endif
 
 private extension ProcessInfo {
+    var isRunningUITest: Bool {
+        #if DEBUG
+        arguments.contains("--uitesting")
+        #else
+        false
+        #endif
+    }
+
     var isRunningXCTest: Bool {
-        environment["XCTestConfigurationFilePath"] != nil
+        if isRunningUITest {
+            return false
+        }
+        return environment["XCTestConfigurationFilePath"] != nil
             || environment["XCTestBundlePath"] != nil
             || environment["XCTestSessionIdentifier"] != nil
     }
@@ -24,17 +35,6 @@ extension View {
             self.contentTransition(.symbolEffect(.replace.downUp))
         } else {
             self
-        }
-    }
-}
-
-private extension ModelInstallState {
-    var isTransientInstallState: Bool {
-        switch self {
-        case .checkingSource, .downloading:
-            return true
-        default:
-            return false
         }
     }
 }
@@ -74,20 +74,16 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State var engine = AgentEngine()
     @State var audioCapture = AudioCaptureService()
+    @State var modeCoordinator = AppModeAndLifecycleCoordinator()
     @State var inputText = ""
     @State var pendingContextFollowUpAct: DialogueAct?
     @State var pendingContextFollowUpDraft: String?
     @State var pendingContextFollowUpTargetItemID: UUID?
     @State var selectedImages: [UIImage] = []
     @State var selectedPhotoItem: PhotosPickerItem?
-    @State var showConfigurations = false
-    @State var showHistory = false
-    @State private var showLiveMode = false
-    @State private var showLiveLand = false
-    @State private var pendingLiveLandEntryAfterModelLoad = false
-    @State private var pendingVoiceEntryAfterModelLoad = false
+    @State private var pendingOpenConfigurationsAfterHistoryDismiss = false
     @State private var liveLandRuntime = LiveLandVoiceRuntime()
-    @State var showModelSwitcher = false
+    @State private var didWireCoordinatorHooks = false
     /// 记录每个技能卡片的展开状态
     @State var expandedSkills: Set<UUID> = []
     /// 记录每个思考卡片的展开状态
@@ -97,33 +93,61 @@ struct ContentView: View {
     @FocusState var isInputFocused: Bool
 
     // MARK: - 语音输入状态
-    @State var isVoiceInputMode = false
     @State var isHoldRecording = false
     @State var holdStartTask: Task<Bool, Never>?
     @State var holdASRWarmupTask: Task<Void, Never>?
+    @State var fileImportTask: Task<Void, Never>?
     @State var captureOrigin: CaptureOrigin = .menu
-    @State var showAttachmentTray = false
     @State var showPhotoPicker = false
     @State var showFilePicker = false
     @State var importedAudioSnapshot: AudioCaptureSnapshot?
     @State var importedAudioFilename: String?
     @State var holdToTalkASR = ASRService()
-    /// 语音模型未就绪时弹出的应用内提示，引导用户前往设置页下载。
-    @State private var showVoiceModelPrompt = false
-    @State var transientTopNotice: TopStatusHint?
-    @State private var topNoticeDismissTask: Task<Void, Never>?
     @State var asrIsWarming = false
     /// 持久持有的触觉反馈生成器，防止局部释放导致震动丢失。
     #if canImport(UIKit)
     @State var holdHaptic = UIImpactFeedbackGenerator(style: .medium)
     #endif
-    @State var cachedDisplayItems: [DisplayItem] = []
-    @State private var cachedDisplayMessageIDs: [UUID] = []
+    @State var displayItemsUpdater = DisplayItemsIncrementalUpdater()
 
     init() {}
 
+    init(engine: AgentEngine) {
+        _engine = State(initialValue: engine)
+    }
+
+    var showConfigurations: Bool {
+        get { modeCoordinator.showConfigurations }
+        nonmutating set { modeCoordinator.showConfigurations = newValue }
+    }
+
+    var showHistory: Bool {
+        get { modeCoordinator.showHistory }
+        nonmutating set { modeCoordinator.showHistory = newValue }
+    }
+
+    var showModelSwitcher: Bool {
+        get { modeCoordinator.showModelSwitcher }
+        nonmutating set { modeCoordinator.showModelSwitcher = newValue }
+    }
+
+    var showAttachmentTray: Bool {
+        get { modeCoordinator.showAttachmentTray }
+        nonmutating set { modeCoordinator.showAttachmentTray = newValue }
+    }
+
+    var isVoiceInputMode: Bool {
+        get { modeCoordinator.isVoiceInputMode }
+        nonmutating set { modeCoordinator.isVoiceInputMode = newValue }
+    }
+
+    var transientTopNotice: TopStatusHint? {
+        get { modeCoordinator.transientTopNotice }
+        nonmutating set { modeCoordinator.transientTopNotice = newValue }
+    }
+
     var displayItems: [DisplayItem] {
-        cachedDisplayItems
+        displayItemsUpdater.items
     }
 
     var visibleConversationIsEmpty: Bool {
@@ -156,47 +180,38 @@ struct ContentView: View {
         .overlay {
             voiceModelPromptOverlay
         }
+        .onAppear {
+            configureModeCoordinatorHooksIfNeeded()
+        }
         .task {
+            configureModeCoordinatorHooksIfNeeded()
+            #if DEBUG
+            if ProcessInfo.processInfo.isRunningUITest {
+                if ProcessInfo.processInfo.arguments.contains("--uitesting-mock-ready-model"),
+                   !engine.isModelReady {
+                    try? await engine.coordinator.load(modelID: engine.config.selectedModelID, backend: "cpu")
+                }
+                refreshDisplayItems()
+                return
+            }
+            #endif
             guard !ProcessInfo.processInfo.isRunningXCTest else { return }
             engine.setup()
             refreshDisplayItems()
-            if !consumePendingLiveLandLaunchIfNeeded() {
-                _ = consumePendingLiveLaunchIfNeeded()
+            if !modeCoordinator.consumePendingLiveLandLaunchIfNeeded(engine: engine) {
+                _ = modeCoordinator.consumePendingLiveLaunchIfNeeded(engine: engine)
             }
         }
         .task(id: selectedPhotoItem) {
             await loadSelectedPhoto()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                audioCapture.refreshPermissionStatus()
-                if showLiveLand {
-                    Task {
-                        await liveLandRuntime.restoreRuntimeForForeground()
-                    }
-                }
-                if !consumePendingLiveLandLaunchIfNeeded() {
-                    _ = consumePendingLiveLaunchIfNeeded()
-                }
-                return
-            }
-            engine.flushPendingSessionSave()
-            if showLiveLand {
-                if newPhase == .background {
-                    liveLandRuntime.prepareForAppBackground()
-                }
-                print("[UI] Scene inactive while LiveLand is running; preserving audio and inference session")
-                return
-            }
-            if showLiveMode {
-                print("[UI] Scene inactive while live audio is running; preserving audio and inference session")
-                return
-            }
-            engine.cancelActiveGeneration()
-            _ = audioCapture.stopCapture()
+            configureModeCoordinatorHooksIfNeeded()
+            modeCoordinator.handleScenePhaseChange(to: newPhase, engine: engine)
         }
         .onOpenURL { url in
-            handleExternalLaunchURL(url)
+            configureModeCoordinatorHooksIfNeeded()
+            _ = modeCoordinator.handleExternalLaunchURL(url, engine: engine)
         }
         .onChange(of: engine.messages.isEmpty) { wasEmpty, isEmpty in
             // 仅在有消息切回空会话时卸载按住说话 ASR 释放内存。
@@ -222,63 +237,121 @@ struct ContentView: View {
             }
         }
         .onChange(of: engine.installer.installStates) { oldStates, newStates in
-            handleInstallStateChange(from: oldStates, to: newStates)
+            modeCoordinator.handleInstallStateChange(from: oldStates, to: newStates, engine: engine)
         }
         .onChange(of: engine.coordinator.sessionState) { _, newState in
-            handleRuntimeStateChange(newState)
+            modeCoordinator.handleRuntimeStateChange(newState, engine: engine)
         }
         .onDisappear {
-            topNoticeDismissTask?.cancel()
-            topNoticeDismissTask = nil
+            modeCoordinator.cancelTimers()
+            fileImportTask?.cancel()
+            fileImportTask = nil
         }
-        .fullScreenCover(isPresented: $showHistory) {
-            SessionHistorySheet(engine: engine)
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { modeCoordinator.showHistory },
+                set: { modeCoordinator.showHistory = $0 }
+            ),
+            onDismiss: {
+                if pendingOpenConfigurationsAfterHistoryDismiss {
+                    pendingOpenConfigurationsAfterHistoryDismiss = false
+                    modeCoordinator.showConfigurations = true
+                }
+            }
+        ) {
+            SessionHistorySheet(
+                engine: engine,
+                onOpenSettings: {
+                    pendingOpenConfigurationsAfterHistoryDismiss = true
+                }
+            )
         }
-        .fullScreenCover(isPresented: $showLiveMode) {
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { modeCoordinator.showLiveMode },
+                set: { modeCoordinator.showLiveMode = $0 }
+            )
+        ) {
             LiveModeView(
-                isPresented: $showLiveMode,
+                isPresented: Binding(
+                    get: { modeCoordinator.showLiveMode },
+                    set: { modeCoordinator.showLiveMode = $0 }
+                ),
                 inference: engine.inference,
                 catalog: engine.catalog,
                 userSystemPrompt: engine.config.systemPrompt
             )
         }
-        .fullScreenCover(isPresented: $showConfigurations, onDismiss: {
-            engine.loadSelectedModelIfInstalled()
-        }) {
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { modeCoordinator.showConfigurations },
+                set: { modeCoordinator.showConfigurations = $0 }
+            ),
+            onDismiss: {
+                engine.loadSelectedModelIfInstalled()
+            }
+        ) {
             ConfigurationsView(engine: engine)
         }
-        .sheet(isPresented: $showModelSwitcher) {
+        .sheet(
+            isPresented: Binding(
+                get: { modeCoordinator.showModelSwitcher },
+                set: { modeCoordinator.showModelSwitcher = $0 }
+            )
+        ) {
             ModelSwitcherSheet(engine: engine)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
     }
 
+    private func configureModeCoordinatorHooksIfNeeded() {
+        guard !didWireCoordinatorHooks else { return }
+        didWireCoordinatorHooks = true
+
+        modeCoordinator.refreshAudioPermission = {
+            audioCapture.refreshPermissionStatus()
+        }
+        modeCoordinator.stopAudioCapture = {
+            if isHoldRecording {
+                isHoldRecording = false
+                holdStartTask?.cancel()
+                holdStartTask = nil
+            }
+            if audioCapture.isCapturing {
+                _ = audioCapture.stopCapture()
+            }
+            _ = audioCapture.consumeLatestSnapshot()
+        }
+        modeCoordinator.dismissInputFocus = {
+            isInputFocused = false
+        }
+        modeCoordinator.isLiveLandRuntimeActive = {
+            liveLandRuntime.isRunning || liveLandRuntime.phase != .idle
+        }
+        modeCoordinator.startLiveLandRuntime = { activeEngine in
+            liveLandRuntime.onStatusChanged = nil
+            liveLandRuntime.onTranscriptChanged = nil
+            liveLandRuntime.onResultChanged = nil
+            liveLandRuntime.onDismissRequested = {
+                modeCoordinator.handleLiveLandDismissRequested()
+            }
+            await liveLandRuntime.start(agentEngine: activeEngine)
+        }
+        modeCoordinator.stopLiveLandRuntime = { endLiveActivity in
+            await liveLandRuntime.stop(endLiveActivity: endLiveActivity)
+        }
+        modeCoordinator.prepareLiveLandForBackground = {
+            liveLandRuntime.prepareForAppBackground()
+        }
+        modeCoordinator.restoreLiveLandForForeground = {
+            await liveLandRuntime.restoreRuntimeForForeground()
+        }
+    }
+
     private func refreshDisplayItems() {
-        let messages = engine.messages
-        let messageIDs = messages.map(\.id)
-
-        defer {
-            cachedDisplayMessageIDs = messageIDs
-        }
-
-        if let lastUserIndex = messages.lastIndex(where: { $0.role == .user }),
-           let cachedUserIndex = cachedDisplayMessageIDs.lastIndex(of: messages[lastUserIndex].id),
-           cachedUserIndex == lastUserIndex,
-           cachedDisplayMessageIDs.prefix(cachedUserIndex + 1).elementsEqual(messageIDs.prefix(lastUserIndex + 1)),
-           let displayCutIndex = cachedDisplayItems.lastIndex(where: { $0.id == messages[lastUserIndex].id }) {
-            let tailStart = messages.index(after: lastUserIndex)
-            let tailMessages = tailStart < messages.endIndex ? Array(messages[tailStart...]) : []
-            let tailItems = buildDisplayItems(
-                from: tailMessages,
-                isProcessing: engine.isProcessing
-            )
-            cachedDisplayItems = Array(cachedDisplayItems.prefix(displayCutIndex + 1)) + tailItems
-            return
-        }
-
-        cachedDisplayItems = buildDisplayItems(
-            from: engine.messages,
+        displayItemsUpdater.update(
+            messages: engine.messages,
             isProcessing: engine.isProcessing
         )
     }
@@ -287,7 +360,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var voiceModelPromptOverlay: some View {
-        if showVoiceModelPrompt {
+        if modeCoordinator.showVoiceModelPrompt {
             ZStack {
                 Color.black.opacity(0.42)
                     .ignoresSafeArea()
@@ -373,64 +446,51 @@ struct ContentView: View {
 
     private func dismissVoiceModelPrompt() {
         withAnimation(.easeInOut(duration: 0.16)) {
-            showVoiceModelPrompt = false
+            modeCoordinator.showVoiceModelPrompt = false
         }
     }
 
     func showVoiceModelsRequiredPrompt() {
         withAnimation(.easeInOut(duration: 0.16)) {
-            showVoiceModelPrompt = true
+            modeCoordinator.showVoiceModelPrompt = true
         }
     }
 
     // MARK: - 模型状态与能力门控
 
     var hasNoUsableModel: Bool {
-        if engine.isModelLoaded { return false }
-        let id = engine.config.selectedModelID
-        if engine.modelCanLoad(id) { return false }
-        if id.hasPrefix("remote::") { return false }
-        let state = engine.installer.installState(for: id)
-        return state != .downloaded && state != .bundled
+        modeCoordinator.hasNoUsableModel(engine: engine)
     }
 
     var selectedModelCanRun: Bool {
-        engine.modelCanLoad(engine.config.selectedModelID)
+        modeCoordinator.selectedModelCanRun(engine: engine)
     }
 
     var modelUnavailableNoticeText: String {
-        if let risk = engine.modelLoadRiskMessage(for: engine.config.selectedModelID) {
-            return risk
-        }
-        return hasNoUsableModel
-            ? tr("请先下载模型", "Download a model first", "先にモデルをダウンロード")
-            : tr("模型加载中，请稍候", "Model is loading, please wait", "モデルを読み込み中です")
+        modeCoordinator.modelUnavailableNoticeText(engine: engine)
     }
 
     var currentModelCapabilities: ModelCapabilities {
-        guard let desc = engine.availableModels.first(where: { $0.id == engine.config.selectedModelID }) else {
-            return ModelCapabilities()
-        }
-        return desc.capabilities
+        modeCoordinator.currentModelCapabilities(engine: engine)
     }
 
     var canEnterLiveMode: Bool {
-        engine.isModelReady && currentModelCapabilities.supportsLive && liveVoiceModelsReady
+        modeCoordinator.canEnterLiveMode(engine: engine)
     }
 
     var liveVoiceModelsReady: Bool {
-        LiveModelDefinition.isAvailable
+        modeCoordinator.liveVoiceModelsReady
     }
 
     var currentModelSupportsThinking: Bool {
-        currentModelCapabilities.supportsThinking
+        modeCoordinator.currentModelSupportsThinking(engine: engine)
     }
 
     var canCancelGeneration: Bool {
-        engine.isProcessing || engine.isModelGenerating
+        modeCoordinator.canCancelGeneration(engine: engine)
     }
 
-    // MARK: - 顶部提示与运行时协调
+    // MARK: - 顶部提示与实时对话入口
 
     func showTransientTopNotice(
         _ text: String,
@@ -438,262 +498,16 @@ struct ContentView: View {
         isWarning: Bool = false,
         durationNanoseconds: UInt64 = 2_800_000_000
     ) {
-        topNoticeDismissTask?.cancel()
-
-        let notice = TopStatusHint(
-            id: "notice-\(UUID().uuidString)",
-            text: text,
+        modeCoordinator.showTransientTopNotice(
+            text,
             symbolName: symbolName,
-            showsProgress: false,
-            isWarning: isWarning
+            isWarning: isWarning,
+            durationNanoseconds: durationNanoseconds
         )
-        transientTopNotice = notice
-
-        topNoticeDismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: durationNanoseconds)
-            guard !Task.isCancelled, transientTopNotice == notice else { return }
-            transientTopNotice = nil
-        }
     }
-
-    private func dismissTransientTopNotice() {
-        topNoticeDismissTask?.cancel()
-        topNoticeDismissTask = nil
-        transientTopNotice = nil
-    }
-
-    private func handleInstallStateChange(
-        from oldStates: [String: ModelInstallState],
-        to newStates: [String: ModelInstallState]
-    ) {
-        for (modelID, newState) in newStates where oldStates[modelID] != newState {
-            guard !newState.isTransientInstallState else { continue }
-            if newState == .downloaded || newState == .bundled {
-                loadInstalledSelectedModelIfNeeded(modelID)
-            }
-            if case .failed = newState {
-                showTransientTopNotice(
-                    tr("模型下载失败", "Model download failed", "モデルのダウンロードに失敗"),
-                    symbolName: "exclamationmark.circle",
-                    isWarning: true
-                )
-            }
-        }
-    }
-
-    private func loadInstalledSelectedModelIfNeeded(_ modelID: String) {
-        // 设置页打开时不抢跑加载大模型，等待关闭后再加载。
-        guard modelID == engine.config.selectedModelID,
-              !showConfigurations,
-              !engine.isModelLoaded else {
-            return
-        }
-
-        engine.loadSelectedModelIfInstalled(refreshInstallStates: false)
-    }
-
-    private func handleRuntimeStateChange(_ state: RuntimeSessionState) {
-        if case .failed = state {
-            showTransientTopNotice(
-                tr("模型加载失败", "Model load failed", "モデルの読み込みに失敗"),
-                symbolName: "exclamationmark.circle",
-                isWarning: true
-            )
-            return
-        }
-
-        if case .ready = state {
-            if pendingLiveLandEntryAfterModelLoad {
-                pendingLiveLandEntryAfterModelLoad = false
-                dismissTransientTopNotice()
-                enterLiveLand()
-                return
-            }
-            if pendingVoiceEntryAfterModelLoad {
-                pendingVoiceEntryAfterModelLoad = false
-                dismissTransientTopNotice()
-                enterLiveMode()
-                return
-            }
-        }
-    }
-
-    // MARK: - 实时对话与外链入口
 
     func enterLiveMode(showLoadingNotice: Bool = true) {
-        guard liveVoiceModelsReady else {
-            showVoiceModelsRequiredPrompt()
-            return
-        }
-        if canCancelGeneration {
-            showTransientTopNotice(
-                tr(
-                    "正在停止上一轮生成...",
-                    "Stopping the current response...",
-                    "前の応答を停止しています..."
-                ),
-                symbolName: "hourglass",
-                isWarning: true
-            )
-            Task { @MainActor in
-                let result = await engine.cancelActiveGenerationAndWait()
-                guard result.canStartNewRuntime else {
-                    showTransientTopNotice(
-                        tr(
-                            "上一轮生成仍在停止中，请稍后或重启 App 后再试。",
-                            "The previous response is still stopping. Try again shortly or restart the app.",
-                            "前の応答を停止中です。しばらくしてから、またはアプリ再起動後にお試しください。"
-                        ),
-                        symbolName: "exclamationmark.triangle",
-                        isWarning: true
-                    )
-                    return
-                }
-                enterLiveMode(showLoadingNotice: false)
-            }
-            return
-        }
-        guard engine.isModelReady else {
-            if selectedModelCanRun {
-                pendingVoiceEntryAfterModelLoad = true
-            }
-            if showLoadingNotice || hasNoUsableModel {
-                showTransientTopNotice(modelUnavailableNoticeText)
-            }
-            return
-        }
-        pendingVoiceEntryAfterModelLoad = false
-        guard currentModelCapabilities.supportsLive else {
-            showTransientTopNotice(tr("当前模型不支持 LIVE", "Current model does not support LIVE", "現在のモデルは LIVE に非対応"))
-            return
-        }
-        if let risk = engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive) {
-            showTransientTopNotice(risk, symbolName: "memorychip", isWarning: true)
-            return
-        }
-
-        stopLiveLand()
-        showLiveMode = true
-
-        if audioCapture.isCapturing {
-            _ = audioCapture.stopCapture()
-        }
-        _ = audioCapture.consumeLatestSnapshot()
-        isInputFocused = false
-        showAttachmentTray = false
-    }
-
-    private func enterLiveLand(showLoadingNotice: Bool = true) {
-        guard liveVoiceModelsReady else {
-            showVoiceModelsRequiredPrompt()
-            return
-        }
-        guard engine.isModelLoaded else {
-            if selectedModelCanRun {
-                pendingLiveLandEntryAfterModelLoad = true
-            }
-            if showLoadingNotice || hasNoUsableModel {
-                showTransientTopNotice(modelUnavailableNoticeText)
-            }
-            return
-        }
-        pendingLiveLandEntryAfterModelLoad = false
-        if canCancelGeneration {
-            showTransientTopNotice(
-                tr(
-                    "正在停止上一轮生成...",
-                    "Stopping the current response...",
-                    "前の応答を停止しています..."
-                ),
-                symbolName: "hourglass",
-                isWarning: true
-            )
-            Task { @MainActor in
-                let result = await engine.cancelActiveGenerationAndWait()
-                guard result.canStartNewRuntime else {
-                    showTransientTopNotice(
-                        tr(
-                            "上一轮生成仍在停止中，请稍后或重启 App 后再试。",
-                            "The previous response is still stopping. Try again shortly or restart the app.",
-                            "前の応答を停止中です。しばらくしてから、またはアプリ再起動後にお試しください。"
-                        ),
-                        symbolName: "exclamationmark.triangle",
-                        isWarning: true
-                    )
-                    return
-                }
-                enterLiveLand(showLoadingNotice: false)
-            }
-            return
-        }
-        if let risk = engine.runtimeMemoryRiskMessage(for: engine.config.selectedModelID, context: .enterLive) {
-            showTransientTopNotice(risk, symbolName: "memorychip", isWarning: true)
-            return
-        }
-        guard !showLiveLand else { return }
-
-        showLiveMode = false
-        showLiveLand = true
-
-        if audioCapture.isCapturing {
-            _ = audioCapture.stopCapture()
-        }
-        _ = audioCapture.consumeLatestSnapshot()
-        isInputFocused = false
-        showAttachmentTray = false
-
-        liveLandRuntime.onStatusChanged = nil
-        liveLandRuntime.onTranscriptChanged = nil
-        liveLandRuntime.onResultChanged = nil
-        liveLandRuntime.onDismissRequested = {
-            showLiveLand = false
-        }
-        Task {
-            await liveLandRuntime.start(agentEngine: engine)
-        }
-    }
-
-    private func stopLiveLand(endLiveActivity: Bool = true) {
-        guard showLiveLand else { return }
-        showLiveLand = false
-        Task {
-            await liveLandRuntime.stop(endLiveActivity: endLiveActivity)
-        }
-    }
-
-    private func handleExternalLaunchURL(_ url: URL) {
-        switch LiveLaunchRoute.parse(url) {
-        case .liveLand:
-            LiveLaunchRequestStore.requestLiveLandLaunch()
-            consumePendingLiveLandLaunchIfNeeded()
-        case .voice:
-            LiveLaunchRequestStore.requestVoiceLaunch()
-            consumePendingLiveLaunchIfNeeded()
-        case nil:
-            return
-        }
-    }
-
-    @discardableResult
-    private func consumePendingLiveLandLaunchIfNeeded() -> Bool {
-        guard LiveLaunchRequestStore.consumeLiveLandLaunchRequest() else { return false }
-        showHistory = false
-        showConfigurations = false
-        showModelSwitcher = false
-        showAttachmentTray = false
-        isVoiceInputMode = false
-        enterLiveLand(showLoadingNotice: false)
-        return true
-    }
-
-    @discardableResult
-    private func consumePendingLiveLaunchIfNeeded() -> Bool {
-        guard LiveLaunchRequestStore.consumeVoiceLaunchRequest() else { return false }
-        showHistory = false
-        showConfigurations = false
-        showModelSwitcher = false
-        showLiveLand = false
-        enterLiveMode(showLoadingNotice: false)
-        return true
+        configureModeCoordinatorHooksIfNeeded()
+        modeCoordinator.enterLiveMode(engine: engine, showLoadingNotice: showLoadingNotice)
     }
 }

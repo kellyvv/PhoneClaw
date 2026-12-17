@@ -139,6 +139,12 @@ extension WebTools {
     }
 
     static func clampedInt(_ value: Any?, defaultValue: Int, minValue: Int, maxValue: Int) -> Int {
+        if value is Bool {
+            return min(max(defaultValue, minValue), maxValue)
+        }
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return min(max(defaultValue, minValue), maxValue)
+        }
         let raw: Int
         if let intValue = value as? Int {
             raw = intValue
@@ -266,9 +272,14 @@ extension WebTools {
     }
 
 
-    static func searchResultRecencyBoost(_ result: SearchResult, window: WebFreshness.Window) -> Double {
+    static func searchResultRecencyBoost(
+        _ result: SearchResult,
+        window: WebFreshness.Window,
+        now: Date = Date()
+    ) -> Double {
         WebFreshness.recencyBoost(
             publishedAt: result.publishedAt ?? "\(result.title)\n\(result.snippet)",
+            now: now,
             window: window,
             maxBoost: 100
         )
@@ -286,10 +297,11 @@ extension WebTools {
     static func hasEnoughFreshResults(
         _ results: [SearchResult],
         maxResults: Int,
-        window: WebFreshness.Window
+        window: WebFreshness.Window,
+        now: Date = Date()
     ) -> Bool {
         let unique = uniqueResults(results)
-        let fresh = freshnessFilteredSearchResults(unique, window: window, now: Date())
+        let fresh = freshnessFilteredSearchResults(unique, window: window, now: now)
         return fresh.count >= maxResults
     }
 

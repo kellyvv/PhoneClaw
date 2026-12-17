@@ -6,13 +6,11 @@ struct SessionHistorySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var engine: AgentEngine
+    var onOpenSettings: (() -> Void)? = nil
     @State private var showSettings = false
 
     private var dateFormatter: RelativeDateTimeFormatter {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: LanguageService.shared.current.isJapanese ? "ja" : (LanguageService.shared.current.isChinese ? "zh-Hans" : "en"))
-        formatter.unitsStyle = .short
-        return formatter
+        SessionRelativeDateFormatterCache.shared.formatter()
     }
 
     var body: some View {
@@ -63,6 +61,7 @@ struct SessionHistorySheet: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("pc.history.close")
 
             Spacer()
 
@@ -70,11 +69,17 @@ struct SessionHistorySheet: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
                 .opacity(0.72)
+                .accessibilityIdentifier("pc.history.title")
 
             Spacer()
 
             Button {
-                showSettings = true
+                if let onOpenSettings {
+                    dismiss()
+                    onOpenSettings()
+                } else {
+                    showSettings = true
+                }
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: UIScale.gearIconSize, weight: .regular))
@@ -88,6 +93,7 @@ struct SessionHistorySheet: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(tr("设置", "Settings", "設定")))
+            .accessibilityIdentifier("pc.history.settings")
         }
         .padding(.horizontal, Theme.inputPadH)
         .padding(.vertical, 10)
@@ -97,7 +103,7 @@ struct SessionHistorySheet: View {
         List {
             ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
                 VStack(spacing: 0) {
-                    sessionRow(session)
+                    sessionRow(session, index: index)
 
                     if index < sessions.count - 1 {
                         Rectangle()
@@ -135,7 +141,7 @@ struct SessionHistorySheet: View {
         .environment(\.defaultMinListRowHeight, 0)
     }
 
-    private func sessionRow(_ session: ChatSessionSummary) -> some View {
+    private func sessionRow(_ session: ChatSessionSummary, index: Int) -> some View {
         Button {
             engine.loadSession(id: session.id)
             dismiss()
@@ -175,6 +181,7 @@ struct SessionHistorySheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("pc.history.row.\(index)")
     }
 
     private var emptyState: some View {
@@ -192,6 +199,7 @@ struct SessionHistorySheet: View {
                     .foregroundStyle(Theme.accentMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("pc.history.emptyNewChat")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 34)

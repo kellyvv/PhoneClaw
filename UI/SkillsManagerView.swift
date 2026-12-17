@@ -17,15 +17,18 @@ struct SkillsManagerView: View {
             VStack(spacing: 0) {
                 topBar
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 34) {
-                        heroSection
-                        skillsList
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 34) {
+                            heroSection
+                            skillsList(scrollProxy: scrollProxy)
+                        }
+                        .padding(.horizontal, 34)
+                        .padding(.bottom, 36)
                     }
-                    .padding(.horizontal, 34)
-                    .padding(.bottom, 36)
+                    .scrollIndicators(.hidden)
+                    .accessibilityIdentifier("pc.skills.scrollView")
                 }
-                .scrollIndicators(.hidden)
 
                 bottomBar
             }
@@ -64,12 +67,14 @@ struct SkillsManagerView: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("pc.skills.close")
 
             Spacer()
 
             Text(tr("技能", "Skills", "スキル"))
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(SkillsStyle.muted)
+                .accessibilityIdentifier("pc.skills.title")
 
             Spacer()
 
@@ -90,6 +95,7 @@ struct SkillsManagerView: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("pc.skills.reload")
         }
         .padding(.horizontal, Theme.inputPadH)
         .padding(.vertical, 10)
@@ -125,7 +131,7 @@ struct SkillsManagerView: View {
         return tr("共 \(total) 项技能", "\(total) skills total", "スキル \(total) 件")
     }
 
-    private var skillsList: some View {
+    private func skillsList(scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 12) {
                 labelWithInfo(tr("技能", "Skills", "スキル"), topic: .skills)
@@ -151,26 +157,34 @@ struct SkillsManagerView: View {
                 .accessibilityLabel(Text(tr("批量操作", "Bulk Actions", "一括操作")))
             }
 
+            let entries = engine.skillEntries
             VStack(spacing: 0) {
-                ForEach(engine.skillEntries.indices, id: \.self) { i in
+                ForEach(entries) { entry in
                     SkillDetailCard(
-                        entry: $engine.skillEntries[i],
-                        isExpanded: expandedSkills.contains(engine.skillEntries[i].id),
-                        onToggleExpand: { toggleExpand(engine.skillEntries[i].id) },
+                        entry: entry,
+                        isExpanded: expandedSkills.contains(entry.id),
+                        onToggleExpand: { toggleExpand(entry.id) },
                         onEnabledChange: { enabled in
-                            engine.setSkill(id: engine.skillEntries[i].id, enabled: enabled)
+                            engine.setSkill(id: entry.id, enabled: enabled)
+                        },
+                        onBeginEditing: {
+                            DispatchQueue.main.async {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    scrollProxy.scrollTo("pc.skills.card.\(entry.id).source", anchor: .top)
+                                }
+                            }
                         },
                         onSave: { content in
-                            try engine.skillRegistry.saveSkill(skillId: engine.skillEntries[i].id, content: content)
+                            try engine.skillRegistry.saveSkill(skillId: entry.id, content: content)
                             engine.loadSkillEntries()
                         }
                     )
 
-                    if i < engine.skillEntries.count - 1 {
+                    if entry.id != entries.last?.id {
                         Rectangle()
                             .fill(SkillsStyle.hairline)
                             .frame(height: 1)
-                            .padding(.vertical, expandedSkills.contains(engine.skillEntries[i].id) ? 14 : 12)
+                            .padding(.vertical, expandedSkills.contains(entry.id) ? 14 : 12)
                     }
                 }
             }
@@ -239,10 +253,11 @@ struct SkillsManagerView: View {
 // MARK: - 单个 Skill 详情卡片（三层架构展示 + 编辑）
 
 struct SkillDetailCard: View {
-    @Binding var entry: SkillEntry
+    let entry: SkillEntry
     let isExpanded: Bool
     let onToggleExpand: () -> Void
     let onEnabledChange: (Bool) -> Void
+    var onBeginEditing: () -> Void = {}
     let onSave: (String) throws -> Void
 
     @State private var isEditing = false
@@ -287,6 +302,7 @@ struct SkillDetailCard: View {
                     Text(entry.name)
                         .font(.system(size: 15, weight: entry.isEnabled ? .medium : .regular))
                         .foregroundStyle(entry.isEnabled ? SkillsStyle.ink : SkillsStyle.secondary)
+                        .accessibilityIdentifier("pc.skills.card.\(entry.id).header")
                     Text(entry.description)
                         .font(.system(size: 11))
                         .foregroundStyle(SkillsStyle.tertiary)
@@ -440,9 +456,12 @@ struct SkillDetailCard: View {
                             if isEditing {
                                 Button(tr("取消", "Cancel", "キャンセル")) {
                                     isEditing = false
+                                    saveError = nil
+                                    editText = rawContent
                                 }
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(SkillsStyle.tertiary)
+                                .accessibilityIdentifier("pc.skills.card.\(entry.id).cancel")
 
                                 Button {
                                     do {
@@ -470,11 +489,15 @@ struct SkillDetailCard: View {
                                     .padding(.vertical, 4)
                                     .background(SkillsStyle.primary, in: Capsule())
                                 }
+                                .accessibilityIdentifier("pc.skills.card.\(entry.id).save")
                             } else {
                                 Button {
                                     editText = rawContent
+                                    saveError = nil
+                                    saveFlash = false
                                     isEditing = true
                                     showSource = true
+                                    onBeginEditing()
                                 } label: {
                                     HStack(spacing: 3) {
                                         Image(systemName: "pencil")
@@ -484,9 +507,9 @@ struct SkillDetailCard: View {
                                     }
                                     .foregroundStyle(SkillsStyle.ink)
                                 }
+                                .accessibilityIdentifier("pc.skills.card.\(entry.id).edit")
 
                                 Button {
-                                    if !showSource { editText = rawContent }
                                     showSource.toggle()
                                 } label: {
                                     HStack(spacing: 3) {
@@ -497,6 +520,7 @@ struct SkillDetailCard: View {
                                     }
                                     .foregroundStyle(SkillsStyle.secondary)
                                 }
+                                .accessibilityIdentifier("pc.skills.card.\(entry.id).view")
                             }
                         }
 
@@ -519,6 +543,7 @@ struct SkillDetailCard: View {
                                 Text(saveError)
                                     .font(.system(size: 11, weight: .regular))
                                     .lineLimit(2)
+                                    .accessibilityIdentifier("pc.skills.card.\(entry.id).saveError")
                             }
                             .foregroundStyle(SkillsStyle.danger)
                             .transition(.opacity)
@@ -537,9 +562,10 @@ struct SkillDetailCard: View {
                                         RoundedRectangle(cornerRadius: 8)
                                             .strokeBorder(SkillsStyle.hairline, lineWidth: 1)
                                     )
+                                    .accessibilityIdentifier("pc.skills.card.\(entry.id).editor")
                             } else {
                                 ScrollView {
-                                    Text(editText)
+                                    Text(rawContent)
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(SkillsStyle.secondary)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -551,6 +577,8 @@ struct SkillDetailCard: View {
                             }
                         }
                     }
+                    .padding(.top, 6)
+                    .id("pc.skills.card.\(entry.id).source")
                 }
                 .padding(.top, 14)
             }
@@ -558,6 +586,14 @@ struct SkillDetailCard: View {
         .opacity(entry.isEnabled ? 1.0 : 0.6)
         .animation(.easeInOut(duration: 0.2), value: entry.isEnabled)
         .animation(.easeInOut(duration: 0.3), value: saveFlash)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pc.skills.card.\(entry.id)")
+        .onChange(of: entry.filePath) { _, _ in
+            if !isEditing {
+                editText = rawContent
+                saveError = nil
+            }
+        }
     }
 }
 

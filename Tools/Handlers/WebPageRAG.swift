@@ -82,7 +82,8 @@ extension WebTools {
         plan: SearchPlan,
         fetchedAt: String,
         results: [SearchResult],
-        window: WebFreshness.Window
+        window: WebFreshness.Window,
+        now: Date = Date()
     ) async -> WebRAGPack {
         // Relevance matches against the cleaned search query (no command words),
         // not the raw question. Freshness uses the raw question (handled upstream
@@ -108,7 +109,8 @@ extension WebTools {
         let rankedChunks = rankEvidenceChunks(
             snippetChunks + documentChunks,
             originalQuery: relevanceQuery,
-            window: window
+            window: window,
+            now: now
         )
         // Diversify across sources so one dense aggregator page can't monopolize
         // the pack. A small model turns a diverse set of distinct items into
@@ -178,11 +180,14 @@ extension WebTools {
         results: [SearchResult],
         fetchedAt: String
     ) async -> (documents: [SearchDocument], failedCount: Int) {
-        await withTaskGroup(of: SearchDocument?.self) { group in
+        guard !Task.isCancelled else { return ([], 0) }
+        return await withTaskGroup(of: SearchDocument?.self) { group in
             for (index, result) in results.enumerated() {
+                guard !Task.isCancelled else { break }
                 guard let url = URL(string: result.url),
                       isAllowedExternalWebURL(url) else { continue }
                 group.addTask {
+                    guard !Task.isCancelled else { return nil }
                     do {
                         let fetched = try await fetchReadablePage(url: httpsUpgradedURLIfNeeded(url), maxCharacters: 9_000)
                         let content = fetched.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -287,7 +292,8 @@ extension WebTools {
     static func rankEvidenceChunks(
         _ chunks: [EvidenceChunk],
         originalQuery: String,
-        window: WebFreshness.Window
+        window: WebFreshness.Window,
+        now: Date = Date()
     ) -> [EvidenceChunk] {
         let concepts = significantQueryConcepts(originalQuery)
         let scored = chunks.compactMap { chunk -> EvidenceChunk? in
@@ -302,6 +308,7 @@ extension WebTools {
             if window != .none {
                 score += WebFreshness.recencyBoost(
                     publishedAt: chunk.publishedAt ?? "\(chunk.title)\n\(chunk.text)",
+                    now: now,
                     window: window,
                     maxBoost: 60
                 )
@@ -414,25 +421,33 @@ extension WebTools {
         return needsFetchCount <= 1 && directCount >= max(2, totalCount - 1)
     }
 
-    static func searchResultSort(_ lhs: SearchResult, _ rhs: SearchResult, query: String) -> Bool {
+    static func searchResultSort(
+        _ lhs: SearchResult,
+        _ rhs: SearchResult,
+        query: String,
+        now: Date = Date()
+    ) -> Bool {
         let lhsRelevant = searchResultMatchesQuery(lhs, query: query)
         let rhsRelevant = searchResultMatchesQuery(rhs, query: query)
         if lhsRelevant != rhsRelevant { return lhsRelevant }
 
-        // For time-sensitive queries, prefer the fresher result by parsed publish
-        // date (graded), but only when the gap is meaningful — otherwise fall
-        // through to evidence-quality priority.
+        // For time-sensitive queries, quantize recency boost into deterministic
+        // discrete buckets against a single `now` timestamp so the comparator
+        // satisfies strict weak ordering (irreflexive, antisymmetric, transitive)
+        // while tiny recency differences still fall through to evidence priority.
         let window = WebFreshness.window(for: query)
         if window != .none {
-            let lhsRecency = searchResultRecencyBoost(lhs, window: window)
-            let rhsRecency = searchResultRecencyBoost(rhs, window: window)
-            if abs(lhsRecency - rhsRecency) > 0.5 { return lhsRecency > rhsRecency }
+            let lhsBucket = Int((searchResultRecencyBoost(lhs, window: window, now: now) / 2.0).rounded(.down))
+            let rhsBucket = Int((searchResultRecencyBoost(rhs, window: window, now: now) / 2.0).rounded(.down))
+            if lhsBucket != rhsBucket { return lhsBucket > rhsBucket }
         }
 
         let lhsRank = searchResultPriority(lhs)
         let rhsRank = searchResultPriority(rhs)
         if lhsRank != rhsRank { return lhsRank < rhsRank }
-        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        let titleOrder = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+        if titleOrder != .orderedSame { return titleOrder == .orderedAscending }
+        return lhs.url.localizedCaseInsensitiveCompare(rhs.url) == .orderedAscending
     }
 
 
