@@ -3,6 +3,9 @@ import Foundation
 import PhoneClawCore
 
 enum ContactsTools {
+    /// Shipping iOS builds do not request Apple's restricted `com.apple.developer.contacts.notes` entitlement.
+    static let supportsContactNotesEntitlement = false
+
     private static let contactsContract = PhoneGroundToolContract(
         evidenceTypes: [.contacts],
         answerContract: .none,
@@ -398,7 +401,7 @@ enum ContactsTools {
     // 约定:
     // - 业务失败不抛出, 统一返回 CanonicalToolResult(success: false, ...)
     // - 系统失败才 throw, 由上层 ToolChain / Planner 的 catch 统一兜底
-    private static func upsertCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
+    static func upsertCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
         guard let rawName = args["name"] as? String else {
             return contactsFailure(
                 summary: tr("联系人叫什么名字?", "What is the contact's name?", "連絡先の名前は何ですか?"),
@@ -519,8 +522,16 @@ enum ContactsTools {
                 ]
             }
         }
+        var notesOmitted = false
         if let notes, !notes.isEmpty {
-            mutableContact.note = notes
+            // iOS 13+ restricts writing CNContact.note unless the app holds Apple's special
+            // com.apple.developer.contacts.notes entitlement; mutating it without the entitlement
+            // fails CNSaveRequest with CNErrorCodeUnauthorized on real devices.
+            if Self.supportsContactNotesEntitlement {
+                mutableContact.note = notes
+            } else {
+                notesOmitted = true
+            }
         }
 
         if let override = storeOverride {
@@ -540,22 +551,33 @@ enum ContactsTools {
         }
 
         let summary: String = {
+            let base: String
             if action == "updated" {
-                return tr("已更新联系人\u{201C}\(name)\u{201D}。", "Updated contact \u{201C}\(name)\u{201D}.", "連絡先\u{201C}\(name)\u{201D}を更新しました。")
+                base = tr("已更新联系人\u{201C}\(name)\u{201D}。", "Updated contact \u{201C}\(name)\u{201D}.", "連絡先\u{201C}\(name)\u{201D}を更新しました。")
             } else {
-                return tr("已创建联系人\u{201C}\(name)\u{201D}。", "Created contact \u{201C}\(name)\u{201D}.", "連絡先\u{201C}\(name)\u{201D}を作成しました。")
+                base = tr("已创建联系人\u{201C}\(name)\u{201D}。", "Created contact \u{201C}\(name)\u{201D}.", "連絡先\u{201C}\(name)\u{201D}を作成しました。")
             }
+            guard notesOmitted else { return base }
+            return base + tr(
+                "（iOS 限制第三方应用写入联系人备注，已保存其余信息。）",
+                " (iOS restricts third-party apps from writing contact notes; all other fields were saved.)",
+                "（iOS の制限により連絡先メモは保存できませんが、その他の項目は保存しました。）"
+            )
         }()
+        var extras: [String: Any] = [
+            "action": action,
+            "name": name,
+            "phone": phone.map(ContactsTools.displayPhoneNumber) ?? "",
+            "company": company ?? "",
+            "email": email ?? "",
+            "notes": notesOmitted ? "" : (notes ?? "")
+        ]
+        if notesOmitted {
+            extras["notes_omitted"] = true
+        }
         let detail = successPayload(
             result: summary,
-            extras: [
-                "action": action,
-                "name": name,
-                "phone": phone.map(ContactsTools.displayPhoneNumber) ?? "",
-                "company": company ?? "",
-                "email": email ?? "",
-                "notes": notes ?? ""
-            ]
+            extras: extras
         )
         return CanonicalToolResult(success: true, summary: summary, detail: detail)
         #endif

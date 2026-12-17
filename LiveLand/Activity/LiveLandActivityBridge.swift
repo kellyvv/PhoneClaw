@@ -40,9 +40,10 @@ actor LiveLandActivityBridge {
 
     func startSession(
         headline: String = "PhoneClaw LIVE",
-        detail: String = "正在启动",
+        detail: String? = nil,
         entryPoint: String = "liveLand"
     ) async {
+        let resolvedDetail = detail ?? tr("正在启动", "Starting", "起動中")
         #if canImport(ActivityKit)
         guard #available(iOS 16.2, *) else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
@@ -50,7 +51,7 @@ actor LiveLandActivityBridge {
         self.entryPoint = entryPoint
         await endExistingActivitiesBeforeRequest(
             headline: headline,
-            detail: detail,
+            detail: resolvedDetail,
             entryPoint: entryPoint
         )
 
@@ -58,7 +59,7 @@ actor LiveLandActivityBridge {
         let state = LiveLandActivityAttributes.ContentState(
             phase: "starting",
             headline: headline,
-            detail: detail,
+            detail: resolvedDetail,
             entryPoint: entryPoint,
             skillID: nil,
             skillName: nil,
@@ -263,16 +264,17 @@ actor LiveLandActivityBridge {
 
     func endSession(
         headline: String = "PhoneClaw LIVE",
-        detail: String = "已结束",
+        detail: String? = nil,
         entryPoint: String? = nil
     ) async {
+        let resolvedDetail = detail ?? tr("已结束", "Ended", "終了")
         #if canImport(ActivityKit)
         guard #available(iOS 16.2, *) else { return }
 
         let finalState = LiveLandActivityAttributes.ContentState(
             phase: "ended",
             headline: headline,
-            detail: detail,
+            detail: resolvedDetail,
             entryPoint: entryPoint ?? self.entryPoint,
             skillID: nil,
             skillName: nil,

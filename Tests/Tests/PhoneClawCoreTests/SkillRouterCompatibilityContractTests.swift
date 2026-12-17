@@ -771,6 +771,44 @@ final class SkillRouterCompatibilityContractTests: XCTestCase {
         XCTAssertEqual(failedResultModel.resultHeadline, "- 今天无日程")
         XCTAssertEqual(failedResultModel.resultPlainText, "今天无日程")
         XCTAssertEqual(failedResultModel.resultAccessibilityText, "未完成，今天无日程")
+
+        // English & Japanese Dynamic Island localization regression checks
+        let enSkill = LiveIslandPresentationModel(
+            state: LiveIslandStateSnapshot(
+                phase: "searching",
+                detail: "",
+                skillID: "web-search",
+                toolName: "web-search"
+            ),
+            languageCode: "en-US"
+        )
+        XCTAssertEqual(enSkill.skillStatusText, "Searching")
+        XCTAssertEqual(enSkill.moodText, "Searching")
+
+        let enFailed = LiveIslandPresentationModel(
+            state: LiveIslandStateSnapshot(
+                phase: "result",
+                headline: "",
+                detail: "Summary\n- No events today\nSource: Local Calendar",
+                success: false
+            ),
+            languageCode: "en-US"
+        )
+        XCTAssertEqual(enFailed.moodText, "Incomplete")
+        XCTAssertEqual(enFailed.resultPlainText, "No events today")
+        XCTAssertEqual(enFailed.resultAccessibilityText, "Incomplete, No events today")
+
+        let jaFallback = LiveIslandPresentationModel(
+            state: LiveIslandStateSnapshot(phase: "result", headline: "", detail: "", success: true),
+            languageCode: "ja-JP"
+        )
+        XCTAssertEqual(jaFallback.moodText, "結果")
+        XCTAssertEqual(jaFallback.resultPlainText, "結果の準備ができました")
+
+        XCTAssertEqual(
+            LiveLandSkillPromptPolicy.formatResultDialog("Network error", success: false, incompletePrefix: "Incomplete"),
+            "Incomplete\nNetwork error"
+        )
     }
 
     func testLiveLandPreBackgroundBackendPolicyNeverPromotesCPUWithVisionGPU() {

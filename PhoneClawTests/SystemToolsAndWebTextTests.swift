@@ -634,4 +634,40 @@ final class SystemToolsAndWebTextTests: XCTestCase {
         XCTAssertTrue(explicitReq.hasExplicitDays)
         XCTAssertEqual(explicitReq.days, 14)
     }
+
+    func testContactsUpsertOmitsNotesWithoutRestrictedEntitlement() async throws {
+        var addedContact: CNMutableContact?
+        let previousPermissionOverride = ToolRegistry.shared.permissionRequestOverride
+        ToolRegistry.shared.permissionRequestOverride = { _ in true }
+        ContactsTools.storeOverride = ContactsTools.StoreOverride(
+            contactsByPhone: { _ in [] },
+            contactsByIdentifier: { _ in [] },
+            allContacts: { [] },
+            addContact: { contact in addedContact = contact },
+            updateContact: { _ in XCTFail("Expected addContact, not updateContact") },
+            deleteContact: { _ in }
+        )
+        defer {
+            ContactsTools.storeOverride = nil
+            ToolRegistry.shared.permissionRequestOverride = previousPermissionOverride
+        }
+
+        let result = try await ContactsTools.upsertCanonical([
+            "name": "Alex Chen",
+            "phone": "13800138000",
+            "company": "PhoneClaw",
+            "notes": "VIP client"
+        ])
+
+        XCTAssertTrue(result.success)
+        let saved = try XCTUnwrap(addedContact)
+        XCTAssertEqual(saved.givenName, "Alex Chen")
+        XCTAssertEqual(saved.organizationName, "PhoneClaw")
+        XCTAssertEqual(saved.note, "", "Must not mutate CNMutableContact.note without com.apple.developer.contacts.notes entitlement")
+
+        let data = try XCTUnwrap(result.detail.data(using: .utf8))
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(json["notes"] as? String, "")
+        XCTAssertEqual(json["notes_omitted"] as? Bool, true)
+    }
 }

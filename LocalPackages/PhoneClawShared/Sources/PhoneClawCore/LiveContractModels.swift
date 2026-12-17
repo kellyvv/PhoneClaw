@@ -95,16 +95,22 @@ public enum LiveLandSkillPromptPolicy {
         return max(0, minimumDwellSeconds - now.timeIntervalSince(visibleStartedAt))
     }
 
-    public static func formatResultDialog(_ dialog: String, success: Bool) -> String {
+    public static func formatResultDialog(
+        _ dialog: String,
+        success: Bool,
+        incompletePrefix: String = "未完成"
+    ) -> String {
         let normalized = dialog
             .replacingOccurrences(of: "\n\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !success else { return normalized }
-        guard !normalized.isEmpty else { return "未完成" }
-        if normalized == "未完成" || normalized.hasPrefix("未完成\n") {
+        let prefix = incompletePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPrefix = prefix.isEmpty ? "未完成" : prefix
+        guard !normalized.isEmpty else { return resolvedPrefix }
+        if normalized == resolvedPrefix || normalized.hasPrefix("\(resolvedPrefix)\n") {
             return normalized
         }
-        return "未完成\n\(normalized)"
+        return "\(resolvedPrefix)\n\(normalized)"
     }
 
     /// 切入后台前判定是否需要登记回前台待恢复的 GPU 主后端：

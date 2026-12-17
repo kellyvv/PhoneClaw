@@ -146,27 +146,30 @@ for fw in "$APP/Frameworks"/*.framework; do
         WARNINGS=$((WARNINGS + 1))
     fi
 
-    # MinimumOSVersion
+    # MinimumOSVersion: 嵌入式 framework 不得高于主 App 的 MinimumOSVersion (ITMS-90208)
     FW_MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$PLIST" 2>/dev/null || echo "?")
     echo "  $FW_NAME: MinOS=$FW_MIN_OS, PkgType=$PKG_TYPE"
 
-    # MinOS 不能低于主 App
     if [ -n "$MAIN_MIN_OS" ] && [ "$FW_MIN_OS" != "?" ]; then
-        # 简单版本比较（只比较 major.minor）
-        if python3 -c "
-from packaging.version import Version
+        if python3 - "$FW_MIN_OS" "$MAIN_MIN_OS" <<'PY'
 import sys
-try:
-    if Version('$FW_MIN_OS') < Version('$MAIN_MIN_OS'):
-        sys.exit(1)
-except:
-    pass
-sys.exit(0)
-" 2>/dev/null; then
-            : # OK
+def parse_ver(v):
+    parts = []
+    for p in v.strip().split("."):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            parts.append(0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+sys.exit(1 if parse_ver(sys.argv[1]) > parse_ver(sys.argv[2]) else 0)
+PY
+        then
+            : # OK (FW_MIN_OS <= MAIN_MIN_OS)
         else
-            echo "  ⚠️  $FW_NAME MinOS ($FW_MIN_OS) < main App MinOS ($MAIN_MIN_OS)"
-            WARNINGS=$((WARNINGS + 1))
+            echo "  ❌ $FW_NAME MinOS ($FW_MIN_OS) > main App MinOS ($MAIN_MIN_OS) [ITMS-90208]"
+            ERRORS=$((ERRORS + 1))
         fi
     fi
 done
@@ -266,8 +269,8 @@ else
 fi
 echo ""
 
-# ── Check 8: ITSAppUsesNonExemptEncryption ────────────
-echo "--- [S1] Export compliance ---"
+# ── Check 8: ITSAppUsesNonExemptEncryption + Privacy Manifest + Info.plist 合规 ─
+echo "--- [S1] Export compliance, PrivacyInfo & Info.plist ---"
 ENCRYPTION=$(/usr/libexec/PlistBuddy -c "Print :ITSAppUsesNonExemptEncryption" "$APP/Info.plist" 2>/dev/null || echo "")
 if [ "$ENCRYPTION" = "false" ]; then
     echo "✅ ITSAppUsesNonExemptEncryption = false"
@@ -278,18 +281,108 @@ else
     echo "❌ ITSAppUsesNonExemptEncryption = $ENCRYPTION (should be false)"
     ERRORS=$((ERRORS + 1))
 fi
+
+MAIN_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" 2>/dev/null || echo "")
+MAIN_BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist" 2>/dev/null || echo "")
+echo "  Main Version: ${MAIN_SHORT_VER:-?} (${MAIN_BUILD_VER:-?})"
+
+if [ -f "$APP/PrivacyInfo.xcprivacy" ] && plutil -lint "$APP/PrivacyInfo.xcprivacy" >/dev/null 2>&1; then
+    echo "✅ Main app PrivacyInfo.xcprivacy present & valid"
+else
+    echo "❌ Main app PrivacyInfo.xcprivacy missing or invalid"
+    ERRORS=$((ERRORS + 1))
+fi
+
+FILE_SHARING=$(/usr/libexec/PlistBuddy -c "Print :UIFileSharingEnabled" "$APP/Info.plist" 2>/dev/null || echo "")
+OPEN_IN_PLACE=$(/usr/libexec/PlistBuddy -c "Print :LSSupportsOpeningDocumentsInPlace" "$APP/Info.plist" 2>/dev/null || echo "")
+if [ "$FILE_SHARING" = "true" ] || [ "$OPEN_IN_PLACE" = "true" ]; then
+    echo "⚠️  UIFileSharingEnabled=${FILE_SHARING:-unset} / LSSupportsOpeningDocumentsInPlace=${OPEN_IN_PLACE:-unset} exposes Documents/models/ in Files app"
+    WARNINGS=$((WARNINGS + 1))
+else
+    echo "✅ Documents file sharing disabled (models directory protected)"
+fi
 echo ""
 
-# ── Check 9: Code signature ──────────────────────────
+# ── Check 9: PlugIns/*.appex 扩展完整性与签名 ──────────
+echo "--- [E1] App Extensions (PlugIns/*.appex) ---"
+APPEX_COUNT=0
+for appex in "$APP/PlugIns"/*.appex; do
+    [ -d "$appex" ] || continue
+    APPEX_COUNT=$((APPEX_COUNT + 1))
+    APPEX_NAME=$(basename "$appex")
+    APPEX_PLIST="$appex/Info.plist"
+    if [ ! -f "$APPEX_PLIST" ]; then
+        echo "❌ $APPEX_NAME: missing Info.plist"
+        ERRORS=$((ERRORS + 1))
+        continue
+    fi
+    APPEX_MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APPEX_PLIST" 2>/dev/null || echo "?")
+    APPEX_SHORT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APPEX_PLIST" 2>/dev/null || echo "?")
+    APPEX_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APPEX_PLIST" 2>/dev/null || echo "?")
+    echo "  $APPEX_NAME: Version=$APPEX_SHORT ($APPEX_BUILD), MinOS=$APPEX_MIN_OS"
+
+    if [ -n "$MAIN_SHORT_VER" ] && [ "$APPEX_SHORT" != "$MAIN_SHORT_VER" ]; then
+        echo "  ❌ $APPEX_NAME CFBundleShortVersionString ($APPEX_SHORT) != main app ($MAIN_SHORT_VER)"
+        ERRORS=$((ERRORS + 1))
+    fi
+    if [ -n "$MAIN_BUILD_VER" ] && [ "$APPEX_BUILD" != "$MAIN_BUILD_VER" ]; then
+        echo "  ❌ $APPEX_NAME CFBundleVersion ($APPEX_BUILD) != main app ($MAIN_BUILD_VER)"
+        ERRORS=$((ERRORS + 1))
+    fi
+    if [ -n "$MAIN_MIN_OS" ] && [ "$APPEX_MIN_OS" != "?" ]; then
+        if ! python3 - "$APPEX_MIN_OS" "$MAIN_MIN_OS" <<'PY'
+import sys
+def parse_ver(v):
+    parts = [int(p) if p.isdigit() else 0 for p in v.strip().split(".")]
+    return tuple((parts + [0, 0, 0])[:3])
+sys.exit(1 if parse_ver(sys.argv[1]) > parse_ver(sys.argv[2]) else 0)
+PY
+        then
+            echo "  ❌ $APPEX_NAME MinOS ($APPEX_MIN_OS) > main App MinOS ($MAIN_MIN_OS)"
+            ERRORS=$((ERRORS + 1))
+        fi
+    fi
+    APPEX_SWIFT=$(find "$appex" -name "libswift*.dylib" 2>/dev/null || true)
+    if [ -n "$APPEX_SWIFT" ]; then
+        echo "  ❌ $APPEX_NAME embeds libswift*.dylib (ITMS-90205/90206):"
+        echo "$APPEX_SWIFT" | sed 's/^/    /'
+        ERRORS=$((ERRORS + 1))
+    fi
+    if [ -f "$appex/PrivacyInfo.xcprivacy" ] && plutil -lint "$appex/PrivacyInfo.xcprivacy" >/dev/null 2>&1; then
+        echo "  ✅ $APPEX_NAME PrivacyInfo.xcprivacy present & valid"
+    else
+        echo "  ⚠️  $APPEX_NAME PrivacyInfo.xcprivacy missing or invalid"
+        WARNINGS=$((WARNINGS + 1))
+    fi
+    if ! codesign -vvv "$appex" >/dev/null 2>&1; then
+        echo "  ❌ $APPEX_NAME invalid code signature"
+        ERRORS=$((ERRORS + 1))
+    else
+        echo "  ✅ $APPEX_NAME code signature valid"
+    fi
+done
+if [ "$APPEX_COUNT" -eq 0 ]; then
+    echo "ℹ️  No app extensions found"
+fi
+echo ""
+
+# ── Check 10: Code signature ─────────────────────────
 echo "--- [S2/S3] Code signature ---"
-codesign -vvv "$APP" 2>&1 | head -5
+if CODESIGN_OUT=$(codesign -vvv "$APP" 2>&1); then
+    printf "%s\n" "$CODESIGN_OUT" | sed -n '1,5p'
+    echo "✅ Main app code signature valid"
+else
+    printf "%s\n" "$CODESIGN_OUT" | sed -n '1,10p'
+    echo "❌ Main app code signature invalid"
+    ERRORS=$((ERRORS + 1))
+fi
 echo ""
 
 # 检查每个 embedded framework 的签名
 UNSIGNED_FW=""
 for fw in "$APP/Frameworks"/*.framework; do
     [ -d "$fw" ] || continue
-    if ! codesign -vvv "$fw" 2>/dev/null; then
+    if ! codesign -vvv "$fw" >/dev/null 2>&1; then
         UNSIGNED_FW="${UNSIGNED_FW}  $(basename "$fw")\n"
     fi
 done
@@ -302,7 +395,7 @@ else
 fi
 echo ""
 
-# ── Check 10: SwiftSupport ───────────────────────────
+# ── Check 11: SwiftSupport ───────────────────────────
 echo "--- SwiftSupport ---"
 if [[ "$INPUT" == *.ipa ]]; then
     if [ -d "$TMPDIR/SwiftSupport" ]; then

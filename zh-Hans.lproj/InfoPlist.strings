@@ -3,13 +3,13 @@
  * zh-Hans 系统下覆盖对应 key. iOS 权限弹窗会按当前系统语言选。
  */
 
-"NSCalendarsUsageDescription" = "PhoneClaw 需要访问日历以创建事项";
+"NSCalendarsUsageDescription" = "PhoneClaw 仅在你请求创建日程或分析安排时在本机访问日历。";
 "NSCalendarsFullAccessUsageDescription" = "PhoneClaw 仅在你请求日程摘要、空闲检查或本地规划分析时读取日历事项。";
-"NSCalendarsWriteOnlyAccessUsageDescription" = "PhoneClaw 需要创建日历事项";
-"NSRemindersUsageDescription" = "PhoneClaw 需要访问提醒事项";
-"NSRemindersFullAccessUsageDescription" = "PhoneClaw 需要创建提醒事项";
-"NSContactsUsageDescription" = "PhoneClaw 需要存储联系人信息";
-"NSCameraUsageDescription" = "PhoneClaw 需要摄像头以便在 Live 模式中观察周围环境";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "PhoneClaw 仅在你请求新建日历事项时在本机访问日历。";
+"NSRemindersUsageDescription" = "PhoneClaw 仅在你请求查看、创建或更新提醒事项时在本机访问提醒事项。";
+"NSRemindersFullAccessUsageDescription" = "PhoneClaw 仅在你请求查看、创建或更新提醒事项时在本机访问提醒事项。";
+"NSContactsUsageDescription" = "PhoneClaw 仅在你请求查找、新建、更新或（经确认后）删除联系人时在本机访问通讯录。";
+"NSCameraUsageDescription" = "PhoneClaw 仅在你主动开启 LIVE 模式摄像头时在本机识别周围画面。";
 "NSLocalNetworkUsageDescription" = "PhoneClaw 在局域网内发现并连接你的 Mac，把推理交给 Mac 上更强的大模型运行。";
 "NSMicrophoneUsageDescription" = "PhoneClaw 需要麦克风来进行 LIVE 实时语音对话（包括退至后台期间继续活跃的语音会话）及录制语音输入。";
 "NSHealthShareUsageDescription" = "PhoneClaw 需要读取健康数据（步数、距离、活动能量、心率、睡眠、运动、体重和心率变异性）以便在本地为你生成摘要和建议, 数据不会离开本机。";

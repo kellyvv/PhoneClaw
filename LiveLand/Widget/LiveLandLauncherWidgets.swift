@@ -6,6 +6,13 @@ import WidgetKit
 
 // MARK: - 桌面 / 锁屏 LiveLand 快速入口
 
+private func liveLandWidgetLocalized(_ zh: String, _ en: String, _ ja: String) -> String {
+    let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+    if preferred.hasPrefix("zh") { return zh }
+    if preferred.hasPrefix("ja") { return ja }
+    return en
+}
+
 struct PhoneClawLiveLandLauncherWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(
@@ -16,7 +23,13 @@ struct PhoneClawLiveLandLauncherWidget: Widget {
                 .widgetURL(phoneClawLiveLandLaunchURL)
         }
         .configurationDisplayName("LiveLand")
-        .description("Open PhoneClaw and start LiveLand microphone listening.")
+        .description(
+            liveLandWidgetLocalized(
+                "打开 PhoneClaw 并开启 LiveLand 麦克风监听。",
+                "Open PhoneClaw and start LiveLand microphone listening.",
+                "PhoneClaw を開いて LiveLand のマイク待機を開始します。"
+            )
+        )
         .supportedFamilies([
             .systemSmall,
             .accessoryCircular,
@@ -162,7 +175,7 @@ private struct PhoneClawLiveLandLauncherView: View {
             .containerBackground(.clear, for: .widget)
             .accessibilityElement()
             .accessibilityLabel(Text("PhoneClaw LiveLand"))
-            .accessibilityHint(Text("点按监听"))
+            .accessibilityHint(Text(liveLandWidgetLocalized("点按监听", "Tap to listen", "タップして聞く")))
     }
 
     @ViewBuilder
@@ -196,7 +209,7 @@ private struct PhoneClawLiveLandLauncherView: View {
                 Text("PhoneClaw LiveLand")
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                Text("点按监听")
+                Text(liveLandWidgetLocalized("点按监听", "Tap to listen", "タップして聞く"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -221,6 +234,14 @@ struct PhoneClawLiveLandControlWidget: ControlWidget {
             .tint(.orange)
         }
         .displayName("LiveLand")
-        .description("Open PhoneClaw and start LiveLand microphone listening.")
+        .description(
+            LocalizedStringResource(
+                stringLiteral: liveLandWidgetLocalized(
+                    "打开 PhoneClaw 并开启 LiveLand 麦克风监听。",
+                    "Open PhoneClaw and start LiveLand microphone listening.",
+                    "PhoneClaw を開いて LiveLand のマイク待機を開始します。"
+                )
+            )
+        )
     }
 }

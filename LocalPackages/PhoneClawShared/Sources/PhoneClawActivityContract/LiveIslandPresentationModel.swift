@@ -75,16 +75,29 @@ public struct LiveIslandStateSnapshot: Sendable, Equatable {
 
 public struct LiveIslandPresentationModel: Sendable, Equatable {
     public let state: LiveIslandStateSnapshot
+    public let languageCode: String
 
-    public init(state: LiveIslandStateSnapshot) {
+    public init(state: LiveIslandStateSnapshot, languageCode: String? = nil) {
         self.state = state
+        self.languageCode = languageCode ?? "zh"
     }
 
     #if os(iOS) && canImport(ActivityKit)
-    public init(contentState: LiveLandActivityAttributes.ContentState) {
+    public init(
+        contentState: LiveLandActivityAttributes.ContentState,
+        languageCode: String? = Locale.preferredLanguages.first
+    ) {
         self.state = LiveIslandStateSnapshot(contentState: contentState)
+        self.languageCode = languageCode ?? "en"
     }
     #endif
+
+    private func localized(_ zh: String, _ en: String, _ ja: String) -> String {
+        let lower = languageCode.lowercased()
+        if lower.hasPrefix("zh") { return zh }
+        if lower.hasPrefix("ja") { return ja }
+        return en
+    }
 
     public var phase: String { state.phase }
     public var detail: String { state.detail }
@@ -154,22 +167,32 @@ public struct LiveIslandPresentationModel: Sendable, Equatable {
         "正在执行",
         "正在处理",
         "正在整理",
-        "正在整理结果"
+        "正在整理结果",
+        "Searching",
+        "Running",
+        "Processing",
+        "Summarizing",
+        "検索中",
+        "実行中",
+        "処理中",
+        "整理中"
     ]
 
     public var moodText: String {
         if stage == .result {
-            return state.success == false ? "未完成" : "结果"
+            return state.success == false
+                ? localized("未完成", "Incomplete", "未完了")
+                : localized("结果", "Result", "結果")
         }
         if isSkillExecutionPhase {
             return skillStatusText
         }
         switch stage {
         case .starting, .voice, .thinking, .searching, .executing, .responding:
-            return "聆听"
-        case .ended: return "结束"
-        case .idle: return "待命"
-        case .result: return "完成"
+            return localized("聆听", "Listening", "待機中")
+        case .ended: return localized("结束", "Ended", "終了")
+        case .idle: return localized("待命", "Standby", "待機")
+        case .result: return localized("完成", "Done", "完了")
         }
     }
 
@@ -183,13 +206,13 @@ public struct LiveIslandPresentationModel: Sendable, Equatable {
         }
         switch phase {
         case "searching":
-            return "正在查询"
+            return localized("正在查询", "Searching", "検索中")
         case "executing":
-            return "正在执行"
+            return localized("正在执行", "Running", "実行中")
         case "summarizing":
-            return "正在整理"
+            return localized("正在整理", "Summarizing", "整理中")
         default:
-            return "正在处理"
+            return localized("正在处理", "Processing", "処理中")
         }
     }
 
@@ -205,7 +228,12 @@ public struct LiveIslandPresentationModel: Sendable, Equatable {
     }
 
     public var resultAccessibilityText: String {
-        state.success == false ? "未完成，\(resultPlainText)" : resultPlainText
+        guard state.success == false else { return resultPlainText }
+        return localized(
+            "未完成，\(resultPlainText)",
+            "Incomplete, \(resultPlainText)",
+            "未完了、\(resultPlainText)"
+        )
     }
 
     public var resultHeadline: String {
@@ -253,16 +281,17 @@ public struct LiveIslandPresentationModel: Sendable, Equatable {
     }
 
     private var resultFallbackLine: String {
+        let fallback = localized("结果已准备好", "Result ready", "結果の準備ができました")
         let candidates: [String?] = [
             state.headline,
             state.skillName,
             state.toolName,
-            "结果已准备好"
+            fallback
         ]
         return candidates
             .map { $0?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
             .first { !$0.isEmpty && !Self.isResultSectionHeading($0) && !Self.isSourceMetadataLine($0) }
-            ?? "结果已准备好"
+            ?? fallback
     }
 
     public static func isResultSectionHeading(_ line: String) -> Bool {
@@ -272,7 +301,9 @@ public struct LiveIslandPresentationModel: Sendable, Equatable {
         return normalized == "总结" ||
             normalized == "summary" ||
             normalized == "结果" ||
-            normalized == "result"
+            normalized == "result" ||
+            normalized == "要約" ||
+            normalized == "結果"
     }
 
     public static func isSourceMetadataLine(_ line: String) -> Bool {
@@ -281,6 +312,8 @@ public struct LiveIslandPresentationModel: Sendable, Equatable {
             lowercasedLine.hasPrefix("sources:") ||
             line.hasPrefix("来源：") ||
             line.hasPrefix("来源:") ||
+            line.hasPrefix("出典：") ||
+            line.hasPrefix("出典:") ||
             line.hasPrefix("引用网址") ||
             line.hasPrefix("引用 URL") {
             return true

@@ -35,8 +35,6 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_phoneclaw-llm._tcp</string>
@@ -46,11 +44,11 @@
 	<key>NSCalendarsUsageDescription</key>
 	<string>PhoneClaw uses Calendar access to create events and read schedules only when you ask for local planning analysis.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
-	<string>PhoneClaw needs to create calendar events</string>
+	<string>PhoneClaw accesses Calendar only when you ask to create new events on your device.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>PhoneClaw uses the camera in LIVE mode to perceive your surroundings</string>
+	<string>PhoneClaw uses the camera during LIVE mode only when you turn it on to understand what is in front of you on your device.</string>
 	<key>NSContactsUsageDescription</key>
-	<string>PhoneClaw needs to store contact information</string>
+	<string>PhoneClaw accesses Contacts only when you ask to search, create, update, or delete (with confirmation) contacts locally on your device.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>PhoneClaw reads Health data (steps, distance, active energy, heart rate, sleep, workouts, weight, and HRV) locally to generate summaries and insights. Nothing leaves your device.</string>
 	<key>NSHealthUpdateUsageDescription</key>
@@ -60,17 +58,15 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>PhoneClaw uses the microphone for LIVE voice conversations, including an active LIVE session that can continue while the app is in the background.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>PhoneClaw needs Reminders access to create reminders</string>
+	<string>PhoneClaw accesses Reminders only when you ask to view, create, or update reminders on your device.</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>PhoneClaw needs access to Reminders</string>
+	<string>PhoneClaw accesses Reminders only when you ask to view, create, or update reminders on your device.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
 	</array>
-	<key>UIFileSharingEnabled</key>
-	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>
@@ -82,13 +78,6 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
-	</array>
-	<key>UISupportedInterfaceOrientations~ipad</key>
-	<array>
-		<string>UIInterfaceOrientationPortrait</string>
-		<string>UIInterfaceOrientationPortraitUpsideDown</string>
-		<string>UIInterfaceOrientationLandscapeLeft</string>
-		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 </dict>
 </plist>

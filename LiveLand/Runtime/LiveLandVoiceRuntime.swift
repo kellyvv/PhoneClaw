@@ -103,7 +103,7 @@ final class LiveLandVoiceRuntime {
         hasVisibleSkillPresentation = false
         resetSkillPromptState()
         phase = .starting
-        setStatus("正在启动 LiveLand")
+        setStatus(tr("正在启动 LiveLand", "Starting LiveLand", "LiveLand を起動中"))
         setTranscript("")
         setResult("")
         skillPromptHaptics.prepare()
@@ -120,7 +120,7 @@ final class LiveLandVoiceRuntime {
         await liveActivity.update(
             phase: "starting",
             headline: "LiveLand",
-            detail: "正在启动麦克风监听"
+            detail: tr("正在启动麦克风监听", "Starting microphone", "マイクを起動中")
         )
         guard isRunning, phase == .starting else { return }
 
@@ -133,7 +133,11 @@ final class LiveLandVoiceRuntime {
             }
             skillPromptHaptics.prepare()
         } catch {
-            let message = "麦克风启动失败：\(error.localizedDescription)"
+            let message = tr(
+                "麦克风启动失败：\(error.localizedDescription)",
+                "Failed to start microphone: \(error.localizedDescription)",
+                "マイクの起動に失敗しました：\(error.localizedDescription)"
+            )
             await showFinalResult(message, success: false, status: message)
             await failStartup(message, stopAudio: false)
             return
@@ -155,7 +159,11 @@ final class LiveLandVoiceRuntime {
         }
 
         guard vad.isAvailable, asr.isAvailable else {
-            let message = "LiveLand 语音模型未就绪，请先在设置里下载 LIVE 语音模型。"
+            let message = tr(
+                "LiveLand 语音模型未就绪，请先在设置里下载 LIVE 语音模型。",
+                "LiveLand speech models are not ready. Please download the LIVE voice models in Settings.",
+                "LiveLand 音声モデルの準備ができていません。設定から LIVE 音声モデルをダウンロードしてください。"
+            )
             await showFinalResult(message, success: false, status: message)
             await failStartup(message, stopAudio: true)
             return
@@ -185,7 +193,10 @@ final class LiveLandVoiceRuntime {
             )
         }
         if backgroundContinuation.supportsBackgroundGPU {
-            backgroundContinuation.begin(title: "PhoneClaw LiveLand", subtitle: "Listening")
+            backgroundContinuation.begin(
+                title: "PhoneClaw LiveLand",
+                subtitle: tr("正在聆听", "Listening", "聞き取り中")
+            )
         }
         agentEngine.coordinator.isBackgroundGPUContinuationActive = backgroundContinuation.isGPUContinuationActive
         startBackgroundRuntimePreparation(agentEngine: agentEngine)
@@ -299,7 +310,7 @@ final class LiveLandVoiceRuntime {
         resetSkillPromptState()
         beginStreamingASRTurn()
         phase = .recording
-        setStatus("正在聆听")
+        setStatus(tr("正在聆听", "Listening", "聞き取り中"))
         setTranscript("")
         setResult("")
     }
@@ -310,7 +321,7 @@ final class LiveLandVoiceRuntime {
         turnGeneration &+= 1
         let generation = turnGeneration
         phase = .processing
-        setStatus("正在转录")
+        setStatus(tr("正在转录", "Transcribing", "文字起こし中"))
         await processAudio(samples, generation: generation, streamingTranscript: streamingTranscript)
     }
 
@@ -370,7 +381,11 @@ final class LiveLandVoiceRuntime {
         setTranscript(transcript)
 
         guard let agentEngine else {
-            let message = "LiveLand 尚未连接到 PhoneClaw Agent。"
+            let message = tr(
+                "LiveLand 尚未连接到 PhoneClaw Agent。",
+                "LiveLand is not connected to the PhoneClaw Agent yet.",
+                "LiveLand はまだ PhoneClaw Agent に接続されていません。"
+            )
             await showFinalResult(message, success: false, status: message)
             guard isRunning, phase == .processing, turnGeneration == generation else { return }
             phase = .listening
@@ -382,7 +397,11 @@ final class LiveLandVoiceRuntime {
             let preparedForBackground = await ensureRuntimeReadyForLiveLandAgent(agentEngine: agentEngine)
             guard isRunning, phase == .processing, turnGeneration == generation else { return }
             guard preparedForBackground else {
-                let message = "LiveLand 后台语音运行无法切换到 CPU backend，请稍后再试。"
+                let message = tr(
+                    "LiveLand 后台语音运行无法切换到 CPU backend，请稍后再试。",
+                    "LiveLand could not switch to the CPU backend in the background. Please try again shortly.",
+                    "バックグラウンドの LiveLand は CPU バックエンドに切り替えられませんでした。しばらくしてからお試しください。"
+                )
                 await showFinalResult(message, success: false, status: message)
                 guard isRunning, phase == .processing, turnGeneration == generation else { return }
                 phase = .listening
@@ -391,7 +410,7 @@ final class LiveLandVoiceRuntime {
             }
         }
 
-        setStatus("正在理解")
+        setStatus(tr("正在理解", "Understanding", "理解中"))
         liveActivitySkillSignalSeen = false
         let previousActivityEventSink = agentEngine.activityEventSink
         agentEngine.activityEventSink = { [weak self] event in
@@ -429,7 +448,10 @@ final class LiveLandVoiceRuntime {
         skillName: String? = nil,
         toolName: String? = nil
     ) async {
-        setStatus(status ?? (success ? IslandStatus.result.rawValue : "未完成"))
+        let fallbackStatus = success
+            ? tr(IslandStatus.result.rawValue, "Result", "結果表示")
+            : tr("未完成", "Incomplete", "未完了")
+        setStatus(status ?? fallbackStatus)
         setResult(resultDialog)
         hasVisibleSkillPresentation = true
         visibleSkillPromptStartedAt = nil
@@ -625,11 +647,12 @@ final class LiveLandVoiceRuntime {
         guard isRunning else { return }
         let generation = turnGeneration
         phase = .listening
-        setStatus("LiveLand 已启动")
+        let startedMessage = tr("LiveLand 已启动", "LiveLand is ready", "LiveLand 起動完了")
+        setStatus(startedMessage)
         await liveActivity.update(
             phase: "starting",
             headline: "LiveLand",
-            detail: "LiveLand 已启动"
+            detail: startedMessage
         )
         try? await Task.sleep(for: timings.startupConfirmationDwell)
         guard isRunning, phase == .listening, turnGeneration == generation else { return }
@@ -888,7 +911,11 @@ final class LiveLandVoiceRuntime {
         guard !dialog.isEmpty else {
             return .init(
                 success: false,
-                dialog: "LiveLand 没有得到可显示的结果。",
+                dialog: tr(
+                    "LiveLand 没有得到可显示的结果。",
+                    "LiveLand did not receive a displayable result.",
+                    "LiveLand に表示できる結果がありませんでした。"
+                ),
                 skillID: skillID,
                 toolName: toolName
             )
@@ -902,7 +929,11 @@ final class LiveLandVoiceRuntime {
     }
 
     func islandResultDialog(for result: LiveLandAgentResult) -> String {
-        LiveLandSkillPromptPolicy.formatResultDialog(result.dialog, success: result.success)
+        LiveLandSkillPromptPolicy.formatResultDialog(
+            result.dialog,
+            success: result.success,
+            incompletePrefix: tr("未完成", "Incomplete", "未完了")
+        )
     }
 
     private func setStatus(_ value: String) {

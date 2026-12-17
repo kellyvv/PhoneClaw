@@ -4,14 +4,14 @@
  * 現在のシステム言語で選ばれる.
  */
 
-"NSCalendarsUsageDescription" = "PhoneClaw は予定を作成するためにカレンダーへのアクセスが必要です";
+"NSCalendarsUsageDescription" = "PhoneClaw は、予定の作成やローカルのスケジュール分析を依頼されたときだけカレンダーにアクセスします。";
 "NSCalendarsFullAccessUsageDescription" = "PhoneClaw は、スケジュールの要約、空き時間の確認、ローカルの予定分析を依頼されたときだけカレンダーの予定を読み取ります。";
-"NSCalendarsWriteOnlyAccessUsageDescription" = "PhoneClaw はカレンダーに予定を作成する必要があります";
-"NSRemindersUsageDescription" = "PhoneClaw はリマインダーへのアクセスが必要です";
-"NSRemindersFullAccessUsageDescription" = "PhoneClaw はリマインダーを作成する必要があります";
-"NSContactsUsageDescription" = "PhoneClaw は連絡先情報を保存する必要があります";
-"NSCameraUsageDescription" = "PhoneClaw は Live モードで周囲の状況を確認するためにカメラが必要です";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "PhoneClaw は、新しい予定の作成を依頼されたときだけカレンダーにアクセスします。";
+"NSRemindersUsageDescription" = "PhoneClaw は、リマインダーの確認・作成・更新を依頼されたときだけリマインダーにアクセスします。";
+"NSRemindersFullAccessUsageDescription" = "PhoneClaw は、リマインダーの確認・作成・更新を依頼されたときだけリマインダーにアクセスします。";
+"NSContactsUsageDescription" = "PhoneClaw は、連絡先の検索・作成・更新・（確認後の）削除を依頼されたときだけ端末内で連絡先にアクセスします。";
+"NSCameraUsageDescription" = "PhoneClaw は、LIVE モードでカメラをオンにしたときだけ端末内で周囲の状況を認識するためにカメラを使用します。";
 "NSLocalNetworkUsageDescription" = "PhoneClaw は同じローカルネットワーク上の Mac を検出して接続し、Mac 上のより高性能なモデルで推論を実行します。";
-"NSMicrophoneUsageDescription" = "PhoneClaw は音声の録音と音声入力の取得のためにマイクが必要です";
+"NSMicrophoneUsageDescription" = "PhoneClaw は、LIVE リアルタイム音声会話（バックグラウンドで継続中の LIVE セッションを含む）および音声入力のためにマイクを使用します。";
 "NSHealthShareUsageDescription" = "PhoneClaw は健康データ（歩数、距離、アクティブエネルギー、心拍数、睡眠、ワークアウト、体重、心拍変動）を端末上で読み取り、要約や提案を生成します。データが端末外に送信されることはありません。";
 "NSHealthUpdateUsageDescription" = "PhoneClaw は健康データを書き込みません。HealthKit の検証要件により、この利用目的の説明を含めています。";
